@@ -1,0 +1,78 @@
+/// What a book is known by. A book's key comes from its contents, so it keeps its place and its
+/// voice-to-text links when files are renamed, moved or tagged anew, and means the same book on
+/// every computer. Reading contents takes time, so what was found is remembered per file.
+namespace redwell.library
+
+@derive(std.Json)
+priv struct Known {
+    path: str
+    len: u64
+    changed_ns: i64
+    print: str
+    /// What an EPUB says it is; empty for audio.
+    title: str = ""
+    author: str = ""
+}
+
+@derive(std.Json)
+priv struct AllKnown { files: Vec<Known> }
+
+struct Memory { at: Map<str, Known>, now: Vec<Known>, news: bool }
+
+priv fn known_path() -> str needs { std.sys.Env } { "${cache_dir()}/known.json" }
+
+fn Memory.load() -> Memory needs { std.sys.Fs, std.sys.Env } {
+    let got: Option<AllKnown> = try { std.json.decode<AllKnown>(std.sys.Fs.read_text(known_path())?)? }
+    let at = Map.new<str, Known>()
+    if got is .Some(g) { for k in g.files { at.insert(k.path.clone(), k.clone()) } }
+    Memory { at, now: Vec.new<Known>(), news: false }
+}
+
+/// Only what is still there is kept.
+fn Memory.save(m: Memory) needs { std.sys.Fs, std.sys.Env } {
+    if !m.news && m.now.len() == m.at.len() { return }
+    let path = known_path()
+    try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?; std.sys.Fs.write_atomic(path, std.json.encode(AllKnown { files: m.now.clone() }))? } catch { _ => {} }
+}
+
+fn Memory.look(mut m: Memory, path: str) -> Known needs { std.sys.Fs } {
+    let size = try { let s = std.sys.Fs.stat(path)?; (s.len, s.modified.ns) } catch { _ => (0u64, 0i64) }
+    if m.at.lookup(path) is .Some(k) && k.len == size.0 && k.changed_ns == size.1 { m.now.push(k.clone()); return k.clone() }
+    let k = Known { path: path.clone(), len: size.0, changed_ns: size.1, print: "" }
+    if path.ends_with(".epub") {
+        if redwell.epub.about(path) is .Some(a) { k.print = a.print.clone(); k.title = a.title.clone(); k.author = a.author.clone() }
+    } else { k.print = redwell.core.sound_print(path) ?? "" }
+    // A file that cannot be read yet, such as one still being copied, is looked at again.
+    if !k.print.is_empty() { m.now.push(k.clone()); m.news = true }
+    k
+}
+
+/// The folder that holds one book: where its file is, or above it when it is in a folder for its kind.
+fn book_folder(path: str) -> str {
+    let at = std.path.parent(path) ?? ""
+    let last = (std.path.file_name(at) ?? "").lower()
+    if last == "ebook" || last == "audiobook" || last == "epub" || last == "m4b" { std.path.parent(at) ?? "" } else { at }
+}
+
+/// Moves what was remembered about a book under an earlier key to the key it has now: files named
+/// OLD.something become NEW.something, unless those are there already.
+fn adopt(items: Vec<Item>) needs { std.sys.Fs, std.sys.Env } {
+    let now = Map.new<str, str>()
+    for i in items { for w in i.was { now.insert(w.clone(), i.key.clone()) } }
+    for dir in ["${state_dir()}/progress", "${state_dir()}/sync", "${cache_dir()}/covers"] {
+        let listed = try { std.sys.Fs.list(dir)? } catch { _ => continue }
+        for e in listed {
+            let dot = e.name.find(".") ?? continue
+            let .Some(key) = now.lookup(e.name[0..dot].clone()) else { continue }
+            let to = "${dir}/${key}${e.name[dot..e.name.len()]}"
+            if std.sys.Fs.exists(to) ?? true { continue }
+            std.sys.Fs.rename("${dir}/${e.name}", to) ?? ()
+        }
+    }
+}
+
+test "the folder of a book" {
+    assert book_folder("/b/Ann/Lamp/audiobook/x.m4b") == "/b/Ann/Lamp"
+    assert book_folder("/b/Ann/Lamp/ebook/y.epub") == "/b/Ann/Lamp"
+    assert book_folder("/b/Ann/Lamp/x.m4b") == "/b/Ann/Lamp"
+}

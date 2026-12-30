@@ -12,7 +12,7 @@ on Linux, plus libpulse.
 | `audio` | `AudioSink` service; Linux backend over libpulse (PipeWire too). macOS and Windows could be added as other backends |
 | `text`, `epub` | sections of headings, paragraphs and pictures, with italics, bold and links; names come from the NCX contents |
 | `layout` | line breaking and pages, in any unit (points or cells) |
-| `library` | finds books, pairs audio with text, progress, command-line arguments |
+| `library` | finds books and pairs audio with text: a folder with one of each, else titles and authors that agree. A book is known by its contents, so it keeps its place and links when files are renamed, moved or tagged anew. Progress, command-line arguments |
 | `settings`, `theme` | shared reading settings and colors |
 | `sync`, `syncjob` | aligner and map; the background job that builds it |
 | `bus` | a small D-Bus client: calls, answers, signals and names |

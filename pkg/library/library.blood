@@ -2,7 +2,8 @@ namespace redwell.library
 
 /// One book: an audiobook, an EPUB, or both.
 pub struct Item {
-    /// Stable, file-name-safe id: names this book's progress, cover and sync files.
+    /// Names this book's progress, cover and sync files. It comes from the book's contents and is safe
+    /// as a file name.
     pub key: str
     pub title: str
     pub author: str
@@ -19,6 +20,8 @@ pub struct Item {
     pub away: bool = false
     /// How long an away book plays, before its files are here.
     pub playing_ms: u64 = 0u64
+    /// Keys the same book had before.
+    pub was: Vec<str> = Vec.new<str>()
 }
 
 /// Letters and digits only, lowercase, without "(...)", "[...]" or a subtitle: what two editions
@@ -150,8 +153,9 @@ pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
     Start { items: move items, open, unknown: move unknown }
 }
 
-/// Finds every book under `folders` (files are accepted too), pairing audio with text.
-pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs } {
+/// Finds every book under `folders` (files are accepted too), pairing audio with text: first the two
+/// that share a folder of their own, then those whose titles and authors agree.
+pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Env } {
     let audio = Vec.new<str>()
     let text = Vec.new<str>()
     for f in folders {
@@ -159,30 +163,60 @@ pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs } {
         else if f.ends_with(".epub") { if !text.contains(f) { text.push(f.clone()) } }
         else { walk(f, 0u32, mut audio, mut text) }
     }
+    let memory = Memory.load()
+    // How many of each kind a folder has: a pair is one of each.
+    let sounds = Map.new<str, u64>()
+    let texts = Map.new<str, u64>()
+    for a in audio { let d = book_folder(a); sounds.insert(d.clone(), (sounds.lookup(d) ?? 0u64) + 1u64) }
+    for t in text { let d = book_folder(t); texts.insert(d.clone(), (texts.lookup(d) ?? 0u64) + 1u64) }
+
     let items = Vec.new<Item>()
+    let seen = Set.new<str>()
     for a in audio {
+        let print = memory.look(a).print
+        // The same recording twice is one book.
+        if !print.is_empty() && seen.contains(print) { continue }
+        seen.insert(print.clone())
         let tags = redwell.core.read_tags(a, false)
         let name = stem(a)
         let title = if tags.title.is_empty() { name.clone() } else { tags.title.clone() }
         // Stores add this to the title; it is noise on a shelf.
         if title.ends_with(" (Unabridged)") { title = title[0..title.len() - 13u64].clone() }
-        items.push(Item { key: safe_key(name), title, author: tags.author.clone(), series: if tags.series.is_empty() { folder_series(a, folders) } else { series_name(tags.series) }, part: tags.part, added_ns: file_time(a), audio: a.clone(), text: "" })
+        let it = Item { key: safe_key(name), title, author: tags.author.clone(), series: if tags.series.is_empty() { folder_series(a, folders) } else { series_name(tags.series) }, part: tags.part, added_ns: file_time(a), audio: a.clone(), text: "" }
+        if !print.is_empty() { it.was.push(it.key.clone()); it.key = "a${print}" }
+        items.push(it)
     }
     let n_audio = items.len()
     for t in text {
+        let k = memory.look(t)
         let name = stem(t)
         let parts = split_name(name)
-        let hit = false
-        let i = 0u64
-        while i < n_audio {
-            if !hit && items[i].text.is_empty() && same_book(items[i].title, items[i].author, parts.0, parts.1) {
-                items[i].text = t.clone()
-                hit = true
-            }
-            i = i + 1u64
+        let old = safe_key(name)
+        let key = if k.print.is_empty() { old.clone() } else { "t${k.print}" }
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let hit: Option<u64> = .None
+        let home = book_folder(t)
+        let alone = !folders.contains(home) && (sounds.lookup(home) ?? 0u64) == 1u64 && (texts.lookup(home) ?? 0u64) == 1u64
+        for i in 0u64..n_audio {
+            if hit is .None && alone && items[i].text.is_empty() && book_folder(items[i].audio) == home { hit = .Some(i) }
         }
-        if !hit { items.push(Item { key: safe_key(name), title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone() }) }
+        for i in 0u64..n_audio {
+            if hit is .None && items[i].text.is_empty() && (same_book(items[i].title, items[i].author, k.title, k.author) || same_book(items[i].title, items[i].author, parts.0, parts.1)) { hit = .Some(i) }
+        }
+        if hit is .Some(i) {
+            items[i].text = t.clone()
+            // It may have been read before its audiobook came.
+            items[i].was.push(key.clone())
+            items[i].was.push(old.clone())
+        } else {
+            let it = Item { key, title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone() }
+            if it.key != old { it.was.push(old.clone()) }
+            items.push(it)
+        }
     }
+    memory.save()
+    adopt(items)
     items.sort_by_key({ i => author_key(i) })
     items
 }

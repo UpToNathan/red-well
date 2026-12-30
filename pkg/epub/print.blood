@@ -1,0 +1,47 @@
+/// What tells one EPUB from another, and what it says about itself.
+namespace redwell.epub
+
+/// `print` is 32 hex digits made from the book's pages: a new cover, title or file name leaves it.
+pub struct About { pub print: str, pub title: str, pub author: str }
+
+priv fn is_page(path: str) -> bool {
+    let p = path.lower()
+    p.ends_with(".xhtml") || p.ends_with(".html") || p.ends_with(".htm")
+}
+
+priv fn print_of(entries: [zip.Entry]) -> str {
+    let pages = Vec.new<(u32, u64)>()
+    for e in entries { if is_page(e.path) { pages.push((e.crc32, e.uncompressed_size)) } }
+    if pages.len() == 0u64 { for e in entries { pages.push((e.crc32, e.uncompressed_size)) } }
+    pages.sort_by_key({ p => (p.0, p.1) })
+    let h = std.crypto.Sha256.new()
+    for p in pages { h.update("${p.0} ${p.1}\n") }
+    std.enc.hex_32(h.finish())[0..32].clone()
+}
+
+pub fn about(path: str) -> Option<About> needs { std.sys.Fs } {
+    try { read_about(path)? }
+}
+
+priv fn read_about(path: str) -> About needs { std.sys.Fs } fails { EpubError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
+    let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
+    let print = print_of(a.entries())
+    let said = try { read_opf(a, rootfile_path(a)?)? }
+    match said {
+        .Ok(o) => About { print, title: o.title.clone(), author: o.author.clone() }
+        .Err(_) => About { print, title: "", author: "" }
+    }
+}
+
+test "a new title leaves a book what it is" {
+    let a = zip.Archive.new()
+    a.put("book.opf", "<title>One</title>", .Stored)?
+    a.put("1.xhtml", "<p>The keeper folded the lamp.</p>", .Stored)?
+    let b = zip.Archive.new()
+    b.put("1.xhtml", "<p>The keeper folded the lamp.</p>", .Stored)?
+    b.put("book.opf", "<title>Another</title>", .Stored)?
+    assert print_of(a.entries()) == print_of(b.entries())
+    b.put("2.xhtml", "<p>It burned.</p>", .Stored)?
+    assert print_of(a.entries()) != print_of(b.entries())
+}

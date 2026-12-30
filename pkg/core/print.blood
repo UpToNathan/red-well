@@ -1,0 +1,70 @@
+/// What tells one recording from another, whatever its file is called and however it is tagged.
+namespace redwell.core
+
+priv const BOX_TRAK: u32 = 0x7472_616B
+priv const BOX_MDIA: u32 = 0x6D64_6961
+priv const BOX_HDLR: u32 = 0x6864_6C72
+priv const BOX_MINF: u32 = 0x6D69_6E66
+priv const BOX_STBL: u32 = 0x7374_626C
+priv const BOX_STSZ: u32 = 0x7374_737A
+priv const KIND_SOUN: u32 = 0x736F_756E
+/// How much is looked at in each of three places.
+priv const LOOK: u64 = 65536u64
+
+/// The table with the size of every packet of sound: no two recordings have the same, and new tags,
+/// chapters or a cover do not touch it.
+priv fn sound_sizes(d: [u8]) -> Option<(u64, u64)> {
+    let .Some(moov) = find_box(d, 0u64, d.len(), BOX_MOOV) else { return .None }
+    let at = moov.0
+    while find_box(d, at, moov.1, BOX_TRAK) is .Some(trak) {
+        at = trak.1
+        let .Some(mdia) = find_box(d, trak.0, trak.1, BOX_MDIA) else { continue }
+        let .Some(hdlr) = find_box(d, mdia.0, mdia.1, BOX_HDLR) else { continue }
+        if hdlr.1 < hdlr.0 + 12u64 || std.bytes.load_u32_be(d, hdlr.0 + 8u64) != KIND_SOUN { continue }
+        let .Some(minf) = find_box(d, mdia.0, mdia.1, BOX_MINF) else { continue }
+        let .Some(stbl) = find_box(d, minf.0, minf.1, BOX_STBL) else { continue }
+        let .Some(stsz) = find_box(d, stbl.0, stbl.1, BOX_STSZ) else { continue }
+        // Packets that are all the same size say nothing.
+        if stsz.1 < stsz.0 + 16u64 || std.bytes.load_u32_be(d, stsz.0 + 4u64) != 0u32 { continue }
+        return .Some(stsz)
+    }
+    .None
+}
+
+/// Of `d[from..to]`: its length, and what is at its start, in its middle and at its end.
+priv fn print_of(d: [u8], from: u64, to: u64) -> str {
+    let long = to - from
+    let h = std.crypto.Sha256.new()
+    h.update("${long} ")
+    if long <= 3u64 * LOOK { h.update(d[from..to]) } else {
+        let mid = from + long / 2u64
+        h.update(d[from..from + LOOK])
+        h.update(d[mid..mid + LOOK])
+        h.update(d[to - LOOK..to])
+    }
+    std.enc.hex_32(h.finish())[0..32].clone()
+}
+
+/// 32 hex digits, or `.None` when the file cannot be read.
+pub fn sound_print(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opened = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    let .Ok(map) = move opened else { return .None }
+    let d = map.view_of()
+    let span = sound_sizes(d) ?? (0u64, d.len())
+    let out = print_of(d, span.0, span.1)
+    try { map.close()? } catch { _ => {} }
+    .Some(out)
+}
+
+test "new tags leave a recording what it is" {
+    let sizes = [0u8, 0u8, 0u8, 20u8, 115u8, 116u8, 115u8, 122u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let a = Vec.new<u8>()
+    a.push_bytes("tags of one kind")
+    a.push_bytes(sizes)
+    let b = Vec.new<u8>()
+    b.push_bytes("others")
+    b.push_bytes(sizes)
+    assert print_of(a, 16u64, 36u64) == print_of(b, 6u64, 26u64)
+    assert print_of(a, 16u64, 36u64) != print_of(a, 15u64, 35u64)
+    assert print_of(a, 0u64, 36u64).len() == 32u64
+}
