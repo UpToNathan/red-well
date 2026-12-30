@@ -261,7 +261,7 @@ priv fn choices(s: App, mut v: ui.View<Msg>, field: redwell.settings.Field) {
     let custom = dots && s.settings.custom_highlight is .Some(_)
     let caption = muted(s, mut v, T_SMALL, .Left)
     let room = PANEL_W - PANEL_PAD * 2.0 - 19.0
-    let groove = v.style(if dots { ui.Style {} } else { ui.Style { bg: .Some(tint(s, 0.06)), radius: 7.0, pad: ui.Insets.all(2.0) } })
+    let groove = v.style(if dots { ui.Style {} } else { ui.Style { bg: .Some(if s.theme.dark { rgb(s.theme.background) } else { tint(s, 0.06) }), radius: 7.0, pad: ui.Insets.all(2.0) } })
     v.col(field.key(), ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("cap", if custom { "Highlight (from the settings file)" } else { field.label() }, caption)
         v.row("opts", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: if dots { 8.0 } else { 0.0 }, style: groove }) { mut v =>
@@ -277,9 +277,9 @@ priv fn choices(s: App, mut v: ui.View<Msg>, field: redwell.settings.Field) {
                     }
                 } else {
                     let st = v.style(if on {
-                        ui.Style { radius: 5.0, bg: .Some(if s.theme.dark { tint(s, 0.16) } else { rgb(s.theme.surface_raised) }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }
+                        ui.Style { radius: 5.0, bg: .Some(if s.theme.dark { rgb(redwell.theme.mix(s.theme.surface_raised, s.theme.foreground, 14u32)) } else { rgb(s.theme.surface_raised) }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }
                     } else { ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.05)) } })
-                    let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.foreground } else { s.theme.foreground_muted })), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center) })
+                    let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.foreground } else { redwell.theme.mix(s.theme.foreground_muted, s.theme.foreground, 25u32) })), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center) })
                     v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v => v.text("n", n, ink) }
                 }
                 v.on_click(Msg.Choose { field, ix: i })
