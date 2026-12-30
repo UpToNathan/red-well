@@ -16,8 +16,8 @@ const ABOVE: f32 = 26.0
 /// The front of the board: it carries the titles.
 const BOARD: f32 = 46.0
 /// The top of the board, seen from a little above, and how far from its front edge books stand.
-const LEDGE: f32 = 7.0
-const SET_BACK: f32 = 2.0
+const LEDGE: f32 = 16.0
+const SET_BACK: f32 = 7.0
 /// How much larger the chosen book looks for being nearer.
 const FORWARD: f32 = 1.07
 /// Extra room for the name of a group.
@@ -170,7 +170,10 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.s
         s.pick = 0u64
         s.arranged = s.arranged + 1u64
         arrange(mut s)
-        for i in 0u64..s.items.len() { if s.items[i].key == on { s.pick = place_of(s, i) } }
+        for i in 0u64..s.items.len() {
+            if s.items[i].key == on { s.pick = place_of(s, i) }
+            if s.book.len() > 0u64 && s.items[i].key == s.book[0].item.key { s.open_ix = i }
+        }
         return true
     }
     let any = false
@@ -352,9 +355,10 @@ priv fn grain(w: u64, h: u64, seed: u32, part: Wood, fine: f32) -> Vec<u8> {
         let light = match part {
             // Corners are dim. The spots do the rest.
             .Wall => 0.35 * std.f32.exp(0.0 - down * 26.0) + 0.22 * std.f32.exp(0.0 - up * 22.0)
-            .Ledge => 0.4 * up * up
+            // Dark where it meets the wall, lit by the spots toward the front.
+            .Ledge => 0.55 * up * up - 0.24 * down
             // A rounded front edge, then a front that turns away from the light.
-            .Front => (if fy < 1.0 { -0.3 } else { -0.12 * std.f32.exp(1.0 - fy) }) + 0.1 * down + 0.3 * std.f32.exp((fy - h.to_f32() / fine) * 0.9)
+            .Front => (if fy < 1.0 { -0.3 } else { -0.12 * std.f32.exp(1.0 - fy) }) + 0.08 + 0.1 * down + 0.3 * std.f32.exp((fy - h.to_f32() / fine) * 0.9)
         }
         let x = 0u64
         while x < w {
@@ -383,10 +387,12 @@ priv fn grain(w: u64, h: u64, seed: u32, part: Wood, fine: f32) -> Vec<u8> {
             let shade = std.num.max<f32>(0.29 * line + 0.85 * hole + 0.09 * fibre + 0.17 * tone + 0.08 * silk + 0.04, 0.0)
             shade = shade + light + (speck(x.to_i64(), y.to_i64(), seed + 9u32) - 0.5) * 0.012
             let i = (y * w + x) * 4u64
-            if !(part is .Front) { shade = std.num.max<f32>(shade, 0.0) }
-            // Only the polished edge is lighter than the wood itself.
+            if part is .Wall { shade = std.num.max<f32>(shade, 0.0) }
+            // Only the polished edge and the top of the board are lighter than the wood itself.
             if shade < 0.0 {
-                out[i] = 255u8; out[i + 1u64] = 208u8; out[i + 2u64] = 150u8
+                // Light on the top of the board has no color of its own; the polish does.
+                let polish = part is .Front
+                out[i] = 255u8; out[i + 1u64] = if polish { 208u8 } else { 244u8 }; out[i + 2u64] = if polish { 150u8 } else { 236u8 }
                 shade = (0.0 - shade) * 0.6
             } else {
                 // Shadow is black; the wood's own dark is brown.
@@ -452,6 +458,12 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
             let far = s.far.line(s.items)
             let count = if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }
             v.text("n", if far.is_empty() { count } else { "${count}  ·  ${far}" }, v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_TEXT, FACE_UI) }))
+            if s.book.len() > 0u64 && s.w > 560.0 {
+                // What is heard has to be findable: this leads back to its page.
+                let state = if s.book[0].playing { "Playing" } else { "Paused:" }
+                let line = fit_text(mut v, "${state} ${s.book[0].item.title}", ui.Font.sized(T_TEXT, FACE_UI), s.w - 440.0).clone()
+                button_in(ink, mut v, "now", line, T_TEXT, .Open(s.open_ix))
+            }
             v.space()
             // In a narrow window both are still in the settings panel and on the keyboard.
             if s.w > 460.0 {
@@ -526,7 +538,8 @@ priv fn draw_shelf(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
         }
         let each = card(s) + ROOM + col_gap(s)
         // Shadows first, so none falls on the book beside it.
-        v.stack("shadows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // They fall back, onto the wall: never over the front edge of the board.
+        v.stack("shadows", ui.Box { w: .Fill, h: .Fixed { pt: high - BOARD - SET_BACK }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             let k = r.first
             while k < r.end {
                 let i = s.order[k]

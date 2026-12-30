@@ -34,6 +34,8 @@ struct App {
     /// Pictures of the open book drawn lately as blocks.
     pics: Vec<Pic>
     kitty: Kitty
+    /// Whether the library is shown while the open book plays on.
+    shelved: bool = false
     /// Goes up with every book opened.
     open: u64
 }
@@ -75,6 +77,8 @@ fn fit_of(s: App, cols: u16, rows: u16) -> Fit {
 
 priv fn open_book(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, redwell.audio.AudioSink } {
     if i >= s.items.len() { return }
+    // The one that is playing: back to its page.
+    if s.shelved && s.items[i].key == s.book[0].item.key { s.shelved = false; return }
     if !s.far.here(s.items[i]) { return }
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
@@ -84,7 +88,21 @@ priv fn open_book(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.P
     s.book.push(move b)
 }
 
+/// Whether a book is on screen, not only heard.
+fn reading(s: App) -> bool { s.book.len() > 0u64 && !s.shelved }
+
+/// Back to the library. A book that is being read aloud goes on; one that is silent is closed.
+/// Either way the cursor is on it.
+priv fn leave_book(mut s: App) needs { std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
+    let key = s.book[0].item.key.clone()
+    if s.book[0].playing { s.book[0].save(); s.shelved = true; s.toc = false } else { close_book(mut s) }
+    arrange(mut s)
+    let k = 0u64
+    for x in s.shelves { for i in x.items { if s.items[i].key == key { s.pick = k }; k = k + 1u64 } }
+}
+
 priv fn close_book(mut s: App) needs { std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
+    s.shelved = false
     if s.book.len() > 0u64 {
         s.book[0].close()
         s.book.clear()
@@ -95,7 +113,7 @@ priv fn close_book(mut s: App) needs { std.sys.Fs, std.sys.Env, redwell.audio.Au
 /// Shows another list when the server has one, and opens the book the reader waits for.
 priv fn watch_server(mut s: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, redwell.audio.AudioSink } {
     let here = s.far.poll(std.sys.Clock.now())
-    if s.book.len() > 0u64 { return }
+    if reading(s) { return }
     if s.far.changed {
         s.far.changed = false
         let on = if picked(s) is .Some(i) { s.items[i].key.clone() } else { "" }
@@ -166,7 +184,7 @@ priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
         else { v.text_untrusted(line, .{ width: .Fill }) }
         i = i + 1u64
     }
-    v.text("")
+    if s.shelved { v.text_untrusted("${if s.book[0].playing { "Playing" } else { "Paused:" }} ${s.book[0].item.title}   space ${if s.book[0].playing { "pause" } else { "play" }}", .{ width: .Fill, foreground: ink(s.theme.primary) }) } else { v.text("") }
     v.text("↑/↓ choose   enter open   s sort   g group   ? all keys   q quit", .{ foreground: ink(s.theme.foreground_muted) })
 }
 
@@ -273,12 +291,13 @@ priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.a
 priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     v.text("Keys", .{ bold: true, foreground: ink(s.theme.primary) })
     v.text("")
-    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward ${s.settings.skip()} seconds|x          skip further or less: next choice|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
+    let open = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward ${s.settings.skip()} seconds|x          skip further or less: next choice|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
-    for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
-    if s.book.len() == 0u64 && redwell.library.any_away(s.items) { v.text("d          keep a server's book on this computer, or remove it") }
+    if s.shelved { v.text("space      play or pause the book you came from") }
+    for line in (if reading(s) { open } else { library }).split("|") { v.text(line) }
+    if !reading(s) && redwell.library.any_away(s.items) { v.text("d          keep a server's book on this computer, or remove it") }
     v.text("n          link this book's voice to its text next")
-    if s.book.len() > 0u64 && s.book[0].item.away { v.text("d          keep this book on this computer, or remove it") }
+    if reading(s) && s.book[0].item.away { v.text("d          keep this book on this computer, or remove it") }
     v.text("t          next theme")
     v.text("h          next highlight color")
     v.text("q          quit")
@@ -380,9 +399,9 @@ priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Ne
     let cols = v.width()
     let rows = v.height()
     s.rows = rows.to_u64()
-    let side = if s.help || s.book.len() == 0u64 { 1u16 } else { fit_of(s, cols, rows).side }
+    let side = if s.help || !reading(s) { 1u16 } else { fit_of(s, cols, rows).side }
     v.col(tui.Box { padding: .{ left: side.to_u8(), right: 1, top: 1, bottom: 1 }, width: .Fill, height: .Fill }) { mut v =>
-        if s.help { draw_help(s, mut v) } else if s.book.len() > 0u64 { draw_book(mut s, mut v, cols, rows) } else { draw_library(s, mut v, rows) }
+        if s.help { draw_help(s, mut v) } else if reading(s) { draw_book(mut s, mut v, cols, rows) } else { draw_library(s, mut v, rows) }
     }
     show_pictures(mut s, cols, rows, v.now_ns)
 }
@@ -423,7 +442,9 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
         s.pics.clear()
         return .Redraw
     }
-    if s.book.len() == 0u64 {
+    if !reading(s) {
+        if s.shelved && hit(ev, ' ') { let on = !s.book[0].playing; s.book[0].set_playing(on); return .Redraw }
+        if s.shelved && (hit(ev, ',') || hit(ev, '.')) { s.book[0].skip_ms(s.settings.skip() * (if hit(ev, '.') { 1000i64 } else { -1000i64 })); return .Redraw }
         if list_move(ev, page_rows(s)) is .Some(by) { s.pick = step(s.pick, by, s.items.len()); return .Redraw }
         if hit(ev, terminal.KEY_ENTER) { if picked(s) is .Some(i) { open_book(mut s, i) }; return .Redraw }
         if hit(ev, terminal.KEY_ESCAPE) { s.far.opening = ""; s.far.note = ""; return .Redraw }
@@ -461,7 +482,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, 'f') { s.full = !s.full; return .Redraw }
     if s.full && hit(ev, terminal.KEY_ESCAPE) { s.full = false; return .Redraw }
     if hit(ev, terminal.KEY_ENTER) { if s.book[0].has_text() { s.reader.listen_here(mut s.book[0]) }; return .Redraw }
-    if hit(ev, 'l') || hit(ev, terminal.KEY_ESCAPE) { close_book(mut s); arrange(mut s); return .Redraw }
+    if hit(ev, 'l') || hit(ev, terminal.KEY_ESCAPE) { leave_book(mut s); return .Redraw }
     if hit(ev, ' ') { let on = !s.book[0].playing; s.book[0].set_playing(on); return .Redraw }
     if hit(ev, terminal.KEY_RIGHT) || hit(ev, terminal.KEY_PAGE_DOWN) { let _ = s.reader.turn(mut s.book[0], 1i64, cells); return .Redraw }
     if hit(ev, terminal.KEY_LEFT) || hit(ev, terminal.KEY_PAGE_UP) { let _ = s.reader.turn(mut s.book[0], -1i64, cells); return .Redraw }

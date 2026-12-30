@@ -375,7 +375,7 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Every key, for the `?` card.
-priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, str)> {
+priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, str)> {
     let k = Vec.new<(str, str)>()
     if reading {
         k.push(("Space", "Play or pause"))
@@ -397,6 +397,11 @@ priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, 
         k.push(("Backspace", "Back from a link"))
         k.push(("Esc", "Close a panel, or back to the library"))
     } else {
+        if heard {
+            k.push(("Space", "Play or pause the book you came from"))
+            k.push((", .", "Back or forward ${skip} seconds in it"))
+            k.push(("[ ]", "Its previous or next chapter"))
+        }
         k.push(("← → ↑ ↓", "Choose a book"))
         k.push(("Enter", "Open it"))
         k.push(("Home End", "First or last book"))
@@ -425,7 +430,7 @@ priv fn draw_help(s: App, mut v: ui.View<Msg>) {
     v.col("hpos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 20.0, 350.0) }, h: .Hug, gap: 6.0, style: card }) { mut v =>
             let i = 0u64
-            for k in key_list(s.book.len() > 0u64, s.settings.skip(), s.desk.in_tray, if s.book.len() > 0u64 { s.book[0].item.away } else { redwell.library.any_away(s.items) }) {
+            for k in key_list(reading(s), s.book.len() > 0u64, s.settings.skip(), s.desk.in_tray, if reading(s) { s.book[0].item.away } else { redwell.library.any_away(s.items) }) {
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.row("k", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0 }) { mut v =>
                         let n = 0u64
@@ -478,7 +483,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'h' }, none, .Cycle(.Highlight))
     v.key(.Char { ch: 'a' }, none, .Settings)
     for m in [ui.Mods {}, ui.Mods { ctrl: true }] {
-        let book = !m.ctrl && s.book.len() > 0u64
+        let book = !m.ctrl && reading(s)
         v.key(.Char { ch: '=' }, m, if book { Msg.TextSize(1i32) } else { Msg.InterfaceSize(1i32) })
         v.key(.Char { ch: '-' }, m, if book { Msg.TextSize(-1i32) } else { Msg.InterfaceSize(-1i32) })
     }
@@ -487,7 +492,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '/' }, shift, .Help)
     v.key(.Escape, none, .Back)
     v.key(.Enter, none, .Enter)
-    let reading = s.book.len() > 0u64
+    let reading = reading(s)
     if s.tuning || s.contents || !reading {
         v.key(.Up, none, .Move { dx: 0i64, dy: -1i64 })
         v.key(.Down, none, .Move { dx: 0i64, dy: 1i64 })
@@ -513,8 +518,16 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     }
     v.key(.Char { ch: 'd' }, none, .Keep)
     v.key(.Char { ch: 'n' }, none, .LinkNext)
-    if reading {
+    if s.book.len() > 0u64 {
+        // The voice obeys on the shelf too.
         v.key(.Space, none, .PlayPause)
+        v.key(.Char { ch: 'm' }, none, .Mute)
+        v.key(.Char { ch: '.' }, none, .Skip(1i64))
+        v.key(.Char { ch: ',' }, none, .Skip(-1i64))
+        v.key(.Char { ch: ']' }, none, .Chapter(1i64))
+        v.key(.Char { ch: '[' }, none, .Chapter(-1i64))
+    }
+    if reading {
         for m in [ui.Mods {}, ui.Mods { shift: true }] {
             v.key(.Char { ch: '>' }, m, .Speed(1i32))
             v.key(.Char { ch: '<' }, m, .Speed(-1i32))
@@ -525,14 +538,9 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
             v.key(.Up, none, .Volume(1i32))
             v.key(.Down, none, .Volume(-1i32))
         }
-        v.key(.Char { ch: 'm' }, none, .Mute)
         v.key(.Char { ch: 'z' }, none, .Sleep)
         v.key(.Char { ch: 'p' }, none, .Playback)
         v.key(.Char { ch: 'x' }, none, .Cycle(.Skip))
-        v.key(.Char { ch: '.' }, none, .Skip(1i64))
-        v.key(.Char { ch: ',' }, none, .Skip(-1i64))
-        v.key(.Char { ch: ']' }, none, .Chapter(1i64))
-        v.key(.Char { ch: '[' }, none, .Chapter(-1i64))
         v.key(.Char { ch: 'v' }, none, .Voice)
         v.key(.Char { ch: 'c' }, none, .Contents)
         v.key(.Tab, none, .Link(1i64))
@@ -543,12 +551,12 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
 
 fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     bind_keys(s, mut v)
-    let root = v.style(ui.Style { bg: .Some(rgb(if s.book.len() > 0u64 { desk(s.theme) } else { s.theme.background })) })
+    let root = v.style(ui.Style { bg: .Some(rgb(if reading(s) { desk(s.theme) } else { s.theme.background })) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         if s.front.len() > 0u64 && s.front[0].stage == Stage.Rise {
             draw_library(s, mut v)
             draw_front(s, mut v)
-        } else if s.book.len() == 0u64 {
+        } else if !reading(s) {
             draw_library(s, mut v)
         } else {
             v.col("read", ui.Box { w: .Fill, h: .Fill }) { mut v =>

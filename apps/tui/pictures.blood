@@ -89,7 +89,7 @@ fn show_pictures(mut s: App, cols: u16, rows: u16, now: u64) needs { std.sys.Std
         s.kitty.cell_w = z.x_pixels.to_f32() / z.cols.to_f32()
         s.kitty.cell_h = z.y_pixels.to_f32() / z.rows.to_f32()
     }
-    let page = !s.help && !s.toc && s.book.len() > 0u64 && s.book[0].has_text() && s.reader.page < s.reader.pages.len()
+    let page = !s.help && !s.toc && reading(s) && s.book[0].has_text() && s.reader.page < s.reader.pages.len()
     let want = ""
     if page {
         for x in shown_pictures(s) { let w = x.0; want = "${want}${s.open} ${s.reader.sec} ${w.blk} ${x.1} ${w.x} ${w.y} ${w.w} ${w.h} ${cols} ${rows} ${s.full} ${s.theme.background};" }

@@ -79,7 +79,7 @@ fn solid(cover: Thumb, w: f32, h: f32, deep: f32) -> Option<Thumb> {
             let wall = 0.3 * fade(y0 - dy, y0 + 20.0, py) * (1.0 - fade(y1 - 6.0, y1, py)) * (1.0 - fade(x1 + dx, x1 + dx + 11.0, px)) * fade(x0 - 1.0, x0 + 4.0, px)
             // Where the book touches the shelf, along its front and the bottom of its side.
             let foot = if px <= x1 { y1 } else { y1 - (px - x1) * RISE }
-            let near = 0.62 * (1.0 - fade(0.0, 7.0, py - foot)) * fade(foot - 6.0, foot, py) * fade(x0 - 2.0, x0 + 3.0, px) * (1.0 - fade(x1 + dx - 2.0, x1 + dx + 7.0, px))
+            let near = 0.78 * (1.0 - fade(0.0, 10.0, py - foot)) * fade(foot - 6.0, foot, py) * fade(x0 - 2.0, x0 + 3.0, px) * (1.0 - fade(x1 + dx - 2.0, x1 + dx + 7.0, px))
             let c = Ink { r: 0.0, g: 0.0, b: 0.0, a: wall + near * (1.0 - wall) }
             // Tops of the pages, between the two boards.
             let u = (y0 - py) / dy

@@ -22,7 +22,7 @@ const NARROW: f32 = 610.0
 fn narrow(s: App) -> bool { s.w < NARROW }
 
 /// Height of the player under the pages.
-fn bar_bottom(s: App) -> f32 { if narrow(s) && s.book.len() > 0u64 && s.book[0].has_audio() { 100.0 } else { 64.0 } }
+fn bar_bottom(s: App) -> f32 { if narrow(s) && reading(s) && s.book[0].has_audio() { 100.0 } else { 64.0 } }
 
 /// How tall a book face is at its current size.
 @derive(Copy)

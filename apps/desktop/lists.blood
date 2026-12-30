@@ -33,17 +33,17 @@ fn show_row(mut l: ui.VList, row: u64, h: f32, view: f32) { show_at(mut l, row.t
 fn panel_h(s: App) -> f32 { std.num.max<f32>(s.h - BAR_TOP - bar_bottom(s) - 28.0, 112.0) }
 
 /// What the settings panel shows: over the library there is no book text to size and no font to pick.
-fn panel_fields(s: App) -> Vec<redwell.settings.Field> { redwell.settings.panel_fields(s.book.len() > 0u64) }
+fn panel_fields(s: App) -> Vec<redwell.settings.Field> { redwell.settings.panel_fields(reading(s)) }
 
 @derive(Copy, Eq)
 enum TuneRow { Size, Interface, Field(u64), Font(u64) }
 
 fn tune_rows(s: App) -> u64 {
-    if s.book.len() > 0u64 { 2u64 + panel_fields(s).len() + s.families.len() } else { 1u64 + panel_fields(s).len() }
+    if reading(s) { 2u64 + panel_fields(s).len() + s.families.len() } else { 1u64 + panel_fields(s).len() }
 }
 
 fn tune_row(s: App, i: u64) -> TuneRow {
-    if s.book.len() == 0u64 { return if i == 0u64 { .Interface } else { .Field(i - 1u64) } }
+    if !reading(s) { return if i == 0u64 { .Interface } else { .Field(i - 1u64) } }
     let n = panel_fields(s).len()
     if i == 0u64 { .Size } else if i == 1u64 { .Interface } else if i <= n + 1u64 { .Field(i - 2u64) } else { .Font(i - 2u64 - n) }
 }

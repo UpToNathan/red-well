@@ -138,6 +138,8 @@ struct App {
     help: bool
     wheel: f32
     book: Vec<redwell.session.Session>
+    /// Whether the shelf is on screen while `book` plays on.
+    shelved: bool = false
     open_ix: u64
     reader: redwell.session.Reader
     turning: Vec<Turning>
@@ -216,11 +218,19 @@ priv fn watch_files(mut s: App) needs { std.sys.Fs } {
     apply_settings(mut s)
 }
 
-fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
-    if s.book.len() > 0u64 {
-        s.book[0].close()
-        s.book.clear()
-    }
+/// Whether a book is on screen, not only heard.
+fn reading(s: App) -> bool { s.book.len() > 0u64 && !s.shelved }
+
+/// Back to the shelf. A book that is being read aloud goes on; one that is silent is closed.
+priv fn leave_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if !s.book[0].playing { close_book(mut s); return }
+    s.book[0].save()
+    s.shelved = true
+    clear_page(mut s)
+}
+
+/// Puts away everything that belongs to an open page, so the shelf can be shown.
+priv fn clear_page(mut s: App) {
     s.turning.clear()
     s.front.clear()
     s.contents = false
@@ -229,8 +239,26 @@ fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.E
     s.arranged = s.arranged + 1u64
 }
 
+fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if s.book.len() > 0u64 {
+        s.book[0].close()
+        s.book.clear()
+    }
+    s.shelved = false
+    clear_page(mut s)
+}
+
 fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if i >= s.items.len() { return }
+    if s.shelved && s.items[i].key == s.book[0].item.key {
+        // The one that is playing: back to its page, which followed the voice meanwhile.
+        s.shelved = false
+        s.open_ix = i
+        s.pick = place_of(s, i)
+        s.covers[i].flat_tried = false
+        if s.book[0].has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: false }) }
+        return
+    }
     if !s.far.here(s.items[i]) { return }
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
@@ -245,7 +273,7 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
 /// Opens the book the reader is waiting for once it is here.
 priv fn watch_server(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(key) = s.far.poll(s.now_ns) else { return }
-    if s.book.len() > 0u64 { return }
+    if reading(s) { return }
     for i in 0u64..s.items.len() { if s.items[i].key == key { open_book(mut s, i); return } }
 }
 
@@ -360,7 +388,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
     } else if s.contents {
         s.toc_pick = step(s.toc_pick, dy, s.entries.len())
         show_row(mut s.toc, s.toc_pick, ROW_H, panel_h(s))
-    } else if s.book.len() == 0u64 {
+    } else if !reading(s) {
         s.pick = step_shelf(s, dx, dy)
         show_pick(mut s)
     }
@@ -409,13 +437,13 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
         .Close => { close_window(mut s, mut c); return }
         .Hide => { hide(mut s); return }
         .Keep => {
-            if s.book.len() > 0u64 { s.book[0].toggle_keep() }
+            if reading(s) { s.book[0].toggle_keep() }
             else if s.pick < s.order.len() { s.keys = true; s.far.toggle_keep(s.items[s.order[s.pick]]) }
             return
         }
         .LinkNext => {
             let at = std.sys.Clock.wall().ns
-            if s.book.len() > 0u64 { s.book[0].link_next(at) }
+            if reading(s) { s.book[0].link_next(at) }
             else if s.pick < s.order.len() { s.keys = true; s.far.link_next(s.items[s.order[s.pick]], at) }
             return
         }
@@ -439,11 +467,11 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
     if m is .Back && s.help { s.help = false; return }
     if m is .Back && s.tuning { s.tuning = false; return }
     if m is .Back && s.playback { s.playback = false; return }
-    if m is .Enter && s.book.len() == 0u64 { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
+    if m is .Enter && !reading(s) { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
     if m is .Back { s.far.opening = "" }
-    if s.book.len() == 0u64 { return }
+    if s.book.len() == 0u64 || m is .Back && s.shelved { return }
     match m {
-        .Back => { if s.contents { s.contents = false } else { close_book(mut s) } }
+        .Back => { if s.contents { s.contents = false } else { leave_book(mut s) } }
         .PlayPause => { let on = !s.book[0].playing; s.book[0].set_playing(on) }
         .Speed(by) => { s.settings.change_speed(by); change_settings(mut s) }
         .SpeedTo(percent) => { s.settings.speed = percent; change_settings(mut s) }

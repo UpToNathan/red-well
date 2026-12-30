@@ -3,7 +3,7 @@
 /// `redwell --shot out.png WxH [step ...]` draws off-screen instead (steps: open=TITLE, next,
 /// `record=DIR` saves every later moment as 60 numbered frames a second, `WxH@2` at double size,
 /// `voice=MS` shows the narration running from there. More steps: next,
-/// prev, half, section=N, link, goback, play=SECONDS, autoturn, contents, seek=MS, settings, playback, sleep, speed=PERCENT), for checking the look without a display.
+/// prev, half, section=N, link, goback, back, play=SECONDS, autoturn, contents, seek=MS, settings, playback, sleep, speed=PERCENT), for checking the look without a display.
 namespace redwell.desktop
 
 priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -22,9 +22,9 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         if s.again { sh.frame() }
         return
     }
-    sh.every("tick", std.time.millis(if s.book.len() > 0u64 { 30i64 } else { 500i64 }), .Tick)
+    sh.every("tick", std.time.millis(if reading(s) { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
     if s.turning.len() > 0u64 || moving(s) { sh.every("frame", std.time.millis(8i64), .Frame) }
-    if s.waiting && s.book.len() == 0u64 { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+    if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
 }
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
@@ -55,7 +55,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
         r.font(FACE_UI_STRONG, family, 2u8)
         s.loaded_ui = s.settings.interface_font.clone()
     }
-    if s.book.len() == 0u64 { arrange(mut s) }
+    if !reading(s) { arrange(mut s) }
     let changed = false
     if s.loaded_scale != s.settings.interface_size {
         let _ = r.with_window(ui.app.MAIN) { mut win =>
@@ -65,7 +65,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
         }
     }
     let _ = r.with_window(ui.app.MAIN) { mut win =>
-        let reading = s.book.len() > 0u64
+        let reading = reading(s)
         if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
         if !reading { changed = relight(mut win, mut s) || changed }
         if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
@@ -103,7 +103,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
             s.last_ns = 0u64
             changed = true
         }
-        if s.book.len() > 0u64 && s.book[0].has_text() && s.turning.len() == 0u64 {
+        if reading && s.book[0].has_text() && s.turning.len() == 0u64 {
             changed = flow(win, mut s) || changed
             // Drawings are in the page's colors, so another theme needs them again.
             let owner = "${s.open_ix} ${s.theme.background} ${s.theme.foreground}"
@@ -111,7 +111,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
             changed = load_pictures(mut win, mut s) || changed
         }
     }
-    if s.book.len() == 0u64 {
+    if !reading(s) {
         let was = s.shelf_for
         fit_shelf(mut s)
         changed = changed || was != s.shelf_for
@@ -319,6 +319,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
         else if a.starts_with("section=") { if s.book.len() > 0u64 { s.book[0].go_to_section(number(a[8..a.len()])) }; wait = 300u64 }
         else if a == "link" { msg = .Link(1i64) }
         else if a == "goback" { msg = .GoBack }
+        else if a == "back" { msg = .Back }
         else if a == "contents" { msg = .Contents; wait = 500u64 }
         else if a == "playback" { msg = .Playback; wait = 500u64 }
         else if a == "sleep" { msg = .Sleep; wait = 500u64 }
