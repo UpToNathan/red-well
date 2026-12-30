@@ -418,7 +418,7 @@ priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, 
 
 priv fn draw_help(s: App, mut v: ui.View<Msg>) {
     let card = floating(s, mut v, ui.Insets.all(18.0))
-    let cap = v.style(ui.Style { bg: .Some(tint(s, 0.06)), border_w: 1.0, border: .Some(tint(s, 0.12)), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0) })
+    let cap = v.style(ui.Style { bg: .Some(tint(s, 0.06)), border_w: 1.0, border: .Some(rgb(s.theme.border)), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0) })
     let key = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_SMALL, FACE_UI_MEDIUM) })
     let what = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_TEXT, FACE_UI) })
     outside(mut v, .Help)

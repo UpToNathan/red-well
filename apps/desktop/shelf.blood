@@ -434,15 +434,12 @@ priv struct Case { wall: u32, board: u32, ink: u32, soft: u32, name: u32 }
 priv fn case_colors(s: App) -> Case {
     if !wooden(s) { return Case { wall: s.theme.background, board: s.theme.background, ink: s.theme.foreground, soft: s.theme.foreground_muted, name: s.theme.foreground } }
     let board = s.theme.shelf
-    let wall = redwell.theme.mix(board, 0u32, 38u32)
-    let ink = on_wood(board)
-    Case { wall, board, ink, soft: redwell.theme.mix(ink, board, 12u32), name: on_wood(wall) }
+    let ink = s.theme.shelf_foreground
+    Case { wall: s.theme.wall, board, ink, soft: redwell.theme.mix(ink, board, 12u32), name: s.theme.wall_foreground }
 }
 
 /// The wood before its grain, which darkens it again.
 priv fn bare(c: u32) -> u32 { redwell.theme.mix(c, redwell.theme.as_bright(c, 212u32), if redwell.theme.luma(c) > 118u32 { 30u32 } else { 19u32 }) }
-
-priv fn on_wood(c: u32) -> u32 { if redwell.theme.luma(c) > 118u32 { 0x1c130bu32 } else { 0xf6eee2u32 } }
 
 /// The top board of the case: the books scroll away under it.
 priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {

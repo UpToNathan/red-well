@@ -17,6 +17,9 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
     "primary_foreground": "#e1e2e7",
     "highlight": "#8c6c3e",
     "shelf": "#7c9cc4",
+    "shelf_foreground": "#142a55",
+    "wall": "#4d617a",
+    "wall_foreground": "#e1e2e7",
     "lamp": "#c9aaf8"
   },
   "dark": {
@@ -29,12 +32,23 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
 
 - The Theme setting picks the side: Light, Dark, or System, which follows the desktop's light or dark
   mode as it changes. A side the file leaves out uses the built-in colors.
-- `background` and `foreground` are required on each side, and must be light or dark to match it.
-  Other missing keys fall back to the built-in colors.
-- `highlight` is the band behind the words being read aloud; it defaults to `primary`.
-- `shelf` is the color of the bookcase; the wood grain is drawn over it. `lamp` is the light of the
-  lamps in it. Red Well does not work them out from the other colors: without them the bookcase is
-  brown wood under warm lamps. Muted colors look most like wood, and a lamp shows best in a color that
-  differs from the shelf.
+- Red Well never guesses a color from the others; it only mixes shades of the ones it has. Only
+  `background` and `foreground` are required on each side, and must be light or dark to match it. A
+  color left out is the built-in one, except `highlight`, which is `primary`.
 - A file with one set of colors and no `light` or `dark` counts for the side its colors suit.
   Unknown keys are ignored.
+
+| Color | Where |
+| --- | --- |
+| `background`, `foreground` | The page and its text |
+| `foreground_muted` | Less important text: page numbers, times, hints |
+| `highlight` | The band behind the words being read aloud |
+| `primary`, `primary_foreground` | Links, headings in the terminal, buttons and the chosen line; the text on them |
+| `surface` | The ground behind an opening book |
+| `surface_raised`, `border` | Panels and their edge |
+| `shelf`, `shelf_foreground` | The boards of the bookcase and the titles on them |
+| `wall`, `wall_foreground` | The back of the bookcase and the names on it |
+| `lamp` | The light of the lamps in the bookcase |
+
+The wood grain is drawn over `shelf` and `wall`. Muted colors look most like wood, `wall` is best the
+darker of the two, and the lamps show best in a color that differs from both.

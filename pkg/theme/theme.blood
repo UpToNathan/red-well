@@ -14,8 +14,12 @@ pub struct Theme {
     pub primary_foreground: u32
     /// Band behind the sentence and word being read aloud.
     pub highlight: u32
-    /// The bookshelf in the library.
+    /// The boards of the bookcase in the library, and the titles on them.
     pub shelf: u32
+    pub shelf_foreground: u32
+    /// The back of the bookcase behind the books, and the names on it.
+    pub wall: u32
+    pub wall_foreground: u32
     /// The light of the lamps in it.
     pub lamp: u32
 }
@@ -31,7 +35,8 @@ pub fn light() -> Theme {
     Theme {
         dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
         border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
-        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32, lamp: 0xffbc76u32
+        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32, shelf_foreground: 0x1c130bu32,
+        wall: 0x725a42u32, wall_foreground: 0xf6eee2u32, lamp: 0xffbc76u32
     }
 }
 
@@ -39,7 +44,8 @@ pub fn dark() -> Theme {
     Theme {
         dark: true, background: 0x15151au32, surface: 0x1e1e25u32, surface_raised: 0x292932u32,
         border: 0x34343fu32, foreground: 0xd3d1cbu32, foreground_muted: 0x85838au32,
-        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32, lamp: 0xffbc76u32
+        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32, shelf_foreground: 0xf6eee2u32,
+        wall: 0x2e2018u32, wall_foreground: 0xf6eee2u32, lamp: 0xffbc76u32
     }
 }
 
@@ -147,6 +153,9 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
         primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
         highlight: color(text, "highlight") ?? primary
         shelf: color(text, "shelf") ?? d.shelf
+        shelf_foreground: color(text, "shelf_foreground") ?? d.shelf_foreground
+        wall: color(text, "wall") ?? d.wall
+        wall_foreground: color(text, "wall_foreground") ?? d.wall_foreground
         lamp: color(text, "lamp") ?? d.lamp
     })
 }
@@ -182,7 +191,7 @@ test "theme file: required keys, fallbacks, one side only" {
     assert v.highlight == 0xff0000u32
     assert v.border == dark().border
     // Nothing is guessed from the other colors: the bookcase stays wood under warm lamps.
-    assert v.shelf == dark().shelf && v.lamp == dark().lamp
+    assert v.shelf == dark().shelf && v.wall == dark().wall && v.lamp == dark().lamp
     assert mix(0x000000u32, 0xffffffu32, 50u32) == 0x7f7f7fu32
     assert Theme.parse(file, false) is .None
     assert Theme.parse("{}", true) is .None
@@ -193,9 +202,9 @@ test "theme file: a light and a dark side" {
     let file = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}, \"dark\": {\"background\": \"#101010\", \"foreground\": \"#eeeeee\"}}"
     assert (Theme.parse(file, false) ?? dark()).background == 0xfafafau32
     assert (Theme.parse(file, true) ?? light()).background == 0x101010u32
-    let own = "{\"background\": \"#1a1b26\", \"foreground\": \"#c0caf5\", \"shelf\": \"#2f3b52\", \"lamp\": \"#c8b4f9\"}"
+    let own = "{\"background\": \"#1a1b26\", \"foreground\": \"#c0caf5\", \"shelf\": \"#2f3b52\", \"shelf_foreground\": \"#c0caf5\", \"wall\": \"#1d2533\", \"lamp\": \"#c8b4f9\"}"
     let mine = Theme.parse(own, true) ?? light()
-    assert mine.shelf == 0x2f3b52u32 && mine.lamp == 0xc8b4f9u32
+    assert mine.shelf == 0x2f3b52u32 && mine.shelf_foreground == 0xc0caf5u32 && mine.wall == 0x1d2533u32 && mine.lamp == 0xc8b4f9u32
     let half = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}}"
     assert Theme.parse(half, true) is .None
 }

@@ -20,7 +20,7 @@ fn tint(s: App, alpha: f32) -> ui.Color { rgb(s.theme.foreground).with_alpha(alp
 fn floating(s: App, mut v: ui.View<Msg>, pad: ui.Insets) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(rgb(s.theme.surface_raised)), radius: 10.0, pad, clip_children: true, overlay: true
-        border_w: 1.0, border: .Some(tint(s, if s.theme.dark { 0.1 } else { 0.08 }))
+        border_w: 1.0, border: .Some(rgb(s.theme.border))
         shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.2 }
     })
 }
