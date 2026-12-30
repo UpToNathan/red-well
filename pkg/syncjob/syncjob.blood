@@ -51,7 +51,7 @@ pub fn start_linker() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if redwell.library.held("${redwell.library.maps_dir()}/linker.lock") { return }
     let me: Option<str> = try { std.sys.Process.self_path()? }
     let .Some(exe) = me else { return }
-    let worker = std.path.join(std.path.parent(exe) ?? ".", if std.os.target() is .Windows { "redwell-sync.exe" } else { "redwell-sync" })
+    let worker = std.path.join(std.path.parent(redwell.library.slashes(exe)) ?? ".", if std.os.target() is .Windows { "redwell-sync.exe" } else { "redwell-sync" })
     if !(std.sys.Fs.exists(worker) ?? false) { return }
     if std.os.target() is .Windows {
         let cmd = std.sys.command(worker)

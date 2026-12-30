@@ -78,7 +78,7 @@ priv fn resolve(opf_dir: str, href: str) -> str {
     let h = percent_decode(href)
     let cut = h.find("#") ?? h.len()
     let h2 = h[0..cut].clone()
-    if opf_dir.is_empty() { std.path.normalize_in(.Posix, h2) } else { std.path.normalize_in(.Posix, std.path.join_in(.Posix, opf_dir, h2)) }
+    if opf_dir.is_empty() { std.path.normalize(h2) } else { std.path.normalize(std.path.join(opf_dir, h2)) }
 }
 
 priv fn rootfile_path(a: zip.Archive) -> str fails { EpubError } {
@@ -104,7 +104,7 @@ priv struct Opf {
 
 priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
     let data = part(a, opf_path)?
-    let dir = std.path.parent_in(.Posix, opf_path) ?? ""
+    let dir = std.path.parent(opf_path) ?? ""
     let manifest = Map.new<str, str>()
     let spine_ids = Vec.new<str>()
     let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "" }
@@ -145,7 +145,7 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
 priv fn read_ncx(a: zip.Archive, path: str) -> Map<str, str> fails { EpubError } {
     let names = Map.new<str, str>()
     let data = part(a, path)?
-    let dir = std.path.parent_in(.Posix, path) ?? ""
+    let dir = std.path.parent(path) ?? ""
     let label = ""
     let in_label = false
     scan(data, { t, buf =>
@@ -283,7 +283,7 @@ priv fn link_target(path: str, href: str) -> str {
     if href.is_empty() { return "" }
     if href.starts_with("http:") || href.starts_with("https:") || href.starts_with("mailto:") { return href.clone() }
     let cut = href.find("#") ?? href.len()
-    let file = if cut == 0u64 { path.clone() } else { resolve(std.path.parent_in(.Posix, path) ?? "", href[0..cut].clone()) }
+    let file = if cut == 0u64 { path.clone() } else { resolve(std.path.parent(path) ?? "", href[0..cut].clone()) }
     let id = if cut < href.len() { percent_decode(href[cut + 1u64..href.len()].clone()) } else { "" }
     "${file}#${id}"
 }
@@ -293,7 +293,7 @@ priv fn link_target(path: str, href: str) -> str {
 priv fn picture_block(file: zip.Archive, path: str, t: xml.Token, buf: [u8], look: Look, r: Rule, href: str) -> Option<redwell.text.Block> {
     let src = attribute(t, buf, if t.named(buf, "img") { "src" } else { "href" })
     if src.is_empty() || src.starts_with("data:") || src.starts_with("http") { return .None }
-    let at = resolve(std.path.parent_in(.Posix, path) ?? "", src)
+    let at = resolve(std.path.parent(path) ?? "", src)
     let raw: Option<Vec<u8>> = try { part(file, at)? }
     let .Some(bytes) = raw else { return .None }
     let .Some(head) = image.probe(bytes, image.Caps.default()) else { return .None }
@@ -338,7 +338,7 @@ priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Ve
         if t.kind is .EndTag && is_skipped(t, buf) { if skip > 0u32 { skip = skip - 1u32 }; return false }
         if skip > 0u32 {
             if is_start(t) && t.named(buf, "link") && attribute(t, buf, "href").lower().ends_with(".css") {
-                let at = resolve(std.path.parent_in(.Posix, path) ?? "", attribute(t, buf, "href"))
+                let at = resolve(std.path.parent(path) ?? "", attribute(t, buf, "href"))
                 if rd.sheet_at.lookup(at) is .None {
                     let rules = Map.new<str, Rule>()
                     let raw: Option<Vec<u8>> = try { part(rd.file, at)? }
@@ -477,7 +477,7 @@ priv fn find_cover(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EpubError 
     let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
     let opf_path = rootfile_path(a)?
     let data = part(a, opf_path)?
-    let dir = std.path.parent_in(.Posix, opf_path) ?? ""
+    let dir = std.path.parent(opf_path) ?? ""
     let by_id = Map.new<str, str>()
     let meta_id = ""
     let href = ""

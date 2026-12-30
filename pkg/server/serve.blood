@@ -27,7 +27,7 @@ priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
             if n is .Some(p) && p > 0u64 && p < 65535u64 { w.port = p.to_u16() } else { w.bad = true }
         }
         else if a.starts_with("-") { w.bad = true }
-        else { w.folders.push(try { std.path.resolve(a)? } catch { _ => a.clone() }) }
+        else { w.folders.push(redwell.library.whole_path(a)) }
     }
     w
 }
