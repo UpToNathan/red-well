@@ -22,14 +22,18 @@ fetched as you listen; `D` keeps a whole book for when the server is out of reac
 book goes both ways. Any number of computers can be servers and readers at once. All of it is in [docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
 
 ## Status
-Early, and Linux only for now. Reading, listening, the shelf, themes and both apps work. Linking voice
-to text works but is still being tuned.
+Early. Reading, listening, the shelf, themes and both apps work. Linking voice to text works but is
+still being tuned. Linux is where it is used every day; macOS (15 or newer) and Windows are new. Windows
+cannot link voices to texts yet, but shows the links a server with Linux or macOS made.
 
 ## Installing with Nix
     nix run https://github.com/UpToNathan/red-well/archive/main.tar.gz
 
 The same address works as a flake input. The short `github:` form does not: Nix cannot read this
 repository's SHA-256 commit ids.
+
+## Installing with npm
+Not published yet. [docs/NPM.md](docs/NPM.md) has how the packages are made, tried and published.
 
 ## Building
 Everything comes from `devenv` (Blood itself is installed into `.blood`, not globally).
@@ -40,6 +44,9 @@ Everything comes from `devenv` (Blood itself is installed into `.blood`, not glo
     blood pkg lock                                  # after changing dependencies
     blood build apps/redwell -o target/redwell
     blood build apps/sync -o target/redwell-sync    # links voice to text; must sit beside redwell
+
+On macOS and Windows, install Blood and Bun, run `bun npm/wgpu.ts macos-arm64` (or `windows-x64`) once, then
+the same two builds.
 
 ## Linking voice to text
 `redwell serve` does this by itself, one book after the other, with

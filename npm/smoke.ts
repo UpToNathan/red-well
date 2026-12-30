@@ -84,6 +84,11 @@ const SHOTS: [string, string[]][] = [
   ["voice", ["covers", "open=Three Lamps", "play=3"]],
 ]
 // Each has its own window and card, so two at a time are enough.
+if (process.env.SMOKE_ONLY) {
+  const got = await run(here, ["--shot", path.join(out, "probe.png"), "900x640@2", "covers", "wait=90000"], 150000)
+  console.log(got.code, got.stderr)
+  process.exit(0)
+}
 for (let i = 0; i < SHOTS.length; i += 2) {
   await Promise.all(SHOTS.slice(i, i + 2).map(async ([name, steps]) => {
     const file = path.join(out, `${name}.png`)
@@ -92,6 +97,17 @@ for (let i = 0; i < SHOTS.length; i += 2) {
     report(`picture of ${name}`, got.code === 0 && existsSync(file) && Bun.file(file).size > 20000, got.stderr || `code ${got.code}`)
   }))
 }
+
+// The terminal app, in a terminal that only this script reads.
+let screen = ""
+const terminal = { cols: 100, rows: 30, data: (_: unknown, part: Uint8Array) => { screen += new TextDecoder().decode(part) } }
+const tui = Bun.spawn([...program, "--tui"], { env: { ...here, TERM: "xterm-256color" }, terminal } as any) as any
+for (let i = 0; i < 40 && !screen.includes("Paper Boats"); i++) await Bun.sleep(200)
+report("the terminal app lists the books", screen.includes("Paper Boats"), screen.includes("Paper Boats") ? "" : JSON.stringify(screen.slice(0, 300)))
+tui.terminal.write("q")
+const quit = await Promise.race([tui.exited, Bun.sleep(5000).then(() => "still running")])
+report("the terminal app quits", quit === 0, String(quit))
+if (quit === "still running") tui.kill("SIGKILL")
 
 // A server and another computer, both on this one.
 const PORT = "17390"

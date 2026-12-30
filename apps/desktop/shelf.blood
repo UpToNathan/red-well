@@ -297,7 +297,7 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
     let ink = rgb(c.ink)
     v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: LIBRARY_HEAD }, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.board))), clip_children: true }) }) { mut v =>
         if wooden(s) && piece_image(s, TOP_ROW, 0u64) is .Some(id) { v.image("wood", ui.Size { w: s.w, h: LIBRARY_HEAD }, id) }
-        v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + 8.0, right: SIDE - 2.0, bottom: if wooden(s) { 2.0 } else { 0.0 } } }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: std.num.max<f32>(SIDE + 8.0, lights() + 12.0), right: SIDE - 2.0, bottom: if wooden(s) { 2.0 } else { 0.0 } } }) { mut v =>
             let far = s.far.line(s.items)
             let count = if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }
             v.text("n", if far.is_empty() { count } else { "${count}  ·  ${far}" }, v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_TEXT, FACE_UI) }))

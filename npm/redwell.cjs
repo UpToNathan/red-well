@@ -46,7 +46,7 @@ function name_missing() {
   const gone = [...seen.matchAll(/^\s*(\S+) => not found/gm)].map((m) => m[1])
   if (!gone.length) return
   console.error(`redwell: this system lacks ${gone.join(", ")}.
-  Debian, Ubuntu:  sudo apt install fontconfig libdbus-1-3 libharfbuzz0b libpulse0 libvulkan1 libwayland-client0 libxcb-randr0 libxkbcommon0
-  Fedora:          sudo dnf install dbus-libs fontconfig harfbuzz libwayland-client libxcb libxkbcommon pulseaudio-libs vulkan-loader
-  Arch:            sudo pacman -S dbus fontconfig harfbuzz libpulse libxcb libxkbcommon vulkan-icd-loader wayland`)
+  Debian, Ubuntu:  sudo apt install fontconfig libharfbuzz0b libpulse0 libvulkan1 libwayland-client0 libxcb-randr0 libxkbcommon0
+  Fedora:          sudo dnf install fontconfig harfbuzz libwayland-client libxcb libxkbcommon pulseaudio-libs vulkan-loader
+  Arch:            sudo pacman -S fontconfig harfbuzz libpulse libxcb libxkbcommon vulkan-icd-loader wayland`)
 }

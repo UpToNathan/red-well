@@ -14,6 +14,9 @@
 | Books you asked to have linked next | `~/.local/state/redwell/sync/asked.txt` |
 | Other servers' books, as far as they are here | `~/.cache/redwell/server/` |
 
+On Windows, `~/.config/redwell` is `%APPDATA%\redwell`, `~/.local/state/redwell` is `%LOCALAPPDATA%\redwell`,
+and `~/.cache/redwell` is `%LOCALAPPDATA%\redwell\cache`.
+
 Book folders are only ever read. `redwell FOLDER` adds a folder to the library; `redwell BOOK` opens
 one book; to remove a folder, edit `library.txt`.
 
@@ -45,7 +48,8 @@ that line, so comments stay.
 
 ## Media keys and the tray
 Play, next and previous buttons on keyboards and headphones, a desktop's player widget and its lock
-screen control the open book in both apps (over MPRIS). Next and previous go by chapter.
+screen control the open book in both apps (over MPRIS). Next and previous go by chapter. On macOS the same is in
+Now Playing, on Windows in the media controls, for the desktop app; the tray icon is in the menu bar or the tray.
 In a book whose voice and text are linked, the sentence being read goes along as the track's lyrics
 (`xesam:asText`), for player widgets that show them.
 
