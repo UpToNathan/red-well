@@ -8,7 +8,7 @@
 | Your place in each book | `~/.local/state/redwell/progress/` |
 | Voice-to-text links | `~/.local/state/redwell/sync/` |
 | Order books are linked in (an author or start of a title per line) | `~/.config/redwell/sync-order.txt` |
-| Cover thumbnails | `~/.cache/redwell/covers/` |
+| Cover thumbnails and page counts | `~/.cache/redwell/covers/` |
 
 Book folders are only ever read. `redwell FOLDER` adds a folder to the library; `redwell BOOK` opens
 one book; to remove a folder, edit `library.txt`.
@@ -25,6 +25,7 @@ that line, so comments stay.
 | `interface_size` | `100`, a percentage from 80 to 200: buttons, lists, shelves, everything but the book text |
 | `speed` | `1`, from 0.5 to 3 in steps of 0.05: how fast the voice plays, at the same pitch |
 | `volume` | `100`, from 0 |
+| `skip` | `15`, `5`, `10`, `30`, `60`: seconds back or forward |
 | `theme` | `system` (whatever the desktop is in, light or dark), `light`, `dark` |
 | `highlight` | `theme`, `yellow`, `green`, `blue`, `pink`, `purple`, or `#rrggbb` |
 | `pages` | `auto`, `one`, `two` |
@@ -36,4 +37,4 @@ that line, so comments stay.
 | `group` | `none`, `author`, `series`, `format` |
 | `shelf` | `wood`, `plain` |
 
-The terminal app uses `speed`, `volume`, `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.
+The terminal app uses `speed`, `volume`, `skip`, `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.

@@ -251,7 +251,7 @@ priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.a
 priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     v.text("Keys", .{ bold: true, foreground: ink(s.theme.primary) })
     v.text("")
-    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
+    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward ${s.settings.skip()} seconds|x          skip further or less: next choice|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
     for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
     v.text("t          next theme")
@@ -277,6 +277,7 @@ priv fn playing_as(s: App) -> str {
     let out = ""
     if s.settings.speed != 100u32 { out = "   ${redwell.settings.speed_text(s.settings.speed)}×" }
     if s.book[0].muted { out = "${out}   muted" } else if s.settings.volume != 100u32 { out = "${out}   volume ${s.settings.volume}%" }
+    if s.settings.skip() != 15i64 { out = "${out}   skip ${s.settings.skip()} s" }
     let sleep = s.book[0].sleep_text()
     if !sleep.is_empty() { out = "${out}   sleep: ${sleep}" }
     out
@@ -412,8 +413,9 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, ' ') { let on = !s.book[0].playing; s.book[0].set_playing(on); return .Redraw }
     if hit(ev, terminal.KEY_RIGHT) || hit(ev, terminal.KEY_PAGE_DOWN) { let _ = s.reader.turn(mut s.book[0], 1i64, cells); return .Redraw }
     if hit(ev, terminal.KEY_LEFT) || hit(ev, terminal.KEY_PAGE_UP) { let _ = s.reader.turn(mut s.book[0], -1i64, cells); return .Redraw }
-    if hit(ev, ',') { s.book[0].skip_ms(-15000i64); return .Redraw }
-    if hit(ev, '.') { s.book[0].skip_ms(15000i64); return .Redraw }
+    if hit(ev, ',') { s.book[0].skip_ms(s.settings.skip() * -1000i64); return .Redraw }
+    if hit(ev, '.') { s.book[0].skip_ms(s.settings.skip() * 1000i64); return .Redraw }
+    if hit(ev, 'x') { s.settings.cycle(.Skip); let _ = s.settings.save(s.settings_path); return .Redraw }
     if hit(ev, '<') || hit(ev, '>') { s.settings.change_speed(if hit(ev, '>') { 1i32 } else { -1i32 }); let _ = s.settings.save(s.settings_path); return .Redraw }
     if hit(ev, terminal.KEY_UP) || hit(ev, terminal.KEY_DOWN) {
         s.book[0].muted = false

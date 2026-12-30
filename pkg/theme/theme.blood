@@ -29,7 +29,7 @@ pub fn light() -> Theme {
     Theme {
         dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
         border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
-        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xc08f5cu32
+        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32
     }
 }
 

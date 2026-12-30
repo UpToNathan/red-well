@@ -1,0 +1,209 @@
+/// Books on the shelf as solid things: the cover, the edges of the pages beside and above it, and
+/// the shade where it touches the shelf. Drawn once per book into an image. The reader looks from a
+/// little to the right and barely above; the light comes from above, and `lamps.blood` does the rest of it.
+namespace redwell.desktop
+
+/// Pixels per point.
+const FINE: f32 = 2.0
+/// Room around the book in its image, in points, for the shade around it.
+const LEFT: f32 = 1.0
+const RIGHT: f32 = 8.0
+const TOP: f32 = 4.0
+const BELOW: f32 = 6.0
+/// How far the top rises for each point of depth.
+const RISE: f32 = 0.16
+const PAGES_PER_HOUR: f32 = 26.0
+const LETTERS_PER_PAGE: f32 = 1800.0
+
+/// Printed pages in a book, roughly. Remembered next to its cover.
+fn page_count(item: redwell.library.Item) -> f32 needs { std.sys.Fs, std.sys.Env } {
+    let path = "${redwell.library.cache_dir()}/covers/${item.key}.pages"
+    let known: Option<u64> = try { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())? }
+    if known is .Some(n) { return n.to_f32() }
+    let n = if item.text.is_empty() { redwell.core.playing_ms(item.audio).to_f32() / 3600000.0 * PAGES_PER_HOUR }
+        else { redwell.epub.letters(item.text).to_f32() / LETTERS_PER_PAGE }
+    let _ = redwell.library.write_file(path, "${n.to_u64()}")
+    n
+}
+
+/// How deep a book looks, in points: seen nearly head-on, even a doorstop shows only a sliver.
+fn depth_of(pages: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(1.0 + pages * 0.0045, 1.5), MAX_DEEP) }
+const MAX_DEEP: f32 = 6.5
+
+fn clamp01(x: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(x, 0.0), 1.0) }
+fn fade(from: f32, to: f32, x: f32) -> f32 { let t = clamp01((x - from) / (to - from)); t * t * (3.0 - 2.0 * t) }
+
+/// A color being mixed, 0 to 255 each, with how much of what is behind it is hidden.
+@derive(Copy)
+priv struct Ink { r: f32, g: f32, b: f32, a: f32 }
+
+priv fn Ink.over(under: Ink, top: Ink) -> Ink {
+    let a = top.a + under.a * (1.0 - top.a)
+    if a <= 0.0 { return under }
+    let k = top.a / a
+    Ink { r: under.r + (top.r - under.r) * k, g: under.g + (top.g - under.g) * k, b: under.b + (top.b - under.b) * k, a }
+}
+
+/// Light above 0 brightens toward white, below 0 dims.
+priv fn Ink.lit(c: Ink, light: f32) -> Ink {
+    if light < 0.0 { return Ink { r: c.r * (1.0 + light), g: c.g * (1.0 + light), b: c.b * (1.0 + light), a: c.a } }
+    Ink { r: c.r + (255.0 - c.r) * light, g: c.g + (255.0 - c.g) * light, b: c.b + (255.0 - c.b) * light, a: c.a }
+}
+
+/// The book with this cover, `w` by `h` points, and the pages behind it, `deep` points.
+fn solid(cover: Thumb, w: f32, h: f32, deep: f32) -> Option<Thumb> {
+    let fw = (w * FINE).to_u32()
+    let fh = (h * FINE).to_u32()
+    let made: Option<image.Image> = try { image.resize(image.Image { w: cover.w, h: cover.h, pixels: cover.rgba.clone() }, fw, fh)? }
+    let .Some(front) = made else { return .None }
+    let iw = ((LEFT + w + deep + RIGHT) * FINE).to_u64()
+    let ih = ((TOP + deep * RISE + h + BELOW) * FINE).to_u64()
+    let out = Vec.filled<u8>(iw * ih * 4u64, 0u8)
+    let x0 = LEFT * FINE
+    let x1 = x0 + fw.to_f32()
+    let y0 = std.f32.floor((TOP + deep * RISE) * FINE)
+    let y1 = y0 + fh.to_f32()
+    let dx = deep * FINE
+    let dy = deep * RISE * FINE
+    let board = edge_color(front)
+    let gutter = x0 + fw.to_f32() * 0.052
+    let y = 0u64
+    while y < ih {
+        let py = y.to_f32() + 0.5
+        let x = 0u64
+        while x < iw {
+            let px = x.to_f32() + 0.5
+            // Little light gets between the book and the wall.
+            let wall = 0.3 * fade(y0 - dy, y0 + 20.0, py) * (1.0 - fade(y1 - 6.0, y1, py)) * (1.0 - fade(x1 + dx, x1 + dx + 11.0, px)) * fade(x0 - 1.0, x0 + 4.0, px)
+            // Where the book touches the shelf, along its front and the bottom of its side.
+            let foot = if px <= x1 { y1 } else { y1 - (px - x1) * RISE }
+            let near = 0.62 * (1.0 - fade(0.0, 7.0, py - foot)) * fade(foot - 6.0, foot, py) * fade(x0 - 2.0, x0 + 3.0, px) * (1.0 - fade(x1 + dx - 2.0, x1 + dx + 7.0, px))
+            let c = Ink { r: 0.0, g: 0.0, b: 0.0, a: wall + near * (1.0 - wall) }
+            // Tops of the pages, between the two boards.
+            let u = (y0 - py) / dy
+            if u > -0.5 / dy && u < 1.0 + 0.5 / dy && py < y0 {
+                let lx = px - u * dx
+                let edge = clamp01(lx - x0 + 0.5) * clamp01(x1 - lx + 0.5) * clamp01((1.0 - u) * dy + 0.5)
+                if edge > 0.0 { c = c.over(leaf(u, dx, 0.1, lx - x0, board)) }
+                c.a = std.num.max<f32>(c.a, 0.0)
+                if edge < 1.0 { c.a = c.a * edge }
+            }
+            // Fore edge.
+            if px > x1 && px < x1 + dx + 0.5 {
+                let k = clamp01((px - x1) / dx)
+                let ly = py + k * dy
+                let edge = clamp01(ly - y0 + 0.5) * clamp01(y1 - ly + 0.5) * clamp01(x1 + dx - px + 0.5)
+                if edge > 0.0 {
+                    let side = leaf(k, dx, -0.05 - 0.05 * k - 0.16 * (ly - y0) / fh.to_f32(), 99.0, board)
+                    // The pages stop short of the shelf; the boards carry the book.
+                    side = side.lit(-0.5 * fade(y1 - 5.0, y1 - 1.0, ly))
+                    side.a = edge
+                    c = c.over(side)
+                }
+            }
+            if px > x0 && px < x1 && py > y0 && py < y1 {
+                let i = (((py - y0).to_u64() * fw.to_u64()) + (px - x0).to_u64()) * 4u64
+                let f = Ink { r: front.pixels[i].to_f32(), g: front.pixels[i + 1u64].to_f32(), b: front.pixels[i + 2u64].to_f32(), a: 1.0 }
+                // The light is above: strongest at the head of the book.
+                let t = (py - y0) / fh.to_f32()
+                f = f.lit(0.07 * (1.0 - t) * (1.0 - t) - 0.17 * t)
+                // The groove where the cover bends, and the round of the spine.
+                let g = (px - gutter) / 2.2
+                f = f.lit(-0.2 * std.f32.exp(0.0 - g * g))
+                let l = (px - gutter - 5.0) / 2.6
+                f = f.lit(0.09 * std.f32.exp(0.0 - l * l))
+                f = f.lit(-0.16 * (1.0 - fade(x0, x0 + 5.0, px)))
+                // The board's edges catch the light above and lose it below.
+                if py < y0 + 1.5 { f = f.lit(0.3) } else if px < x0 + 1.0 { f = f.lit(0.1) }
+                if py > y1 - 1.5 || px > x1 - 1.5 { f = f.lit(-0.2) }
+                // Corners worn a little round.
+                let cx = std.num.max<f32>(std.num.max<f32>(x0 + 2.5 - px, px - x1 + 2.5), 0.0)
+                let cy = std.num.max<f32>(std.num.max<f32>(y0 + 2.5 - py, py - y1 + 2.5), 0.0)
+                f.a = clamp01(3.0 - std.f32.sqrt(cx * cx + cy * cy))
+                c = c.over(f)
+            }
+            let i = (y * iw + x) * 4u64
+            out[i] = c.r.to_u8()
+            out[i + 1u64] = c.g.to_u8()
+            out[i + 2u64] = c.b.to_u8()
+            out[i + 3u64] = (clamp01(c.a) * 255.0).to_u8()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Some(Thumb { w: iw.to_u32(), h: ih.to_u32(), rgba: out })
+}
+
+/// The fore edge of a book `h` high and `deep` deep as a black shape, to dim it with.
+fn fore_edge(h: f32, deep: f32) -> Thumb {
+    let iw = std.f32.ceil(deep * FINE).to_u64()
+    let rise = deep * RISE * FINE
+    let ih = (std.f32.ceil(rise) + h * FINE).to_u64()
+    let out = Vec.filled<u8>(iw * ih * 4u64, 0u8)
+    let y = 0u64
+    while y < ih {
+        let x = 0u64
+        while x < iw {
+            // From the lower left corner, up.
+            let ly = ih.to_f32() - y.to_f32() - 0.5 - (x.to_f32() + 0.5) / iw.to_f32() * rise
+            out[(y * iw + x) * 4u64 + 3u64] = (clamp01(ly + 0.5) * clamp01(h * FINE - ly + 0.5) * 255.0).to_u8()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    Thumb { w: iw.to_u32(), h: ih.to_u32(), rgba: out }
+}
+
+/// What the boards are covered in: the average color down the outer edge of the cover.
+priv fn edge_color(front: image.Image) -> Ink {
+    let c = Ink { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let w = front.w.to_u64()
+    let n = 0.0f32
+    let y = 0u64
+    while y < front.h.to_u64() {
+        for x in w * 9u64 / 10u64..w {
+            let i = (y * w + x) * 4u64
+            c.r = c.r + front.pixels[i].to_f32()
+            c.g = c.g + front.pixels[i + 1u64].to_f32()
+            c.b = c.b + front.pixels[i + 2u64].to_f32()
+            n = n + 1.0
+        }
+        y = y + 4u64
+    }
+    if n > 0.0 { c.r = c.r / n; c.g = c.g / n; c.b = c.b / n }
+    c
+}
+
+/// The edge of the book `u` of the way from the front board to the back one: board, pages, board.
+/// `along` is the distance from the spine, whose cloth covers the end of the pages.
+priv fn leaf(u: f32, dx: f32, light: f32, along: f32, cloth: Ink) -> Ink {
+    let at = u * dx
+    if at < 0.9 || dx - at < 0.9 || along < 2.5 { return cloth.lit(light - 0.12) }
+    let c = Ink { r: 226.0, g: 215.0, b: 194.0, a: 1.0 }
+    // Bundles of pages, and the shade of the boards on both sides of them.
+    let line = (speck(at.to_i64(), 3i64, 5u32) - 0.5) * 0.16
+    let shade = 0.34 * (1.0 - fade(0.0, 3.0, at - 0.9)) + 0.16 * (1.0 - fade(0.0, 2.0, dx - 0.9 - at))
+    c.lit(std.num.min<f32>(light + line - shade, 0.12))
+}
+
+/// A plain cloth cover for a book without art; the title is written over it.
+fn cloth(key: str) -> Thumb {
+    let n = 0u32
+    let i = 0u64
+    while i < key.len() { n = (n * 31u32 + key.byte(i).to_u32()) % 65521u32; i = i + 1u64 }
+    let hues: [u32; 6] = [0x6b2f2b, 0x2f4a5a, 0x3c5140, 0x5a4a34, 0x4a3a56, 0x3b3f4a]
+    let c = hues[(n % 6u32).to_u64()]
+    let w = 112u64
+    let h = 168u64
+    let out = Vec.filled<u8>(w * h * 4u64, 255u8)
+    let k = 0u64
+    while k < w * h {
+        // Threads, crossing.
+        let t = (speck((k % w).to_i64(), (k / w / 3u64).to_i64(), 7u32) + speck((k % w / 3u64).to_i64(), (k / w).to_i64(), 8u32) - 1.0) * 9.0
+        out[k * 4u64] = (((c >> 16u32) & 255u32).to_f32() + t).to_u8()
+        out[k * 4u64 + 1u64] = (((c >> 8u32) & 255u32).to_f32() + t).to_u8()
+        out[k * 4u64 + 2u64] = ((c & 255u32).to_f32() + t).to_u8()
+        k = k + 1u64
+    }
+    Thumb { w: 112u32, h: 168u32, rgba: out }
+}

@@ -4,7 +4,7 @@ namespace redwell.settings
 
 /// A setting chosen from a short list. `names` is the order apps offer them in.
 @derive(Copy, Eq, Show)
-pub enum Field { Theme, Highlight, Pages, PageTurn, Spacing, Margins, Justify, Sort, Group, Shelf }
+pub enum Field { Theme, Highlight, Pages, PageTurn, Spacing, Margins, Justify, Sort, Group, Shelf, Skip }
 
 @derive(Copy, Eq, Show)
 pub enum Turn { Curl, Slide, None }
@@ -25,7 +25,7 @@ pub const SYSTEM_FONT: str = "system"
 
 pub fn fields() -> Vec<Field> {
     let v = Vec.new<Field>()
-    for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Sort, .Group, .Shelf] { v.push(f) }
+    for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Sort, .Group, .Shelf, .Skip] { v.push(f) }
     v
 }
 
@@ -41,7 +41,7 @@ pub fn Field.key(f: Field) -> str {
     match f {
         .Theme => "theme", .Highlight => "highlight", .Pages => "pages", .PageTurn => "page_turn"
         .Spacing => "line_spacing", .Margins => "margins", .Justify => "justify"
-        .Sort => "sort", .Group => "group", .Shelf => "shelf"
+        .Sort => "sort", .Group => "group", .Shelf => "shelf", .Skip => "skip"
     }
 }
 
@@ -49,7 +49,7 @@ pub fn Field.label(f: Field) -> str {
     match f {
         .Theme => "Theme", .Highlight => "Highlight", .Pages => "Pages", .PageTurn => "Page turn"
         .Spacing => "Line spacing", .Margins => "Margins", .Justify => "Justified"
-        .Sort => "Sort by", .Group => "Group by", .Shelf => "Shelf"
+        .Sort => "Sort by", .Group => "Group by", .Shelf => "Shelf", .Skip => "Skip, seconds"
     }
 }
 
@@ -65,6 +65,7 @@ pub fn Field.names(f: Field) -> Vec<str> {
         .Sort => "Author Title Recent Added"
         .Group => "None Author Series Format"
         .Shelf => "Wood Plain"
+        .Skip => "5 10 15 30 60"
     }
     let v = Vec.new<str>()
     for n in all.split(" ") { v.push(n.clone()) }
@@ -72,7 +73,7 @@ pub fn Field.names(f: Field) -> Vec<str> {
 }
 
 /// What a setting is until the reader changes it, by its place in `names`.
-priv fn Field.default(f: Field) -> u64 { if f == Field.Spacing || f == Field.Margins { 1u64 } else { 0u64 } }
+priv fn Field.default(f: Field) -> u64 { match f { .Spacing => 1u64, .Margins => 1u64, .Skip => 2u64, _ => 0u64 } }
 
 @derive(Eq)
 pub struct Settings {
@@ -163,6 +164,11 @@ priv fn parse_speed(t: str) -> Option<u32> {
 priv fn near(whole: u64, part: u64) -> u32 {
     let v = (std.num.min(whole, 10u64) * 100u64 + part + 2u64) / 5u64 * 5u64
     std.num.min(std.num.max(v, MIN_SPEED.to_u64()), MAX_SPEED.to_u64()).to_u32()
+}
+
+/// How far back and forward go in the narration, in seconds.
+pub fn Settings.skip(s: Settings) -> i64 {
+    match s.pick(.Skip) { 0u64 => 5i64, 1u64 => 10i64, 2u64 => 15i64, 3u64 => 30i64, _ => 60i64 }
 }
 
 pub fn Settings.theme(s: Settings) -> redwell.theme.Choice {
@@ -356,6 +362,8 @@ test "settings survive a round trip and hand edits" {
     assert body.starts_with("# mine\nother = 1\npages = one\n")
     assert body.contains("highlight = #10ab20\n")
     assert Settings.parse(body) == s
+    assert s.skip() == 15i64
+    for n in Field.Skip.names() { assert "${Settings.parse("skip = ${n}").skip()}" == n }
     s.set(.Highlight, 2u64)
     assert s.custom_highlight is .None
 }

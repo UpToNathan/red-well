@@ -9,6 +9,7 @@ enum Msg {
     Open(u64)
     Back
     PlayPause
+    /// Back (-1) or forward (1) by the chosen number of seconds.
     Skip(i64)
     /// Steps of speed or volume, or one chosen outright.
     Speed(i32)
@@ -57,6 +58,12 @@ struct Cover {
     image: ui.ImageId
     w: f32
     h: f32
+    /// The book standing on the shelf, how deep it looks and how large its front was drawn.
+    solid: ui.ImageId
+    /// The shape of its pages' edge, to dim it with.
+    edge: ui.ImageId
+    deep: f32
+    front_w: f32
     tried: bool
 }
 
@@ -92,6 +99,10 @@ struct App {
     /// Goes up when the books may have to be put in another order.
     arranged: u64
     wood: Vec<Grain>
+    /// Shade beside the left and right side of the case.
+    shades: Vec<ui.ImageId>
+    /// One, once loaded.
+    lamps: Vec<Lamps>
     /// The place in `order` the keyboard is on.
     pick: u64
     /// Whether to show where the keyboard is: from the first arrow key until the next click.
@@ -333,7 +344,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
     match m {
         .Open(i) => { open_book(mut s, i); return }
         .Choose { field, ix } => { s.settings.set(field, ix); change_settings(mut s); return }
-        .Cycle(field) => { s.settings.cycle(field); change_settings(mut s); return }
+        .Cycle(field) => { s.settings.cycle(field); if field == redwell.settings.Field.Skip { s.playback = true }; change_settings(mut s); return }
         .InterfaceSize(by) => { s.settings.resize_interface(by); change_settings(mut s); return }
         .TextSize(by) => { s.settings.resize(by); change_settings(mut s); return }
         .Family(i) => {
@@ -400,7 +411,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
         .Sleep => { s.book[0].cycle_sleep(); s.playback = true; s.contents = false; s.tuning = false }
         .SleepTo(i) => { s.book[0].set_sleep(i) }
         .Playback => { s.playback = !s.playback; s.contents = false; s.tuning = false; s.help = false }
-        .Skip(ms) => { s.book[0].skip_ms(ms); s.book[0].follow = true }
+        .Skip(way) => { s.book[0].skip_ms(way * s.settings.skip() * 1000i64); s.book[0].follow = true }
         .Chapter(d) => { s.book[0].skip_chapter(d); s.book[0].follow = true }
         .Turn(d) => {
             if s.front.len() > 0u64 { if d > 0i64 && s.front[0].stage == Stage.Shut { swing(mut s, true) } }

@@ -53,9 +53,10 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
     }
     let _ = r.with_window(ui.app.MAIN) { mut win =>
         let reading = s.book.len() > 0u64
+        if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
         if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
         // Covers already loaded before the books changed places.
-        while !reading && s.next_cover < s.order.len() && s.covers[s.order[s.next_cover]].tried { s.next_cover = s.next_cover + 1u64 }
+        while !reading && s.next_cover < s.order.len() && !s.covers[s.order[s.next_cover]].solid.is_none() { s.next_cover = s.next_cover + 1u64 }
         // On the shelf, one cover per pass; with a book open, only that book's.
         if (!reading && s.next_cover < s.order.len()) || (reading && !s.covers[s.open_ix].tried) {
             let i = if reading { s.open_ix } else { s.order[s.next_cover] }
@@ -67,6 +68,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
                 s.covers[i].h = t.h.to_f32()
                 changed = true
             }
+            if !reading { stand(mut win, mut s, i); changed = true }
         }
         if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
             for id in s.art.strips { win.release_image(id) }
@@ -302,6 +304,9 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Net, ui.WindowHo
         else if a == "contents" { msg = .Contents; wait = 500u64 }
         else if a == "playback" { msg = .Playback; wait = 500u64 }
         else if a == "sleep" { msg = .Sleep; wait = 500u64 }
+        else if a == "forward" { msg = .Skip(1i64) }
+        else if a == "rewind" { msg = .Skip(-1i64) }
+        else if a == "skip" { msg = .Cycle(.Skip); wait = 500u64 }
         else if a.starts_with("speed=") { msg = .SpeedTo(number(a[6..a.len()]).to_u32()); wait = 400u64 }
         else if a == "settings" { msg = .Settings; wait = 500u64 }
         else if a == "down" { msg = .Move { dx: 0i64, dy: 1i64 } }
@@ -349,9 +354,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let settings_text = redwell.settings.read_file(settings_path)
     let items = begin.items.clone()
     let covers = Vec.new<Cover>()
-    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, tried: false }) }
+    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), edge: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false }) }
     let s = App {
-        items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), pick: 0u64, keys: false
+        items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
         reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None

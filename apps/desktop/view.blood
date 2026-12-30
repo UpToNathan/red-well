@@ -2,7 +2,7 @@
 namespace redwell.desktop
 
 @derive(Copy, Eq)
-enum Glyph { Play, Pause, Back, Forward15, Back15, Next, Prev, List, Voice, Loud, Silent, Moon, Asleep }
+enum Glyph { Play, Pause, Back, Forward, Rewind, Next, Prev, List, Voice, Loud, Silent, Moon, Asleep }
 
 priv fn at(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
 
@@ -19,11 +19,11 @@ fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
                 c.line(at(k, 16.0, 7.0), at(k, 16.0, 17.0), wide)
             }
             .Back => { c.line(at(k, 15.0, 5.0), at(k, 8.0, 12.0), st); c.line(at(k, 8.0, 12.0), at(k, 15.0, 19.0), st) }
-            .Forward15 => {
+            .Forward => {
                 c.arc(at(k, 12.0, 13.0), 7.5 * k, -1.2, 4.2, st)
                 c.tri_solid(at(k, 12.5, 2.0), at(k, 12.5, 9.0), at(k, 18.0, 5.8), ink, 0u32)
             }
-            .Back15 => {
+            .Rewind => {
                 c.arc(at(k, 12.0, 13.0), 7.5 * k, -1.94, -7.34, st)
                 c.tri_solid(at(k, 11.5, 2.0), at(k, 11.5, 9.0), at(k, 6.0, 5.8), ink, 0u32)
             }
@@ -91,24 +91,15 @@ fn fit_text(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
     "…"
 }
 
+/// A cover by itself, flat, in a box.
 fn cover_art(s: App, mut v: ui.View<Msg>, i: u64, box_w: f32, box_h: f32) {
     let c = s.covers[i]
-    // The hairline keeps a dark cover from melting into a dark wall.
-    let edge = ui.Color.from_rgb(if s.theme.dark || wooden(s) { 0xffffffu32 } else { 0u32 }, 0.1)
-    let shadow = ui.Style { radius: 3.0, shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: 0.45, border_w: 1.0, border: .Some(edge) }
+    if c.image.is_none() || c.w <= 0.0 { return }
+    let edge = ui.Color.from_rgb(if s.theme.dark { 0xffffffu32 } else { 0u32 }, 0.1)
+    let st = v.style(ui.Style { radius: 3.0, shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.35, border_w: 1.0, border: .Some(edge) })
     v.col("art", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, align: .Center, justify: .End }) { mut v =>
-        if !c.image.is_none() && c.w > 0.0 {
-            let k = std.num.min<f32>(box_w / c.w, box_h / c.h)
-            let st = v.style(shadow)
-            v.image_styled("img", ui.Size { w: std.f32.floor(c.w * k), h: std.f32.floor(c.h * k) }, c.image, st)
-        } else {
-            // Still loading, or no cover at all: a quiet blank with the title once we know.
-            let st = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), border_w: 1.0, border: .Some(rgb(s.theme.border)), pad: ui.Insets.all(11.0), radius: 3.0 })
-            let title = v.style(ui.Style { color: .Some(rgb(s.theme.foreground_muted)), font: ui.Font.aligned(T_LEAD, FACE_BOOK_BOLD, .Center) })
-            v.col("blank", ui.Box { w: .Fixed { pt: std.f32.floor(box_h * 0.7) }, h: .Fill, justify: .Center, style: st }) { mut v =>
-                if c.tried { v.text("t", s.items[i].title, title) } else { v.space() }
-            }
-        }
+        let k = std.num.min<f32>(box_w / c.w, box_h / c.h)
+        v.image_styled("img", ui.Size { w: std.f32.floor(c.w * k), h: std.f32.floor(c.h * k) }, c.image, st)
     }
 }
 
@@ -159,13 +150,13 @@ priv fn draw_transport(s: App, mut v: ui.View<Msg>) {
     let play = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), hover_bg: .Some(rgb(s.theme.primary).with_alpha(0.88)), radius: 19.0 })
     v.row("keys", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
         icon_button(s, mut v, "prev", "Previous chapter", .Prev, 15.0, .Chapter(-1i64))
-        icon_button(s, mut v, "b15", "Back 15 seconds", .Back15, 18.0, .Skip(-15000i64))
+        icon_button(s, mut v, "b15", "Back ${s.settings.skip()} seconds", .Rewind, 18.0, .Skip(-1i64))
         v.row("play", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: play }) { mut v =>
             icon(mut v, "i", if b.playing { .Pause } else { .Play }, 19.0, rgb(s.theme.primary_foreground))
         }
         v.on_click(.PlayPause)
         v.describe_click_label(if b.playing { "Pause" } else { "Play" })
-        icon_button(s, mut v, "f15", "Forward 15 seconds", .Forward15, 18.0, .Skip(15000i64))
+        icon_button(s, mut v, "f15", "Forward ${s.settings.skip()} seconds", .Forward, 18.0, .Skip(1i64))
         icon_button(s, mut v, "next", "Next chapter", .Next, 15.0, .Chapter(1i64))
     }
 }
@@ -383,19 +374,20 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Every key, for the `?` card.
-priv fn key_list(reading: bool) -> Vec<(str, str)> {
+priv fn key_list(reading: bool, skip: i64) -> Vec<(str, str)> {
     let k = Vec.new<(str, str)>()
     if reading {
         k.push(("Space", "Play or pause"))
         k.push(("← →", "Turn the page"))
         k.push(("Enter", "Listen from here, or skip to narration"))
-        k.push((", .", "Back or forward 15 seconds"))
+        k.push((", .", "Back or forward ${skip} seconds"))
+        k.push(("X", "Skip further or less: next choice"))
         k.push(("[ ]", "Previous or next chapter"))
         k.push(("< >", "Slower or faster"))
         k.push(("↑ ↓", "Louder or quieter"))
         k.push(("M", "Mute"))
         k.push(("Z", "Sleep timer: next choice"))
-        k.push(("P", "Speed, volume and sleep timer"))
+        k.push(("P", "Speed, volume, skip and sleep timer"))
         k.push(("V", "Back to where the voice is"))
         k.push(("C", "Contents"))
         k.push(("Tab", "Next link on the page; Enter follows it"))
@@ -427,7 +419,7 @@ priv fn draw_help(s: App, mut v: ui.View<Msg>) {
     v.col("hpos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 20.0, 350.0) }, h: .Hug, gap: 6.0, style: card }) { mut v =>
             let i = 0u64
-            for k in key_list(s.book.len() > 0u64) {
+            for k in key_list(s.book.len() > 0u64, s.settings.skip()) {
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.row("k", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0 }) { mut v =>
                         let n = 0u64
@@ -527,8 +519,9 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'm' }, none, .Mute)
         v.key(.Char { ch: 'z' }, none, .Sleep)
         v.key(.Char { ch: 'p' }, none, .Playback)
-        v.key(.Char { ch: '.' }, none, .Skip(15000i64))
-        v.key(.Char { ch: ',' }, none, .Skip(-15000i64))
+        v.key(.Char { ch: 'x' }, none, .Cycle(.Skip))
+        v.key(.Char { ch: '.' }, none, .Skip(1i64))
+        v.key(.Char { ch: ',' }, none, .Skip(-1i64))
         v.key(.Char { ch: ']' }, none, .Chapter(1i64))
         v.key(.Char { ch: '[' }, none, .Chapter(-1i64))
         v.key(.Char { ch: 'v' }, none, .Voice)

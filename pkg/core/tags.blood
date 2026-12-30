@@ -13,6 +13,7 @@ pub struct BookTags {
 }
 
 priv const BOX_MOOV: u32 = 0x6D6F_6F76
+priv const BOX_MVHD: u32 = 0x6D76_6864
 priv const BOX_UDTA: u32 = 0x7564_7461
 priv const BOX_META: u32 = 0x6D65_7461
 priv const BOX_ILST: u32 = 0x696C_7374
@@ -133,4 +134,26 @@ pub fn read_tags(path: str, with_cover: bool) -> BookTags needs { std.sys.Fs } {
         }
     }
     out
+}
+
+/// How long an audiobook plays, from its header alone; 0 when it does not say.
+pub fn playing_ms(path: str) -> u64 needs { std.sys.Fs } {
+    let ms = 0u64
+    let opened = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    match move opened {
+        .Err(_) => {}
+        .Ok(map) => { ms = header_ms(map.view_of()); try { map.close()? } catch { _ => {} } }
+    }
+    ms
+}
+
+priv fn header_ms(d: [u8]) -> u64 {
+    let .Some(moov) = find_box(d, 0u64, d.len(), BOX_MOOV) else { return 0u64 }
+    let .Some(head) = find_box(d, moov.0, moov.1, BOX_MVHD) else { return 0u64 }
+    if head.1 < head.0 + 20u64 { return 0u64 }
+    // Version 1 has wider times.
+    let wide = head.1 >= head.0 + 32u64 && d[head.0] == 1u8
+    let scale = std.bytes.load_u32_be(d, head.0 + (if wide { 20u64 } else { 12u64 })).to_u64()
+    let long = if wide { std.bytes.load_u64_be(d, head.0 + 24u64) } else { std.bytes.load_u32_be(d, head.0 + 16u64).to_u64() }
+    if scale == 0u64 || long > 1000000000000000u64 { 0u64 } else { long * 1000u64 / scale }
 }

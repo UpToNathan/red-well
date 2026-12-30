@@ -439,6 +439,32 @@ pub fn Epub.find(e: Epub, href: str) -> Option<Target> {
     .Some(at)
 }
 
+/// How many letters the book has, without reading how they look. Quick enough for a whole library.
+pub fn letters(path: str) -> u64 needs { std.sys.Fs } {
+    let r: Option<u64> = try { count_letters(path)? }
+    r ?? 0u64
+}
+
+priv fn count_letters(path: str) -> u64 needs { std.sys.Fs } fails { EpubError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
+    let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
+    let opf = read_opf(a, rootfile_path(a)?)?
+    let n = 0u64
+    for p in opf.spine {
+        let body: Option<Vec<u8>> = try { part(a, p)? }
+        let .Some(b) = body else { continue }
+        let tag = false
+        let blank = true
+        for c in b {
+            if c == '<' { tag = true }
+            else if c == '>' { tag = false }
+            // One for each run of blanks; the later bytes of a letter are not letters.
+            else if !tag && (c & 192u8) != 128u8 && !(c <= ' ' && blank) { n = n + 1u64; blank = c <= ' ' }
+        }
+    }
+    n
+}
+
 /// The book's cover image (JPEG or PNG bytes), or empty. Looks for the EPUB 3 `cover-image`
 /// property, then the EPUB 2 `<meta name="cover">` item.
 pub fn cover_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {

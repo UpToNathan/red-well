@@ -67,6 +67,10 @@ fn draw_playback(s: App, mut v: ui.View<Msg>) {
                 v.space()
                 volume_slider(s, mut v, "vol", 130.0)
             }
+            v.col("skip", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("cap", redwell.settings.Field.Skip.label(), caption)
+                segments(s, mut v, "Skip, seconds", redwell.settings.Field.Skip.names(), .Some(s.settings.pick(.Skip)), room) { i => Msg.Choose { field: .Skip, ix: i } }
+            }
             v.col("sleep", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
                 v.row("line", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("cap", "Sleep timer, minutes", caption)
