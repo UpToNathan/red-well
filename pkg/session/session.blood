@@ -33,12 +33,12 @@ pub struct Session {
     pub note: str = ""
     /// Places left by following links, the latest last.
     pub back: Vec<Place>
-    /// Look only: saves no progress and starts no background job.
+    /// Look only: saves no progress.
     pub trial: bool = false
     /// Never read before: opens closed, at its cover.
     pub fresh: bool = false
-    /// The user has paused linking voice to text.
-    pub sync_paused: bool = false
+    /// How the links between its voice and its text stand; empty when there is nothing to say.
+    pub linking: str = ""
     pub error: str
     /// What playback waits for, when the book is on a server; empty when it does not.
     pub hold: str = ""
@@ -74,7 +74,7 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
         map: redwell.sync.SyncMap.new(), playing: false
         place: Place { sec: p.sec, blk: p.blk, off: p.off }, follow: true, error: "", back: Vec.new<Place>()
         device_open: false, resume_ms: p.audio_ms, ticks: 0u64
-        map_path: if item.away { redwell.library.away_file(item.key, "map.json") } else { redwell.syncjob.files(item.key).map }, map_stamp: 0i64
+        map_path: redwell.library.map_file(item.key), map_stamp: 0i64
         saved: p
     }
     if !item.audio.is_empty() {
@@ -100,7 +100,7 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
         s.place = Place { sec: n.to_u32() }
         s.fresh = true
     }
-    s.sync_paused = !item.away && redwell.syncjob.paused()
+    if s.has_audio() && s.has_text() { s.linking = linking_line(item.key) }
     if item.away && redwell.library.kept(item.key) { s.keeping = .Some(redwell.library.here_percent(item.key)) }
     s.reload_map()
     s
@@ -117,23 +117,18 @@ priv fn Session.exists(s: Session, p: Place) -> bool {
 pub fn Session.has_audio(s: Session) -> bool { s.audio.len() > 0u64 }
 pub fn Session.has_text(s: Session) -> bool { s.text.len() > 0u64 }
 
-/// Whether narration and text can be linked but are not fully linked yet. A server does its own
-/// linking, if it wants to; until it has begun there is nothing to say about it.
+/// Whether narration and text can be linked but are not fully linked yet.
 pub fn Session.needs_sync(s: Session) -> bool {
-    !(s.item.away && s.map.total_ms == 0u64) && s.has_audio() && s.has_text() && (s.map.total_ms == 0u64 || s.map.upto_ms < s.map.total_ms)
+    s.has_audio() && s.has_text() && (s.map.total_ms == 0u64 || s.map.upto_ms < s.map.total_ms)
 }
 
-/// Starts the background sync if this book needs it. Reading and listening never wait for it.
-pub fn Session.start_sync(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if !s.item.away && s.needs_sync() { redwell.syncjob.start_worker(s.item) } else { false }
+/// Has this book's voice linked to its text before any other's.
+pub fn Session.link_next(mut s: Session, at_ns: i64) needs { std.sys.Fs, std.sys.Env } {
+    s.note = link_next(s.item, at_ns)
+    s.linking = linking_line(s.item.key)
 }
 
-/// 0..100, how much of the narration is linked to the text.
-pub fn Session.sync_percent(s: Session) -> u64 {
-    if s.map.total_ms == 0u64 { 0u64 } else { s.map.upto_ms * 100u64 / s.map.total_ms }
-}
-
-/// Picks up a newer map from the background job.
+/// Picks up a newer map.
 pub fn Session.reload_map(mut s: Session) needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(s.map_path)? }
     match st {
@@ -151,7 +146,9 @@ pub fn Session.reload_map(mut s: Session) needs { std.sys.Fs } {
                             lens.push(one)
                         }
                     }
-                    s.map = redwell.sync.SyncMap.parse(b).without_strays(lens)
+                    let m = redwell.sync.SyncMap.parse(b)
+                    // One for another edition of the text would point at the wrong words.
+                    if redwell.library.same_text(m.text, s.item.text_print) { s.map = m.without_strays(lens) }
                 }
             }
         }
@@ -317,8 +314,9 @@ pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs,
     if s.item.away { s.fetch() }
     if s.ticks % (if s.item.away { 33u64 } else { 160u64 }) == 0u64 { s.take_over() }
     if s.ticks % 160u64 == 0u64 { s.save() }
-    if s.ticks % 100u64 == 0u64 && (s.item.away || s.needs_sync()) {
+    if s.ticks % 100u64 == 0u64 && s.needs_sync() {
         s.reload_map()
+        s.linking = if s.needs_sync() { linking_line(s.item.key) } else { "" }
         if s.error.is_empty() && !s.item.away {
             let why: Option<str> = try { std.sys.Fs.read_text(redwell.syncjob.files(s.item.key).problem)? }
             if why is .Some(w) { s.error = w.trim().clone() }
@@ -334,7 +332,7 @@ priv fn Session.fetch(mut s: Session) needs { redwell.audio.AudioSink, std.sys.F
     if now || (waits && at != s.asked) { s.asked = at; redwell.library.ask_for(s.item.key, at) }
     if !waits { s.hold = "" }
     else if now && s.playing && redwell.audio.AudioSink.queued_bytes() == 0u64 {
-        let why = redwell.library.away_trouble()
+        let why = redwell.library.trouble_with(redwell.library.book_from(s.item.key))
         s.hold = if why.is_empty() { "Fetching the next part…" } else { why }
     }
     if s.ticks % 100u64 == 0u64 && s.keeping is .Some(_) { s.keeping = .Some(redwell.library.here_percent(s.item.key)) }

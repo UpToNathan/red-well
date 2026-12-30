@@ -12,10 +12,12 @@ pub struct SyncMap {
     /// How much of the audiobook has been transcribed so far, and its length.
     pub upto_ms: u64
     pub total_ms: u64
+    /// Which text it is for: what `redwell.epub.about` calls its print. Older maps do not say.
+    pub text: str
 }
 
 pub fn SyncMap.new() -> SyncMap {
-    SyncMap { sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), t0: Vec.new<i64>(), t1: Vec.new<i64>(), upto_ms: 0u64, total_ms: 0u64 }
+    SyncMap { sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), t0: Vec.new<i64>(), t1: Vec.new<i64>(), upto_ms: 0u64, total_ms: 0u64, text: "" }
 }
 
 pub fn SyncMap.len(m: SyncMap) -> u64 { m.t0.len() }
@@ -36,6 +38,7 @@ pub fn SyncMap.to_json(m: SyncMap) -> Vec<u8> {
     out.push_u64(m.upto_ms)
     out.push_str(",\"total\":")
     out.push_u64(m.total_ms)
+    if !m.text.is_empty() { out.push_str(",\"text\":\""); out.push_str(m.text); out.push_str("\"") }
     out.push_str(",\"words\":[")
     let i = 0u64
     while i < m.t0.len() {
@@ -70,6 +73,11 @@ pub fn SyncMap.parse(text: str) -> SyncMap {
     let m = SyncMap.new()
     m.upto_ms = number_after(text, "\"upto\":")
     m.total_ms = number_after(text, "\"total\":")
+    let said: Option<u64> = try { text.find("\"text\":\"")? }
+    if said is .Some(from) {
+        let rest = text[from + 8u64..text.len()]
+        m.text = rest[0..rest.find("\"") ?? 0u64].clone()
+    }
     let at = text.find("\"words\"") ?? text.len()
     let nums = Vec.new<i64>()
     let i = at
@@ -107,6 +115,7 @@ pub fn SyncMap.without_strays(m: SyncMap, lens: Vec<Vec<u64>>) -> SyncMap {
     let out = SyncMap.new()
     out.upto_ms = m.upto_ms
     out.total_ms = m.total_ms
+    out.text = m.text.clone()
     let from = 0u64
     let n = m.len()
     while from < n {

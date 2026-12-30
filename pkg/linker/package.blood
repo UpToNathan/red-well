@@ -1,0 +1,12 @@
+/// Red Well linker: decides which book's voice is linked to its text next, and shares that work with
+/// the other servers. Runs beside `redwell serve`.
+Package {
+    name: "redwell.linker"
+    src: "."
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio]
+    deps: [
+        Dep { name: "redwell.wire", caps: [] }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env], allow_ffi: true }
+    ]
+}

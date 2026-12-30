@@ -11,6 +11,7 @@ Package {
         Dep { name: "redwell.sync" }
         Dep { name: "redwell.text" }
         Dep { name: "redwell.layout" }
+        Dep { name: "redwell.wire", caps: [] }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env], allow_ffi: true }
         Dep { name: "media.core" }

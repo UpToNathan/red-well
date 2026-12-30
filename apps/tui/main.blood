@@ -78,7 +78,6 @@ priv fn open_book(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.P
     if !s.far.here(s.items[i]) { return }
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
-    let _ = b.start_sync()
     s.reader = redwell.session.Reader.new()
     s.open = s.open + 1u64
     s.toc = false
@@ -278,6 +277,7 @@ priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
     for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
     if s.book.len() == 0u64 && redwell.library.any_away(s.items) { v.text("d          keep a server's book on this computer, or remove it") }
+    v.text("n          link this book's voice to its text next")
     if s.book.len() > 0u64 && s.book[0].item.away { v.text("d          keep this book on this computer, or remove it") }
     v.text("t          next theme")
     v.text("h          next highlight color")
@@ -339,8 +339,8 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
     if !s.book[0].error.is_empty() { status = "${s.book[0].error}  " }
     else if !s.book[0].hold.is_empty() { status = "${s.book[0].hold}  " }
     else if !s.book[0].note.is_empty() { status = "${s.book[0].note}  " }
-    else if s.book[0].needs_sync() { status = "Linking narration to text: ${s.book[0].sync_percent()}%  " }
     else if !s.book[0].keep_text().is_empty() { status = "${s.book[0].keep_text()}  " }
+    else if !s.book[0].linking.is_empty() { status = "${s.book[0].linking}  " }
     if s.reader.narration(s.book[0]) is .Later { .. } { status = "${status}not narrated, enter skips ahead  " }
     if !s.book[0].follow && s.book[0].playing { status = "${status}v: back to the narration  " }
     if s.full { v.text(status, .{ foreground: muted }); return }
@@ -412,7 +412,7 @@ priv fn list_move(ev: terminal.Event, page: i64) -> Option<i64> {
     .None
 }
 
-priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if hit(ev, 'q') { close_book(mut s); return .Quit }
     if hit(ev, '?') { s.help = !s.help; return .Redraw }
     if s.help { if hit(ev, terminal.KEY_ESCAPE) { s.help = false }; return .Redraw }
@@ -428,6 +428,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
         if hit(ev, terminal.KEY_ENTER) { if picked(s) is .Some(i) { open_book(mut s, i) }; return .Redraw }
         if hit(ev, terminal.KEY_ESCAPE) { s.far.opening = ""; s.far.note = ""; return .Redraw }
         if hit(ev, 'd') { if picked(s) is .Some(i) { s.far.toggle_keep(s.items[i]) }; return .Redraw }
+        if hit(ev, 'n') { if picked(s) is .Some(i) { s.far.link_next(s.items[i], std.sys.Clock.wall().ns) }; return .Redraw }
         if hit(ev, 's') || hit(ev, 'g') {
             s.settings.cycle(if hit(ev, 's') { redwell.settings.Field.Sort } else { .Group })
             let _ = s.settings.save(s.settings_path)
@@ -479,6 +480,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, '[') { s.book[0].skip_chapter(-1i64); return .Redraw }
     if hit(ev, ']') { s.book[0].skip_chapter(1i64); return .Redraw }
     if hit(ev, 'd') { s.book[0].toggle_keep(); return .Redraw }
+    if hit(ev, 'n') { s.book[0].link_next(std.sys.Clock.wall().ns); return .Redraw }
     if hit(ev, 'v') { s.book[0].return_to_voice(); return .Redraw }
     .None
 }

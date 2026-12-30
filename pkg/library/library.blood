@@ -16,8 +16,12 @@ pub struct Item {
     pub audio: str
     /// Path of the EPUB, or empty.
     pub text: str
+    /// Which text it is: see `redwell.epub.about`. Empty when that is not known.
+    pub text_print: str = ""
     /// On a server: the paths are in the cache, and fill up as they are needed. See `away.blood`.
     pub away: bool = false
+    /// The server an away book is on; see `links.blood`.
+    pub server: str = ""
     /// How long an away book plays, before its files are here.
     pub playing_ms: u64 = 0u64
     /// Keys the same book had before.
@@ -206,11 +210,12 @@ pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Env } {
         }
         if hit is .Some(i) {
             items[i].text = t.clone()
+            items[i].text_print = k.print.clone()
             // It may have been read before its audiobook came.
             items[i].was.push(key.clone())
             items[i].was.push(old.clone())
         } else {
-            let it = Item { key, title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone() }
+            let it = Item { key, title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone(), text_print: k.print.clone() }
             if it.key != old { it.was.push(old.clone()) }
             items.push(it)
         }

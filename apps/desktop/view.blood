@@ -181,7 +181,7 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
         else if !b.hold.is_empty() { b.hold.clone() }
         else if !b.note.is_empty() { b.note.clone() }
         else if !(b.sleep is .Off) { "Sleep: ${b.sleep_text()}" }
-        else if b.needs_sync() { if b.sync_paused { "Linking paused at ${b.sync_percent()}%" } else { "Linking voice to text: ${b.sync_percent()}%" } }
+        else if b.keep_text().is_empty() { b.linking.clone() }
         else { b.keep_text() }
     let lost = !b.follow && b.playing && b.map.len() > 0u64
     if narrow(s) {
@@ -392,6 +392,7 @@ priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, 
         k.push(("V", "Back to where the voice is"))
         k.push(("C", "Contents"))
         if away { k.push(("D", "Keep this book on this computer, or remove it")) }
+        k.push(("N", "Link this book's voice to its text next"))
         k.push(("Tab", "Next link on the page; Enter follows it"))
         k.push(("Backspace", "Back from a link"))
         k.push(("Esc", "Close a panel, or back to the library"))
@@ -403,6 +404,7 @@ priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, 
         k.push(("S", "Sort another way"))
         k.push(("G", "Group another way"))
         if away { k.push(("D", "Keep a server's book on this computer, or remove it")) }
+        k.push(("N", "Link this book's voice to its text next"))
     }
     k.push(("A", "Settings (arrows choose and change)"))
     k.push(("T", "Next theme"))
@@ -510,6 +512,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'g' }, none, .Cycle(.Group))
     }
     v.key(.Char { ch: 'd' }, none, .Keep)
+    v.key(.Char { ch: 'n' }, none, .LinkNext)
     if reading {
         v.key(.Space, none, .PlayPause)
         for m in [ui.Mods {}, ui.Mods { shift: true }] {

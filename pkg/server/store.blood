@@ -2,7 +2,7 @@
 /// certificate and key, where it listens, and the devices that were paired with it.
 namespace redwell.server
 
-pub fn server_dir() -> str needs { std.sys.Env } { "${redwell.library.state_dir()}/server" }
+fn server_dir() -> str needs { std.sys.Env } { redwell.library.server_dir() }
 priv fn devices_dir() -> str needs { std.sys.Env } { "${server_dir()}/devices" }
 
 pub enum KeyError { Io, Random, Certificate }
@@ -114,13 +114,25 @@ pub fn devices() -> Vec<(str, Device)> needs { std.sys.Fs, std.sys.Env } {
     out
 }
 
-/// Shuts out every device with this name; how many there were.
+/// Shuts out the device whose file this is; `-` and nothing are none.
+pub fn drop_device(file: str) needs { std.sys.Fs, std.sys.Env } {
+    if redwell.wire.good_key(file) && file.len() == 64u64 { std.sys.Fs.remove("${devices_dir()}/${file}.json") ?? () }
+}
+
+/// Shuts out every device with this name; how many there were. When it is a server itself, this
+/// computer no longer uses that one either if it came by itself, and no longer lets it in.
 pub fn forget_device(name: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
     let n = 0u64
     for d in devices() {
         if d.1.name != name { continue }
         let gone = try { std.sys.Fs.remove("${devices_dir()}/${d.0}")?; true } catch { _ => false }
-        if gone { n = n + 1u64 }
+        if !gone { continue }
+        n = n + 1u64
+        for l in redwell.library.links() {
+            if "${l.device}.json" != d.0 { continue }
+            if l.given { redwell.library.remove_link(l.id()) }
+            else { let kept = l.clone(); kept.device = "-"; let _ = redwell.library.save_link(kept) }
+        }
     }
     n
 }

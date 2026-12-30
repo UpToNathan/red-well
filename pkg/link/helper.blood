@@ -1,6 +1,8 @@
-/// `redwell --helper`: the process that fetches what the apps ask for. They start it, and it ends a
-/// minute after the last of them. Everything it learns goes into the folder `pkg/library/away.blood`
-/// describes, one request at a time and what is needed first, first.
+/// `redwell --helper ID`: the process that deals with one server: fetches what the apps ask for, and
+/// keeps both sides' places in books and voice-to-text links the same. The apps start it, or the
+/// server on this computer, and it ends a minute after the last of them. Everything it learns goes
+/// into the folder `pkg/library/away.blood` describes, one request at a time and what is needed first,
+/// first.
 namespace redwell.link
 
 /// How far ahead of the voice sound is fetched: half an hour or more of a typical audiobook.
@@ -9,11 +11,21 @@ priv const AHEAD: u64 = 33_554_432u64
 priv const CACHE_BLOCKS: u64 = 8192u64
 priv const SECOND: u64 = 1_000_000_000u64
 priv const LIST_EVERY: u64 = 30u64 * SECOND
+/// Longer than the links of any book, in bytes.
+priv const MOST_MAP: u64 = 67_108_864u64
 
 struct Helper {
-    link: Link
+    link: redwell.library.Link
+    id: str
     books: Vec<redwell.wire.Book>
+    news: redwell.wire.News
+    /// The books on this computer, and which text each has.
+    here: Map<str, str>
+    looked: Option<u64>
+    /// Whether the server had its chance to be told the way to this computer.
+    offered: bool
     listed: Option<u64>
+    news_at: u64
     /// When to look for a place to send on.
     places_at: u64
     /// No request before this, after one failed.
@@ -23,17 +35,18 @@ struct Helper {
     current: str
 }
 
-fn Helper.new(l: Link) -> Helper {
-    Helper { link: l.clone(), books: redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() }.books, listed: .None, places_at: 0u64, rest_until: 0u64, trouble: "?", current: "" }
+fn Helper.new(l: redwell.library.Link) -> Helper {
+    let news = redwell.wire.News { routes: Vec.new<str>(), working: "", links: false, order: Vec.new<str>(), maps: Vec.new<redwell.wire.Linked>() }
+    Helper { link: l.clone(), id: l.id(), books: Vec.new<redwell.wire.Book>(), news, here: Map.new<str, str>(), looked: .None, offered: false, listed: .None, news_at: 0u64, places_at: 0u64, rest_until: 0u64, trouble: "?", current: "" }
 }
 
-/// Whether this process may work: there is one helper per user.
-pub fn run_helper(l: Link) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// There is one helper for each server.
+pub fn run_helper(l: redwell.library.Link) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let dir = redwell.library.away_dir()
-    let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/lock")? } catch { _ => return 1u8 }
+    let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/${l.id()}.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }
     let h = Helper.new(l)
-    h.books = redwell.library.load_listing().books
+    h.books = redwell.library.load_listing(h.id).books
     while wanted_here(l) {
         if !h.step() { std.sys.Clock.sleep(std.time.millis(60)) }
     }
@@ -41,22 +54,30 @@ pub fn run_helper(l: Link) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, s
     0u8
 }
 
-/// Until a minute after the last app, or until this computer is paired with something else.
-priv fn wanted_here(l: Link) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// Until a minute after the last app, or until this computer is paired with the server anew.
+priv fn wanted_here(l: redwell.library.Link) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let seen = redwell.library.alive_ns()
     if std.sys.Clock.wall().ns - seen > 60_000_000_000i64 { return false }
-    match load_link() { .Some(now) => now.token == l.token, .None => false }
+    match redwell.library.load_link(l.id()) { .Some(now) => now.token == l.token, .None => false }
 }
 
 /// Does the one most useful thing. False when there is nothing to do now.
-fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let now = std.sys.Clock.now()
     if now < h.rest_until { return false }
     let did = try { h.next(now)? }
     match did {
         .Ok(d) => { if d { h.say_trouble("") }; d }
         .Err(t) => {
+            if t == Trouble.Refused && h.link.given {
+                // It let itself in here, and now lets this computer in no longer: that ends both.
+                redwell.library.remove_link(h.id)
+                redwell.server.drop_device(h.link.device)
+                return false
+            }
             h.say_trouble(why(t, h.link.server))
+            // Another computer may have one of its addresses by now.
+            if t == Trouble.Stranger { h.other_route() }
             // Someone who is not let in need not ask as often.
             h.rest_until = std.sys.Clock.now() + (if t == Trouble.Away { 3u64 } else { 20u64 }) * SECOND
             false
@@ -67,10 +88,31 @@ fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.E
 priv fn Helper.say_trouble(mut h: Helper, text: str) needs { std.sys.Fs, std.sys.Env } {
     if h.trouble == text { return }
     h.trouble = text.clone()
-    let _ = redwell.library.write_file("${redwell.library.away_dir()}/status", text)
+    let _ = redwell.library.write_file(redwell.library.away_file(h.id, "status"), text)
 }
 
-priv fn Helper.next(mut h: Helper, now: u64) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+/// Tries the server's next address first from now on.
+priv fn Helper.other_route(h: Helper) needs { std.sys.Fs, std.sys.Env } {
+    let path = redwell.library.away_file(h.id, "first")
+    let _ = redwell.library.write_file(path, "${(first_route(path) + 1u64) % h.link.all_routes().len()}")
+}
+
+/// Whether a book's files are this helper's to bring. A book on several servers comes from one of them:
+/// the one it is coming from already, or else the first that answers.
+priv fn Helper.brings(h: Helper, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let from = redwell.library.book_from(key)
+    if from == h.id { return true }
+    if !from.is_empty() && !(redwell.library.load_link(from) is .None) { return false }
+    for l in redwell.library.links() {
+        let id = l.id()
+        if id == h.id { break }
+        if !redwell.library.trouble_with(id).is_empty() { continue }
+        for b in redwell.library.load_listing(id).books { if b.key == key { return false } }
+    }
+    true
+}
+
+priv fn Helper.next(mut h: Helper, now: u64) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Trouble } {
     let want = wanted_now()
     if want is .Some(w) && h.find(w.key) is .Some(b) {
         if h.current != b.key {
@@ -80,21 +122,30 @@ priv fn Helper.next(mut h: Helper, now: u64) -> bool needs { http.Client, std.sy
             h.refresh(now)?
             return true
         }
-        if h.make_ready(b)? { return true }
-        if b.audio_len > 0u64 && h.next_block(b, w.at, AHEAD)? { return true }
+        if h.brings(b.key) {
+            if h.make_ready(b)? { return true }
+            if b.audio_len > 0u64 && h.next_block(b, w.at, AHEAD)? { return true }
+        }
     }
     if h.listed is .None || now >= (h.listed ?? 0u64) + LIST_EVERY { h.refresh(now)?; return true }
+    if now >= h.news_at { h.hear(now)?; return true }
     if h.drop_unwanted(want) { return true }
-    if now >= h.places_at { h.places_at = now + 2u64 * SECOND; return h.send_place(h.current)? }
+    if now >= h.places_at {
+        h.places_at = now + 2u64 * SECOND
+        if h.pass_on_asked()? { return true }
+        if h.send_place(h.current)? { return true }
+    }
+    if h.bring_map()? { return true }
     for i in 0u64..h.books.len() {
         let b = h.books[i].clone()
-        if !redwell.library.kept(b.key) { continue }
+        if !(redwell.library.kept(b.key) || redwell.library.borrowed(b.key)) || !h.brings(b.key) { continue }
         if h.make_ready(b)? { return true }
         if b.audio_len > 0u64 && h.next_block(b, 0u64, b.audio_len)? { return true }
     }
     for i in 0u64..h.books.len() {
-        let path = redwell.library.away_file(h.books[i].key, "cover")
-        if std.sys.Fs.exists(path) ?? false { continue }
+        let key = h.books[i].key.clone()
+        let path = redwell.library.away_file(key, "cover")
+        if h.here.contains(key) || (std.sys.Fs.exists(path) ?? false) || !h.brings(key) { continue }
         let got = try { h.whole(h.books[i].key, "cover", path)? }
         match got {
             .Ok(_) => {}
@@ -104,6 +155,79 @@ priv fn Helper.next(mut h: Helper, now: u64) -> bool needs { http.Client, std.sy
         return true
     }
     false
+}
+
+/// Brings the links between voice and text of one book that the server has further than this
+/// computer: of every book when a server runs here as well, so that both have all of them, and
+/// otherwise of those that are open or kept.
+priv fn Helper.bring_map(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if h.news.maps.len() == 0u64 { return false }
+    let all = redwell.library.serving()
+    while h.news.maps.len() > 0u64 {
+        let m = h.news.maps[h.news.maps.len() - 1u64].clone()
+        let _ = h.news.maps.pop() ?? m
+        if !(all || m.key == h.current || redwell.library.kept(m.key)) { continue }
+        // For another edition of the text it is of no use here.
+        if !redwell.library.same_text(m.text, h.here.lookup(m.key) ?? "") { continue }
+        let ours = redwell.library.linked_here(m.key)
+        if ours.upto_ms >= m.upto_ms && redwell.library.same_text(ours.text, m.text) { continue }
+        let text = h.map_text(m.key)?
+        let got = redwell.library.read_linked(m.key, text)
+        // Made longer or replaced meanwhile: the next news tells.
+        if got.upto_ms != m.upto_ms || !text.trim().ends_with("}") { continue }
+        let path = redwell.library.map_file(m.key)
+        try { std.sys.Fs.make_dir_all(redwell.library.maps_dir())?; std.sys.Fs.write_atomic(path, text)? } catch { _ => fail .Odd }
+        if redwell.library.whole(got) { redwell.library.unask_link(m.key) }
+        return true
+    }
+    false
+}
+
+priv fn Helper.map_text(h: Helper, key: str) -> str needs { http.Client } fails { Trouble } {
+    let all = std.bytes.Bytes.new()
+    let long = 0u64
+    loop {
+        let g = portion(h.link, "/v1/map/${key}", all.len())?
+        if g.1 > MOST_MAP || (long > 0u64 && g.1 != long) { fail .Odd }
+        long = g.1
+        all.push_bytes(g.0)
+        if all.len() >= long { break }
+    }
+    (all.to_str() catch { _ => fail .Odd }).clone()
+}
+
+/// Tells the server which books the reader wants linked first.
+priv fn Helper.pass_on_asked(h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let path = redwell.library.away_file(h.id, "asked")
+    let told = (std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64).to_i64()
+    for a in redwell.library.asked() {
+        if a.at_ns <= told { continue }
+        let _ = answer(put(h.link, "/v1/ask/${a.key}")?)?
+        let _ = redwell.library.write_file(path, "${a.at_ns}")
+        return true
+    }
+    false
+}
+
+/// When both computers run a server, each has to know the way to the other: this tells it once, and
+/// lets it in. The reader paired the two already.
+priv fn Helper.offer(mut h: Helper) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Trouble } {
+    if h.offered || !h.link.device.is_empty() || !redwell.library.serving() { return }
+    h.offered = true
+    let .Some(p) = redwell.server.way_here(h.link.server) else { return }
+    let device = redwell.pairing.token_name(p.token)
+    let told = try { answer(put(h.link, "/v1/peer")?.with_json<redwell.wire.Peer>(p))? }
+    match told {
+        .Ok(_) => { h.link.device = device }
+        .Err(t) => {
+            redwell.server.drop_device(device)
+            if t == Trouble.Known { h.link.device = "-" }
+            // An older version of Red Well: it has nothing to do with this.
+            else if t == Trouble.Gone { return }
+            else { h.offered = false; fail t }
+        }
+    }
+    let _ = redwell.library.save_link(h.link)
 }
 
 /// The book that is open or waited for. The apps repeat it every second or so for as long as that
@@ -118,9 +242,11 @@ priv fn Helper.find(h: Helper, key: str) -> Option<redwell.wire.Book> {
     .None
 }
 
-/// Fetches the list, and brings places in books up to date both ways.
-priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
-    let got = h.link.listing()?
+/// Fetches the list and the news, and brings places in books up to date both ways.
+priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Trouble } {
+    let got = listing(h.link)?
+    // An address that does not answer costs time before the next one is tried.
+    if std.sys.Clock.now() - now > 1200000000u64 { h.other_route() }
     h.listed = .Some(now)
     h.books = got.books.clone()
     for b in got.books { h.settle_place(b)? }
@@ -128,16 +254,47 @@ priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs,
     let plain = redwell.wire.Listing { books: got.books.clone() }
     for i in 0u64..plain.books.len() { plain.books[i].place = redwell.wire.Place {} }
     let text = std.json.encode(plain)
-    let path = "${redwell.library.away_dir()}/library.json"
+    let path = redwell.library.away_file(h.id, "library.json")
     let was: Option<str> = try { std.sys.Fs.read_text(path)? }
     if was != .Some(text.clone()) { std.sys.Fs.write_atomic(path, text) ?? () }
+    h.hear(now)?
+    let routes = redwell.library.Link { host: h.link.host.clone(), port: h.link.port, server: "", ca: "", token: "", routes: h.news.routes.clone() }.all_routes()
+    if h.news.routes.len() > 0u64 && routes != h.link.all_routes() { h.link.routes = h.news.routes.clone(); let _ = redwell.library.save_link(h.link) }
+    if h.looked is .None || now >= (h.looked ?? 0u64) + 2u64 * LIST_EVERY {
+        h.looked = .Some(now)
+        h.here = Map.new<str, str>()
+        for i in redwell.library.scan(redwell.library.shared_folders()) { h.here.insert(i.key.clone(), i.text_print.clone()) }
+    }
+    h.offer()?
+    h.clear_gone()
+}
+
+/// Asks what the server is at. When both link books this must not be old, or they do the same one.
+priv fn Helper.hear(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    h.news = news(h.link)?
+    h.news_at = now + (if redwell.library.serving() { 5u64 } else { 30u64 }) * SECOND
+    let path = redwell.library.away_file(h.id, "news.json")
+    let text = std.json.encode(h.news)
+    if (std.sys.Fs.read_text(path) ?? "") != text { std.sys.Fs.write_atomic(path, text) ?? () }
+    else { std.sys.Fs.set_times(path, .Omit, .At { value: std.sys.Clock.wall() }) ?? () }
+}
+
+/// Removes the files of books the server no longer has, unless the reader keeps them.
+priv fn Helper.clear_gone(h: Helper) needs { std.sys.Fs, std.sys.Env } {
+    if h.books.len() == 0u64 { return }
+    let listed = try { std.sys.Fs.list(redwell.library.away_dir())? } catch { _ => return }
+    for e in listed {
+        if !e.name.ends_with(".from") { continue }
+        let key = e.name[0..e.name.len() - 5u64].clone()
+        if redwell.library.book_from(key) == h.id && h.find(key) is .None && !redwell.library.kept(key) && key != h.current { redwell.library.drop_files(key) }
+    }
 }
 
 /// A whole small file, or an empty one when the server has none.
 priv fn Helper.whole(h: Helper, key: str, part: str, path: str) needs { http.Client, std.sys.Fs } fails { Trouble } {
     let all = std.bytes.Bytes.new()
     loop {
-        let got = try { h.link.portion(key, part, all.len())? }
+        let got = try { portion(h.link, "/v1/book/${key}/${part}", all.len())? }
         match got {
             .Ok(g) => { all.push_bytes(g.0); if all.len() >= g.1 { break } }
             .Err(t) => { if t == Trouble.Gone && all.len() == 0u64 { break }; fail t }
@@ -153,22 +310,32 @@ priv fn sound_stamp(b: redwell.wire.Book) -> str { "${b.audio_len} ${b.audio_sta
 priv fn Helper.make_ready(h: Helper, b: redwell.wire.Book) -> bool needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
     let ready = redwell.library.away_file(b.key, "ready")
     let has: Option<str> = try { std.sys.Fs.read_text(ready)? }
-    let lines = (has ?? "").split("\n")
-    let same = has is .Some(_) && lines[0] == sound_stamp(b)
-    if same && lines.len() > 1u64 && lines[1] == "${b.map_stamp}" { return false }
-    if !same {
-        std.sys.Fs.remove(ready) ?? ()
-        // Another edition of the book, or pieces of an interrupted start.
-        if has is .Some(_) { drop_sound(b.key); std.sys.Fs.remove(redwell.library.away_file(b.key, "cover")) ?? () }
-        if b.text_len > 0u64 { h.whole(b.key, "text", redwell.library.away_file(b.key, "epub"))? }
-        if b.audio_len > 0u64 {
-            h.whole(b.key, "chapters", redwell.library.away_file(b.key, "m4b.chapters"))?
-            h.open_sound(b)?
-        }
+    let ours = redwell.library.book_from(b.key) == h.id
+    if ours && has is .Some(x) && x.trim() == sound_stamp(b) { return false }
+    if !ours && !h.claim(b.key) { return true }
+    std.sys.Fs.remove(ready) ?? ()
+    // Another edition of the book, or the same from another server.
+    if has is .Some(_) { drop_sound(b.key); std.sys.Fs.remove(redwell.library.away_file(b.key, "cover")) ?? () }
+    if b.text_len > 0u64 { h.whole(b.key, "text", redwell.library.away_file(b.key, "epub"))? }
+    if b.audio_len > 0u64 {
+        h.whole(b.key, "chapters", redwell.library.away_file(b.key, "m4b.chapters"))?
+        h.open_sound(b)?
     }
-    if b.map_stamp != 0i64 { h.whole(b.key, "map", redwell.library.away_file(b.key, "map.json"))? }
-    if !redwell.library.write_file(ready, "${sound_stamp(b)}\n${b.map_stamp}\n") { fail .Odd }
+    if !redwell.library.write_file(ready, "${sound_stamp(b)}\n") { fail .Odd }
     true
+}
+
+/// Makes this the server a book comes from. One helper at a time: false when another one was first.
+priv fn Helper.claim(h: Helper, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let free = try { std.sys.Fs.try_lock_path("${redwell.library.away_dir()}/claim.lock")? } catch { _ => return false }
+    let .Some(lock) = move free else { return false }
+    let may = h.brings(key)
+    if may {
+        drop_sound(key)
+        let _ = redwell.library.write_file(redwell.library.away_file(key, "from"), "${h.id}\n")
+    }
+    std.sys.Fs.Lock.release(move lock)
+    may
 }
 
 /// Makes room for the sound, and fetches what surrounds it: an M4B is a row of boxes, and all but
@@ -237,7 +404,7 @@ priv fn Helper.next_block(h: Helper, b: redwell.wire.Book, at: u64, len: u64) ->
     let i = at / redwell.wire.BLOCK
     while i <= last && i < have.len() && have[i] == 1u8 { i = i + 1u64 }
     if i > last || i >= have.len() { return false }
-    let got = h.link.portion(b.key, "audio", i * redwell.wire.BLOCK)?
+    let got = portion(h.link, "/v1/book/${b.key}/audio", i * redwell.wire.BLOCK)?
     // The book was replaced on the server since the list was made.
     if got.1 != b.audio_len { fail .Odd }
     try {
@@ -274,10 +441,8 @@ priv fn Helper.drop_unwanted(h: Helper, want: Option<redwell.library.Want>) -> b
     for b in h.books {
         let mark = redwell.library.away_file(b.key, "drop")
         if !(std.sys.Fs.exists(mark) ?? false) { continue }
-        if want is .Some(w) && w.key == b.key { continue }
-        drop_sound(b.key)
-        for end in ["epub", "map.json", "m4b.chapters"] { std.sys.Fs.remove(redwell.library.away_file(b.key, end)) ?? () }
-        std.sys.Fs.remove(mark) ?? ()
+        if want is .Some(w) && w.key == b.key || redwell.library.borrowed(b.key) || !h.brings(b.key) { continue }
+        redwell.library.drop_files(b.key)
         return true
     }
     false
@@ -291,7 +456,7 @@ priv fn Helper.make_room(h: Helper) needs { std.sys.Fs, std.sys.Env } {
         let path = redwell.library.away_file(b.key, "m4b.have")
         let have: Option<Vec<u8>> = try { std.sys.Fs.read(path)? }
         let .Some(v) = have else { continue }
-        if redwell.library.kept(b.key) { continue }
+        if redwell.library.kept(b.key) || redwell.library.borrowed(b.key) { continue }
         let n = 0u64
         for x in v { if x == 1u8 { n = n + 1u64 } }
         total = total + n
@@ -315,12 +480,12 @@ priv fn place_here(key: str) -> redwell.wire.Place needs { std.sys.Fs, std.sys.E
 }
 
 /// The place both sides last agreed on.
-priv fn agreed(key: str) -> redwell.wire.Place needs { std.sys.Fs, std.sys.Env } {
-    let p: Option<redwell.wire.Place> = try { std.json.decode<redwell.wire.Place>(std.sys.Fs.read_text(redwell.library.away_file(key, "place"))?)? }
+priv fn Helper.agreed(h: Helper, key: str) -> redwell.wire.Place needs { std.sys.Fs, std.sys.Env } {
+    let p: Option<redwell.wire.Place> = try { std.json.decode<redwell.wire.Place>(std.sys.Fs.read_text(redwell.library.away_file(key, "${h.id}.place"))?)? }
     p ?? redwell.wire.Place {}
 }
 
-priv fn agree(key: str, p: redwell.wire.Place) needs { std.sys.Fs, std.sys.Env } { let _ = redwell.library.write_file(redwell.library.away_file(key, "place"), std.json.encode(p)) }
+priv fn Helper.agree(h: Helper, key: str, p: redwell.wire.Place) needs { std.sys.Fs, std.sys.Env } { let _ = redwell.library.write_file(redwell.library.away_file(key, "${h.id}.place"), std.json.encode(p)) }
 
 @derive(Copy, Eq, Show)
 enum Way { Same, Take, Send }
@@ -335,13 +500,13 @@ fn which(here: redwell.wire.Place, there: redwell.wire.Place, before: redwell.wi
 
 priv fn Helper.settle_place(h: Helper, b: redwell.wire.Book) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
     let here = place_here(b.key)
-    match which(here, b.place, agreed(b.key)) {
-        .Same => {}
+    match which(here, b.place, h.agreed(b.key)) {
+        .Same => { if h.agreed(b.key) != b.place { h.agree(b.key, b.place) } }
         .Send => { h.send(b.key, here)? }
         .Take => {
             redwell.library.save_progress(b.key, redwell.library.Progress { audio_ms: b.place.audio_ms, sec: b.place.sec, blk: b.place.blk, off: b.place.off })
             redwell.library.set_last_read(b.key, b.place.at_ns)
-            agree(b.key, b.place)
+            h.agree(b.key, b.place)
         }
     }
 }
@@ -350,14 +515,14 @@ priv fn Helper.settle_place(h: Helper, b: redwell.wire.Book) needs { http.Client
 priv fn Helper.send_place(h: Helper, key: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
     if key.is_empty() { return false }
     let here = place_here(key)
-    if same_place(here, agreed(key)) { return false }
+    if same_place(here, h.agreed(key)) { return false }
     h.send(key, here)?
     true
 }
 
 priv fn Helper.send(h: Helper, key: str, p: redwell.wire.Place) needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
-    let _ = answer(h.link.put("/v1/place/${key}")?.with_json<redwell.wire.Place>(p))?
-    agree(key, p)
+    let _ = answer(put(h.link, "/v1/place/${key}")?.with_json<redwell.wire.Place>(p))?
+    h.agree(key, p)
 }
 
 test "whose place counts" {

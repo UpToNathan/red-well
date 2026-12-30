@@ -1,0 +1,38 @@
+/// How the links between a book's voice and its text stand, in words for the reader. The apps only
+/// look: making them is a server's work.
+namespace redwell.session
+
+priv fn percent(l: redwell.wire.Linked) -> u64 { if l.total_ms == 0u64 { 0u64 } else { l.upto_ms * 100u64 / l.total_ms } }
+
+/// One line, empty when all is done or nothing was begun.
+pub fn linking_line(key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ours = redwell.library.linked_here(key)
+    if redwell.library.whole(ours) { return "" }
+    let now = redwell.library.linking()
+    let done = percent(ours)
+    if now.key == key { return "Linking voice to text: ${done}%" }
+    for h in redwell.library.heard(redwell.library.alive_ns()) {
+        for m in h.news.maps { if m.key == key { done = std.num.max(done, percent(m)) } }
+        if h.news.links && h.news.working == key { return "Linking voice to text on ${h.server}: ${done}%" }
+    }
+    for a in redwell.library.asked() { if a.key == key { return if done > 0u64 { "Linked to ${done}%; it goes on soon" } else { "Its voice is linked to its text soon" } } }
+    if done == 0u64 { "" } else if now.why == "paused" { "Linking paused at ${done}%" } else { "Voice linked to text up to ${done}%" }
+}
+
+/// Puts a book first in line, and says what comes of it.
+pub fn link_next(item: redwell.library.Item, at_ns: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+    if item.audio.is_empty() || item.text.is_empty() { return "This book has no ${if item.text.is_empty() { "text" } else { "audio" }}, so there is nothing to link." }
+    if redwell.library.whole(redwell.library.linked_here(item.key)) { return "Voice and text of ${item.title} are linked already." }
+    let now = redwell.library.linking()
+    let others = redwell.library.heard(redwell.library.alive_ns())
+    let any = now.why.is_empty()
+    for h in others { if h.news.links { any = true } }
+    let _ = redwell.library.ask_link(item.key, at_ns)
+    if any { return "${item.title}: voice and text are linked next." }
+    match now.why {
+        "paused" => "Linking is paused. `redwell map resume` goes on."
+        "battery" => "${item.title} is linked once this computer is plugged in."
+        "hex" => "Linking voice to text needs Hex on this computer."
+        _ => if redwell.library.links().len() > 0u64 { "No server is linking books now; ${item.title} is first in line." } else { "A server links voice to text: start `redwell serve`." }
+    }
+}

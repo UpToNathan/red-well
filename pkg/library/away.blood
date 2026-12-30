@@ -1,51 +1,85 @@
-/// Books on a server, as they are here: `<cache dir>/redwell/server` has the server's list, and for
-/// each book the files that have arrived. `pkg/link` fetches them in a process of its own, so a
-/// slow or broken network never holds up reading; the apps talk to it through this folder only.
-///   KEY.epub, KEY.map.json, KEY.cover       whole or not there
+/// Books on other computers, as they are here: `<cache dir>/redwell/server`. `pkg/link` fetches them,
+/// in one process for each server, so a slow or broken network never holds up reading; everybody
+/// else talks to it through this folder only. For each server, by its ID (see `links.blood`):
+///   ID.library.json, ID.news.json           its list of books, and what else it told
+///   ID.status                               what is wrong with it; empty when nothing is
+///   ID.first                                which of its addresses to try first
+///   KEY.ID.place                            where both sides last agreed a book was left
+/// and for each book:
+///   KEY.from                                the server its files come from, only that one
+///   KEY.epub, KEY.cover                     whole or not there
 ///   KEY.m4b                                 its full length from the start, filled block by block
 ///   KEY.m4b.have                            one byte per block, 1 once that block is there
 ///   KEY.m4b.chapters                        the chapters, which the audio alone may not show yet
 ///   KEY.ready                               written last: the book can be opened
 ///   KEY.keep                                fetch all of it, and never throw it away
+///   KEY.whole                               fetch all of it for now, to link its voice to its text
 ///   KEY.drop                                throw it away as soon as it is not open
-///   want, alive, status                     see below
+///   want, alive                             see below
 namespace redwell.library
 
-pub fn link_file() -> str needs { std.sys.Env } { "${state_dir()}/link.json" }
 pub fn away_dir() -> str needs { std.sys.Env } { "${cache_dir()}/server" }
 pub fn away_file(key: str, end: str) -> str needs { std.sys.Env } { "${away_dir()}/${key}.${end}" }
 
-/// Whether this computer was paired with a server.
-pub fn linked() -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(link_file()) ?? false }
+priv fn no_books() -> redwell.wire.Listing { redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() } }
 
-/// The server's books as last heard. None once the server is disconnected.
-pub fn load_listing() -> redwell.wire.Listing needs { std.sys.Fs, std.sys.Env } {
-    let none = redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() }
-    if !linked() { return none }
-    let got: Option<redwell.wire.Listing> = try { std.json.decode<redwell.wire.Listing>(std.sys.Fs.read_text("${away_dir()}/library.json")?)? }
-    got ?? none
+/// A server's books as last heard.
+pub fn load_listing(id: str) -> redwell.wire.Listing needs { std.sys.Fs, std.sys.Env } {
+    let got: Option<redwell.wire.Listing> = try { std.json.decode<redwell.wire.Listing>(std.sys.Fs.read_text(away_file(id, "library.json"))?)? }
+    got ?? no_books()
 }
 
-/// When that list last changed; 0 without one.
+/// Changes whenever any server's list does.
 pub fn listing_stamp() -> i64 needs { std.sys.Fs, std.sys.Env } {
-    if linked() { file_time("${away_dir()}/library.json") } else { 0i64 }
+    let sum = 0i64
+    for l in links() { sum = sum ^ file_time(away_file(l.id(), "library.json")) }
+    sum
 }
 
-/// These books and the server's. A book that is on both is the one here.
+/// What a server told besides, and when; none when that is too long ago to go by.
+pub struct Heard { pub id: str, pub server: str, pub news: redwell.wire.News, pub books: redwell.wire.Listing }
+priv const FRESH_NS: i64 = 100_000_000_000i64
+
+/// The servers that answer now, with what they told.
+pub fn heard(now_ns: i64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Heard>()
+    for l in links() {
+        let path = away_file(l.id(), "news.json")
+        if now_ns - file_time(path) > FRESH_NS || !trouble_with(l.id()).is_empty() { continue }
+        let got: Option<redwell.wire.News> = try { std.json.decode<redwell.wire.News>(std.sys.Fs.read_text(path)?)? }
+        if got is .Some(n) { out.push(Heard { id: l.id(), server: l.server.clone(), news: n, books: load_listing(l.id()) }) }
+    }
+    out
+}
+
+/// These books and the servers'. A book that is in several places is the one here, or else the one
+/// whose files are being fetched already, or else any.
 pub fn with_away(here: Vec<Item>) -> Vec<Item> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<Item>()
-    let known = Set.new<str>()
-    for i in here { if !i.away { known.insert(i.key.clone()); out.push(i.clone()) } }
-    for b in load_listing().books {
-        if known.contains(b.key) || !redwell.wire.good_key(b.key) { continue }
-        out.push(Item {
-            key: b.key.clone(), title: b.title.clone(), author: b.author.clone(), series: b.series.clone(), part: b.part, added_ns: b.added_ns
-            audio: if b.audio_len > 0u64 { away_file(b.key, "m4b") } else { "" }, text: if b.text_len > 0u64 { away_file(b.key, "epub") } else { "" }
-            away: true, playing_ms: b.playing_ms
-        })
+    let known = Map.new<str, u64>()
+    for i in here { if !i.away { known.insert(i.key.clone(), 0u64); out.push(i.clone()) } }
+    for l in links() {
+        let id = l.id()
+        for b in load_listing(id).books {
+            if !redwell.wire.good_key(b.key) { continue }
+            if known.lookup(b.key) is .Some(at) {
+                if at > 0u64 && book_from(b.key) == id { out[at - 1u64] = away_item(b, id) }
+                continue
+            }
+            out.push(away_item(b, id))
+            known.insert(b.key.clone(), out.len())
+        }
     }
     out.sort_by_key({ i => author_key(i) })
     out
+}
+
+priv fn away_item(b: redwell.wire.Book, id: str) -> Item needs { std.sys.Env } {
+    Item {
+        key: b.key.clone(), title: b.title.clone(), author: b.author.clone(), series: b.series.clone(), part: b.part, added_ns: b.added_ns
+        audio: if b.audio_len > 0u64 { away_file(b.key, "m4b") } else { "" }, text: if b.text_len > 0u64 { away_file(b.key, "epub") } else { "" }
+        text_print: b.text_print.clone(), away: true, server: id.clone(), playing_ms: b.playing_ms
+    }
 }
 
 pub fn any_away(items: Vec<Item>) -> bool {
@@ -57,6 +91,9 @@ pub fn any_away(items: Vec<Item>) -> bool {
 pub fn Item.ready(i: Item) -> bool needs { std.sys.Fs, std.sys.Env } {
     !i.away || (std.sys.Fs.exists(away_file(i.key, "ready")) ?? false)
 }
+
+/// The server a book's files here come from; empty for none.
+pub fn book_from(key: str) -> str needs { std.sys.Fs, std.sys.Env } { (std.sys.Fs.read_text(away_file(key, "from")) ?? "").trim().clone() }
 
 /// Asks for a book: everything to open it, then its sound from byte `at` on. The book asked for
 /// last is the open one for as long as this is repeated every few seconds.
@@ -73,20 +110,30 @@ pub fn asked_for() -> Option<Want> needs { std.sys.Fs, std.sys.Env } {
     .Some(Want { key: f[0].clone(), at: std.num.parse_u64(f[1]) ?? 0u64, asked_ns: file_time(path) })
 }
 
-/// The apps say every few seconds that one of them is open.
+/// The apps, and the server on this computer, say every few seconds that they are there.
 pub fn say_alive() needs { std.sys.Fs, std.sys.Env } { let _ = write_file("${away_dir()}/alive", "") }
 pub fn alive_ns() -> i64 needs { std.sys.Fs, std.sys.Env } { file_time("${away_dir()}/alive") }
 
-/// What is wrong with the server, in words for the reader; empty when nothing is.
-pub fn away_trouble() -> str needs { std.sys.Fs, std.sys.Env } {
-    if !linked() { return "" }
-    (try { std.sys.Fs.read_text("${away_dir()}/status")? } catch { _ => "" }).trim().clone()
-}
+/// What is wrong with a server, in words for the reader; empty when nothing is.
+pub fn trouble_with(id: str) -> str needs { std.sys.Fs, std.sys.Env } { (std.sys.Fs.read_text(away_file(id, "status")) ?? "").trim().clone() }
 
 pub fn kept(key: str) -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(away_file(key, "keep")) ?? false }
 pub fn keep(key: str, on: bool) needs { std.sys.Fs, std.sys.Env } {
     let _ = write_file(away_file(key, if on { "keep" } else { "drop" }), "")
     std.sys.Fs.remove(away_file(key, if on { "drop" } else { "keep" })) ?? ()
+}
+
+/// Has all of a book fetched for as long as its voice is being linked to its text.
+pub fn borrow_whole(key: str) needs { std.sys.Fs, std.sys.Env } { let _ = write_file(away_file(key, "whole"), "") }
+pub fn borrowed(key: str) -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(away_file(key, "whole")) ?? false }
+pub fn give_back(key: str) needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.remove(away_file(key, "whole")) ?? ()
+    if !kept(key) { let _ = write_file(away_file(key, "drop"), "") }
+}
+
+/// Removes everything of a book of another computer that is here, but not where it was left.
+pub fn drop_files(key: str) needs { std.sys.Fs, std.sys.Env } {
+    for end in ["ready", "from", "m4b.have", "m4b", "m4b.chapters", "epub", "keep", "whole", "drop"] { std.sys.Fs.remove(away_file(key, end)) ?? () }
 }
 
 /// How much of an away book's sound is here, 0 to 100.

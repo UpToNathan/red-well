@@ -29,35 +29,44 @@ pub fn paused() -> bool needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.exists("${redwell.library.state_dir()}/sync/paused") ?? false
 }
 
-/// Starts the background worker for a book, detached and at low priority. The worker itself
-/// refuses to run twice for the same book, so calling this again is harmless.
-pub fn start_worker(item: redwell.library.Item) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if paused() { return false }
-    let me: Option<str> = try { std.sys.Process.self_path()? }
-    let .Some(exe) = me else { return false }
-    let worker = std.path.join(std.path.parent(exe) ?? ".", "redwell-sync")
-    if !(std.sys.Fs.exists(worker) ?? false) { return false }
-    let cmd = std.sys.command("nice")
-    for a in ["-n", "15", worker, item.key.clone(), item.audio.clone(), item.text.clone()] { cmd.args.push(a.clone()) }
-    run_alone(cmd)
+/// Starts what fetches books and news from the servers this computer is paired with, one process for
+/// each that has none.
+pub fn start_helpers() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for l in redwell.library.links() {
+        let id = l.id()
+        if redwell.library.held(redwell.library.away_file(id, "lock")) { continue }
+        let me: Option<str> = try { std.sys.Process.self_path()? }
+        let .Some(exe) = me else { return }
+        let cmd = std.sys.command(exe)
+        cmd.args.push("--helper")
+        cmd.args.push(id)
+        let _ = run_alone(cmd)
+    }
 }
 
-/// Starts a program that keeps running by itself. False when it could not be started.
+/// Starts what links voices to texts beside the server on this computer, unless it runs.
+pub fn start_linker() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if redwell.library.held("${redwell.library.maps_dir()}/linker.lock") { return }
+    let me: Option<str> = try { std.sys.Process.self_path()? }
+    let .Some(exe) = me else { return }
+    let worker = std.path.join(std.path.parent(exe) ?? ".", "redwell-sync")
+    if !(std.sys.Fs.exists(worker) ?? false) { return }
+    let cmd = std.sys.command("nice")
+    for a in ["-n", "15", worker, "--serve"] { cmd.args.push(a.clone()) }
+    let _ = run_alone(cmd)
+}
+
+/// Starts a program that keeps running by itself. False when it could not be started. A shell in
+/// between hands it over to the system, so that nobody here has to wait for its end.
 pub fn run_alone(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let sh = std.sys.command("sh")
+    for a in ["-c", "command -v \"$0\" >/dev/null || exit 1; \"$0\" \"$@\" </dev/null >/dev/null 2>&1 &", cmd.program.clone()] { sh.args.push(a.clone()) }
+    for a in cmd.args { sh.args.push(a.clone()) }
     try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        let child = std.sys.spawn_io(sh, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
         })?
-        let r = std.sys.IoChild.detach(move child)
-        match move r {
-            .Ok(_) => true
-            .Err(e) => {
-                // Only Windows can refuse to let go; do not leave a half-owned process behind.
-                let std.sys.IoDetachError { child: c, error: _ } = move e
-                std.sys.IoChild.abort(move c)
-                false
-            }
-        }
+        std.sys.IoChild.wait(move child)? == std.sys.Exit.Code(0u8)
     } catch { _ => false }
 }
 
@@ -199,7 +208,7 @@ priv fn hms(ms: u64) -> str {
 }
 
 /// Aligns everything heard so far to the book text and returns the sync map.
-priv fn build_map(p: Pieces, bw: BookWords, total: u64) -> redwell.sync.SyncMap {
+priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> redwell.sync.SyncMap {
     let asr_norm = Vec.new<str>()
     let asr_s = Vec.new<i64>()
     let asr_e = Vec.new<i64>()
@@ -262,6 +271,7 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64) -> redwell.sync.SyncMap 
     let m = redwell.sync.SyncMap.new()
     m.upto_ms = p.reached()
     m.total_ms = total
+    m.text = print.clone()
     j = 0u64
     while j < n {
         if t0[j] >= 0i64 { m.push(bw.sec[j], bw.blk[j], bw.bs[j], bw.be[j], t0[j], t1[j]) }
@@ -270,49 +280,18 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64) -> redwell.sync.SyncMap 
     m
 }
 
+/// Whether the book being linked is still the one to do, asked every few seconds.
+pub service Turn { fn goes_on() -> bool }
+
+/// Unless it is paused.
+pub layer Turn.Always: Turn needs { std.sys.Fs, std.sys.Env } { fn goes_on() -> bool { !paused() } }
+
 /// Exit code when Hex itself does not work, so trying other books is pointless.
-const HEX_FAILED: u8 = 3u8
-
-/// Place of a book in the queue: the first line of the order that is its author, or that its title
-/// starts with. Books on no line come last.
-priv fn rank(order: Vec<str>, item: redwell.library.Item) -> u64 {
-    let author = item.author.lower()
-    let title = item.title.lower()
-    let i = 0u64
-    while i < order.len() {
-        if author == order[i] || title.starts_with(order[i]) { return i }
-        i = i + 1u64
-    }
-    order.len()
-}
-
-/// Syncs every book that has both audio and text, in the order of `sync-order.txt`. Several of
-/// these can run at once: each takes the first book nobody else is working on. The library is read
-/// again before each book, so new books and a changed order count straight away.
-pub fn run_library() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
-    let tried = Vec.new<str>()
-    loop {
-        if paused() { return 0u8 }
-        let order = redwell.library.sync_order()
-        let items = redwell.library.scan(redwell.library.load_folders())
-        let pick: Option<u64> = .None
-        let best = 0u64
-        let i = 0u64
-        while i < items.len() {
-            if !items[i].audio.is_empty() && !items[i].text.is_empty() && !tried.contains(items[i].key) {
-                let r = rank(order, items[i])
-                if pick is .None || r < best { pick = .Some(i); best = r }
-            }
-            i = i + 1u64
-        }
-        let .Some(p) = pick else { return 0u8 }
-        tried.push(items[p].key.clone())
-        if run(items[p].key, items[p].audio, items[p].text, 0u64) == HEX_FAILED { return HEX_FAILED }
-    }
-}
+pub const HEX_FAILED: u8 = 3u8
 
 /// Runs (or resumes) the job. `minutes` limits it to the start of the book; 0 means all of it.
-pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+/// It stops early, to be resumed another time, as soon as `Turn` says no.
+pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, Turn } {
     let f = files(key)
     try {
         std.sys.Fs.make_dir_all(std.path.parent(f.lock) ?? ".")?
@@ -335,7 +314,7 @@ pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.t
     }
 }
 
-priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, Turn } {
     try {
         sync_inner(f, m4b, epub_path, minutes)?
     } catch {
@@ -346,7 +325,7 @@ priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
     }
 }
 
-priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
+priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, Turn } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
     let book = redwell.core.Audiobook.open(m4b)?
     let epub = redwell.epub.Epub.open(epub_path)?
     let bw = book_words(epub)
@@ -354,16 +333,19 @@ priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
     let limit = if minutes > 0u64 && minutes * 60000u64 < total { minutes * 60000u64 } else { total }
     let heard = load_pieces(f.heard)
     let t = heard.reached()
-    if t >= limit && (std.sys.Fs.exists(f.map) ?? false) { return 0u8 }
-    // An older map that reaches further stays until this one has caught up with it.
-    let older = redwell.sync.SyncMap.parse(std.sys.Fs.read_text(f.map) ?? "").upto_ms
+    let print = match redwell.epub.about(epub_path) { .Some(a) => a.print, .None => "" }
+    // An older map that reaches further stays until this one has caught up with it, unless it is
+    // for another text.
+    let last = redwell.sync.SyncMap.parse(std.sys.Fs.read_text(f.map) ?? "")
+    let older = if redwell.library.same_text(last.text, print) { last.upto_ms } else { 0u64 }
+    if t >= limit && older >= limit { return 0u8 }
     if t > 0u64 { std.sys.Stdio.eprintln("resuming at ${hms(t)} (${heard.to.len()} pieces cached)") }
     std.sys.Stdio.eprintln("${book.title}: syncing ${hms(t)} .. ${hms(limit)}")
 
     let since_map = 0u64
     let dir = std.path.parent(f.piece) ?? "."
     while t < limit {
-        if minutes == 0u64 && paused() { break }
+        if minutes == 0u64 && !Turn.goes_on() { break }
         let reach = if t + 24000u64 < limit { t + 24000u64 } else { limit }
         let pcm = book.decode_range(t, reach)?
         let loud = redwell.core.loudness_of_pcm(pcm, book.rate, book.channels, FRAME_MS.to_u32())
@@ -418,14 +400,14 @@ priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
         // Aligning takes longer the more has been heard, so it also happens less often.
         if since_map >= 10u64 && since_map * 20000u64 >= t / 20u64 {
             save_pieces(f.heard, heard)?
-            if t > older { std.sys.Fs.write(f.map, build_map(heard, bw, total).to_json())? }
+            if t > older { std.sys.Fs.write_atomic(f.map, build_map(heard, bw, total, print).to_json())? }
             since_map = 0u64
         }
     }
     save_pieces(f.heard, heard)?
     if t < limit && t <= older { return 0u8 }
-    let m = build_map(heard, bw, total)
-    std.sys.Fs.write(f.map, m.to_json())?
+    let m = build_map(heard, bw, total, print)
+    std.sys.Fs.write_atomic(f.map, m.to_json())?
     std.sys.Stdio.eprintln("done: ${m.len()} book words timed -> ${f.map}")
     0u8
 }

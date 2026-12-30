@@ -1,4 +1,4 @@
-/// The apps' view of a library on a server: keeps the helper process running, notices when the list
+/// The apps' view of libraries on servers: keeps the helper processes running, notices when the list
 /// of books changed, and holds the book the reader is waiting for. The rest is in `library/away`.
 namespace redwell.session
 
@@ -12,8 +12,8 @@ pub struct Far {
     pub changed: bool
     /// Key of the book that was asked for and is not here yet; empty for none.
     pub opening: str
-    /// What is wrong with the server, for the reader; empty when nothing is.
-    pub trouble: str
+    /// What is wrong with which server, for the reader.
+    pub trouble: Vec<(str, str)>
     /// What the last key did, for about six seconds.
     pub note: str = ""
     priv note_looks: u32 = 0u32
@@ -21,7 +21,8 @@ pub struct Far {
 }
 
 pub fn Far.new(trial: bool) -> Far needs { std.sys.Fs, std.sys.Env } {
-    Far { trial, beat_ns: 0u64, look_ns: 0u64, stamp: redwell.library.listing_stamp(), changed: false, opening: "", trouble: "" }
+    if !trial { redwell.library.move_old_link() }
+    Far { trial, beat_ns: 0u64, look_ns: 0u64, stamp: redwell.library.listing_stamp(), changed: false, opening: "", trouble: Vec.new<(str, str)>() }
 }
 
 /// Call often. The key of a book that was waited for and can be opened now.
@@ -30,10 +31,11 @@ pub fn Far.poll(mut f: Far, now_ns: u64) -> Option<str> needs { std.sys.Fs, std.
     f.look_ns = now_ns + 200000000u64
     if now_ns >= f.beat_ns {
         f.beat_ns = now_ns + 5000000000u64
-        if !f.trial && redwell.library.linked() { redwell.library.say_alive(); start_helper() }
+        if !f.trial && redwell.library.links().len() > 0u64 { redwell.library.say_alive(); redwell.syncjob.start_helpers() }
     }
     if !f.note.is_empty() { f.note_looks = f.note_looks + 1u32; if f.note_looks > 30u32 { f.note = "" } }
-    f.trouble = redwell.library.away_trouble()
+    f.trouble.clear()
+    for l in redwell.library.links() { let t = redwell.library.trouble_with(l.id()); if !t.is_empty() { f.trouble.push((l.id(), t)) } }
     let stamp = redwell.library.listing_stamp()
     if stamp != f.stamp { f.stamp = stamp; f.changed = true }
     if !f.opening.is_empty() && now_ns >= f.ask_ns { f.ask_ns = now_ns + 2000000000u64; redwell.library.ask_for(f.opening, 0u64) }
@@ -62,22 +64,17 @@ pub fn Far.toggle_keep(mut f: Far, item: redwell.library.Item) needs { std.sys.F
     f.note = if on { "Keeping ${item.title} on this computer." } else { "Removed ${item.title} from this computer. It stays on the server." }
 }
 
+/// Has a book's voice linked to its text before any other's, from the shelf.
+pub fn Far.link_next(mut f: Far, item: redwell.library.Item, at_ns: i64) needs { std.sys.Fs, std.sys.Env } {
+    f.note_looks = 0u32
+    f.note = link_next(item, at_ns)
+}
+
 /// One line for the library: the book being waited for, or what is wrong. Empty for neither.
 pub fn Far.line(f: Far, items: Vec<redwell.library.Item>) -> str {
     if !f.note.is_empty() { return f.note.clone() }
-    if !f.trouble.is_empty() { return f.trouble.clone() }
+    // Only of a server whose books are on the shelf: another one is not missed.
+    for t in f.trouble { for i in items { if i.away && i.server == t.0 { return t.1.clone() } } }
     for i in items { if !f.opening.is_empty() && i.key == f.opening { return "Fetching ${i.title}…" } }
     ""
-}
-
-/// Starts the helper unless one is running: it holds a lock for as long as it does.
-priv fn start_helper() needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let free = try { std.sys.Fs.try_lock_path("${redwell.library.away_dir()}/lock")? } catch { _ => return }
-    let .Some(lock) = move free else { return }
-    std.sys.Fs.Lock.release(move lock)
-    let me: Option<str> = try { std.sys.Process.self_path()? }
-    let .Some(exe) = me else { return }
-    let cmd = std.sys.command(exe)
-    cmd.args.push("--helper")
-    let _ = redwell.syncjob.run_alone(cmd)
 }

@@ -34,18 +34,63 @@ pub struct Book {
     pub audio_stamp: i64
     pub text_len: u64
     pub text_stamp: i64
-    pub map_stamp: i64
+    pub text_print: str
     pub place: Place
 }
 
 @derive(std.Json, Eq, Show)
 pub struct Listing { pub books: Vec<Book> }
 
+/// How far a book's voice is linked to its text, and to which text: see `redwell.epub.about`.
+@derive(std.Json, Eq, Show)
+pub struct Linked {
+    pub key: str
+    pub upto_ms: u64
+    pub total_ms: u64
+    pub text: str
+    /// Whether this computer did some of it, and not only brought it from another one.
+    pub own: bool
+}
+
+/// What else a server tells the ones it is paired with.
+@derive(std.Json, Eq, Show)
+pub struct News {
+    /// The names and addresses it can be reached by.
+    pub routes: Vec<str>
+    /// The book it is linking now; empty for none.
+    pub working: str
+    /// Whether it links books at all at the moment.
+    pub links: bool
+    /// The order it links books in, as in sync-order.txt.
+    pub order: Vec<str>
+    pub maps: Vec<Linked>
+}
+
 /// Sent once to `redwell pair`, and its answer.
 @derive(std.Json)
 pub struct PairAsk { pub code: str, pub device: str }
 @derive(std.Json)
-pub struct PairAnswer { pub server: str, pub port: u16, pub ca: str, pub token: str }
+pub struct PairAnswer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str> }
+
+/// A paired computer that runs a server as well says so with this, so that the two are equals:
+/// the token lets the other one in.
+@derive(std.Json, Eq)
+pub struct Peer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str> }
+
+/// Whether `text` is a name or an IPv4 address that can be dialled.
+pub fn good_route(text: str) -> bool {
+    if text.is_empty() || text.len() > 253u64 || text.byte(0u64) == '-' || text.byte(0u64) == '.' { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+test "routes" {
+    assert good_route("shelf.example") && good_route("192.0.2.7")
+    assert !good_route("") && !good_route("a b") && !good_route("a/b") && !good_route("a:80") && !good_route(".a")
+}
 
 /// Whether `key` can name a book, and so a file in the cache.
 pub fn good_key(key: str) -> bool {

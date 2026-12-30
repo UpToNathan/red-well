@@ -1,11 +1,16 @@
 /// The server's answers. Everything needs the token of a paired device, checked before a request's
 /// body is even read. Books are named by their key and looked up in the library: no path ever comes
-/// from outside, and the only thing a device can change is where a book was left.
+/// from outside. A device can change where a book was left and which one is linked next, and say
+/// where its own server is.
 namespace redwell.server
 
 priv const LIBRARY: u32 = 1u32
 priv const FILE: u32 = 2u32
 priv const PLACE: u32 = 3u32
+priv const NEWS: u32 = 4u32
+priv const MAP: u32 = 5u32
+priv const ASK: u32 = 6u32
+priv const PEER: u32 = 7u32
 
 /// How long the library is remembered before the folders are read again.
 priv const SCAN_NS: u64 = 30000000000u64
@@ -53,7 +58,7 @@ priv fn listing(s: Shelf) -> redwell.wire.Listing needs { std.sys.Fs, std.sys.En
         out.books.push(redwell.wire.Book {
             key: it.key.clone(), title: it.title.clone(), author: it.author.clone(), series: it.series.clone(), part: it.part, added_ns: it.added_ns
             playing_ms: s.playing[i], audio_len: a.0, audio_stamp: a.1, text_len: t.0, text_stamp: t.1
-            map_stamp: measure(redwell.syncjob.files(it.key).map).1, place: place_of(it.key)
+            text_print: it.text_print.clone(), place: place_of(it.key)
         })
     }
     out
@@ -111,7 +116,6 @@ priv fn file(req: http.Request, it: redwell.library.Item, part: str) -> http.Res
     match part {
         "audio" => file_portion(req, it.audio, "audio/mp4")
         "text" => file_portion(req, it.text, "application/epub+zip")
-        "map" => file_portion(req, redwell.syncjob.files(it.key).map, "application/json")
         "cover" => {
             let art = if it.text.is_empty() { Vec.new<u8>() } else { redwell.epub.cover_bytes(it.text) }
             if art.len() == 0u64 && !it.audio.is_empty() { art = redwell.core.read_tags(it.audio, true).cover }
@@ -140,18 +144,57 @@ priv fn take_place(key: str, body: [u8]) -> http.Response needs { std.sys.Fs, st
     http.Response.no_content()
 }
 
+priv fn news() -> redwell.wire.News needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
+    let now = redwell.library.linking()
+    redwell.wire.News { routes: own_routes(), working: now.key.clone(), links: now.why.is_empty(), order: redwell.library.sync_order(), maps: redwell.library.all_linked() }
+}
+
+/// Puts a book first in line to have its voice linked to its text.
+priv fn take_ask(key: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !redwell.wire.good_key(key) { return http.Response.status(404u16) }
+    if !redwell.library.whole(redwell.library.linked_here(key)) { let _ = redwell.library.ask_link(key, std.sys.Clock.wall().ns) }
+    http.Response.no_content()
+}
+
+/// Another way to a server that this computer's reader paired with would be a way to take its place.
+fn peer_ok(p: redwell.wire.Peer) -> bool {
+    if p.port == 0u16 || p.token.len() != 64u64 || p.ca.len() > 4096u64 || !p.ca.starts_with("-----BEGIN CERTIFICATE-----") { return false }
+    if p.routes.len() == 0u64 || p.routes.len() > redwell.library.MOST_ROUTES { return false }
+    for r in p.routes { if !redwell.wire.good_route(r) { return false } }
+    true
+}
+
+/// A paired computer runs a server too: from now on this one uses it as well.
+priv fn take_peer(token: str, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let sent: Option<redwell.wire.Peer> = try { std.json.decode_bytes<redwell.wire.Peer>(body)? }
+    let .Some(p) = sent else { return http.Response.status(400u16) }
+    if !peer_ok(p) { return http.Response.status(400u16) }
+    let device = redwell.pairing.token_name(token)
+    let l = redwell.library.Link { host: p.routes[0].clone(), port: p.port, server: plain_name(p.server), ca: p.ca.clone(), token: p.token.clone(), routes: p.routes.clone(), device: device.clone(), given: true }
+    if l.id() == redwell.library.own_id() { return http.Response.status(409u16) }
+    if redwell.library.load_link(l.id()) is .Some(old) && !old.given { return http.Response.status(409u16) }
+    // One server for each device.
+    for old in redwell.library.links() { if old.given && old.device == device && old.id() != l.id() { redwell.library.remove_link(old.id()) } }
+    if redwell.library.save_link(l) { http.Response.no_content() } else { http.Response.status(500u16) }
+}
+
 priv fn empty_shelf(folders: Vec<str>) -> std.sync.Mutex<Shelf> {
     std.sync.Mutex.new<Shelf>(Shelf { folders: folders.clone(), items: Vec.new<redwell.library.Item>(), playing: Vec.new<u64>(), read_ns: .None })
 }
 
-/// The library in `folders`, or in library.txt when there are none.
-pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// The library in `folders`, or in library.txt when there are none. Beside answering, it keeps those
+/// processes running that deal with other servers and that link voices to texts.
+pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let shelf: std.sync.Mutex<Shelf> = empty_shelf(folders)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/library", LIBRARY)?
         b.add(.Get, "/v1/book/{key}/{part}", FILE)?
         b.add(.Put, "/v1/place/{key}", PLACE, http.RoutePolicy { max_body: .Some(4096u64) })?
+        b.add(.Get, "/v1/news", NEWS)?
+        b.add(.Get, "/v1/map/{key}", MAP)?
+        b.add(.Put, "/v1/ask/{key}", ASK, http.RoutePolicy { max_body: .Some(16u64) })?
+        b.add(.Put, "/v1/peer", PEER)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict {
@@ -162,6 +205,13 @@ pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate needs { std.sys.Fs
     fn handle(mut req: http.Request) -> http.Response {
         let id = req.route_id()
         if id == 0u32 { return http.unmatched_response(req) ?? http.Response.status(404u16) }
+        if id == NEWS { return http.Response.json<redwell.wire.News>(200u16, news()) }
+        if id == ASK { return take_ask(req.param(0u64) ?? "") }
+        if id == PEER { return take_peer(req.bearer() ?? "", req.body_bytes()) }
+        if id == MAP {
+            let key = req.param(0u64) ?? ""
+            return if redwell.wire.good_key(key) { file_portion(req, redwell.library.map_file(key), "application/json") } else { http.Response.status(404u16) }
+        }
         std.sync.Mutex.with<Shelf, http.Response>(shelf, { mut s =>
             s.refresh()
             if id == LIBRARY { return http.Response.json<redwell.wire.Listing>(200u16, listing(s)) }
@@ -170,6 +220,30 @@ pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate needs { std.sys.Fs
             file(req, it, req.param(1u64) ?? "")
         })
     }
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        redwell.library.say_alive()
+        redwell.syncjob.start_helpers()
+        redwell.syncjob.start_linker()
+        .Continue
+    }
+}
+
+test "the way to another server" {
+    let good = redwell.wire.Peer { server: "shelf", port: 7390u16, ca: "-----BEGIN CERTIFICATE-----\n", token: std.enc.hex_32([7u8; 32]), routes: ["192.0.2.7"] }
+    assert peer_ok(good)
+    let p = good.clone()
+    p.routes.push("http://x/")
+    assert !peer_ok(p)
+    p = good.clone()
+    p.routes.clear()
+    assert !peer_ok(p)
+    p = good.clone()
+    p.token = "short"
+    assert !peer_ok(p)
+    p = good.clone()
+    p.ca = "x"
+    assert !peer_ok(p)
 }
 
 test "ranges" {

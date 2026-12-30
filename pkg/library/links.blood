@@ -1,0 +1,110 @@
+/// The servers this computer is paired with: one file each, `<state dir>/redwell/links/ID.json`,
+/// that only its owner can read. A server is known by its certificate authority; the names and
+/// addresses it is reached by may change.
+namespace redwell.library
+
+@derive(std.Json)
+pub struct Link {
+    /// The name or address the reader typed, and the port.
+    pub host: str
+    pub port: u16
+    /// What the server calls itself.
+    pub server: str
+    /// The one certificate authority whose word is taken for this server.
+    pub ca: str
+    /// Opens its library.
+    pub token: str
+    /// Where else it can be reached, as it says itself.
+    pub routes: Vec<str> = Vec.new<str>()
+    /// The device by which that server gets in here, when both run a server: a file in
+    /// server/devices. `-` when it has a way in already.
+    pub device: str = ""
+    /// That server paired itself with this one, and not the reader.
+    pub given: bool = false
+}
+
+pub const MOST_ROUTES: u64 = 8u64
+
+/// What a server is known by: the start of its authority's SHA-256.
+pub fn link_id(ca: str) -> str { std.enc.hex_32(std.crypto.sha256(ca))[0..16].clone() }
+pub fn Link.id(l: Link) -> str { link_id(l.ca) }
+
+pub fn links_dir() -> str needs { std.sys.Env } { "${state_dir()}/links" }
+priv fn link_path(id: str) -> str needs { std.sys.Env } { "${links_dir()}/${id}.json" }
+
+/// Every address to try, without repeats: the reader's own choice first.
+pub fn Link.all_routes(l: Link) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(l.host.clone())
+    for r in l.routes { if out.len() < MOST_ROUTES && redwell.wire.good_route(r) && !out.contains(r) { out.push(r.clone()) } }
+    out
+}
+
+pub fn load_link(id: str) -> Option<Link> needs { std.sys.Fs, std.sys.Env } {
+    try { std.json.decode<Link>(std.sys.Fs.read_text(link_path(id))?)? }
+}
+
+pub fn save_link(l: Link) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try { private_dir(links_dir())?; write_private(link_path(l.id()), std.json.encode(l))?; true } catch { _ => false }
+}
+
+/// All of them, always in the same order.
+pub fn links() -> Vec<Link> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Link>()
+    let listed = try { std.sys.Fs.list(links_dir())? } catch { _ => return out }
+    for e in listed {
+        if !e.name.ends_with(".json") { continue }
+        let id = e.name[0..e.name.len() - 5u64].clone()
+        if load_link(id) is .Some(l) && l.id() == id { out.push(l) }
+    }
+    out.sort_by_key({ l => l.id() })
+    out
+}
+
+/// Forgets a server and every file of its books that is here.
+pub fn remove_link(id: str) needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.remove(link_path(id)) ?? ()
+    let listed = try { std.sys.Fs.list(away_dir())? } catch { _ => return }
+    for e in listed {
+        if e.name.ends_with(".from") && book_from(e.name[0..e.name.len() - 5u64].clone()) == id { drop_files(e.name[0..e.name.len() - 5u64].clone()) }
+        else if e.name.starts_with("${id}.") && e.name != "${id}.lock" || e.name.ends_with(".${id}.place") { std.sys.Fs.remove("${away_dir()}/${e.name}") ?? () }
+    }
+}
+
+/// An earlier version knew one server, in link.json. Its cache is fetched again.
+pub fn move_old_link() needs { std.sys.Fs, std.sys.Env } {
+    let old = "${state_dir()}/link.json"
+    let got: Option<Link> = try { std.json.decode<Link>(std.sys.Fs.read_text(old)?)? }
+    let .Some(l) = got else { return }
+    if !save_link(l) { return }
+    std.sys.Fs.remove_tree(away_dir()) ?? ()
+    std.sys.Fs.remove(old) ?? ()
+}
+
+/// The server on this computer, `<state dir>/redwell/server`. It holds a lock while it runs.
+pub fn server_dir() -> str needs { std.sys.Env } { "${state_dir()}/server" }
+pub fn serving() -> bool needs { std.sys.Fs, std.sys.Env } { held("${server_dir()}/lock") }
+
+/// Whether someone holds the lock at `path`.
+pub fn held(path: str) -> bool needs { std.sys.Fs } {
+    let free = try { std.sys.Fs.try_lock_path(path)? } catch { _ => return false }
+    match move free {
+        .Some(lock) => { std.sys.Fs.Lock.release(move lock); false }
+        .None => true
+    }
+}
+
+/// What this computer's own server is known by; empty when it never ran one.
+pub fn own_id() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ca: Option<str> = try { std.sys.Fs.read_text("${server_dir()}/ca.pem")? }
+    if ca is .Some(c) { link_id(c) } else { "" }
+}
+
+test "addresses to try" {
+    let l = Link { host: "shelf", port: 1u16, server: "s", ca: "c", token: "t" }
+    for r in ["192.0.2.7", "shelf", "not a name", "192.0.2.7", "198.51.100.2"] { l.routes.push(r.clone()) }
+    let all = l.all_routes()
+    assert all.len() == 3u64 && all[0] == "shelf" && all[1] == "192.0.2.7" && all[2] == "198.51.100.2"
+    let old = std.json.decode<Link>("{\"host\":\"h\",\"port\":7,\"server\":\"s\",\"ca\":\"c\",\"token\":\"t\"}")?
+    assert old.routes.len() == 0u64 && !old.given && old.id() == l.id()
+}

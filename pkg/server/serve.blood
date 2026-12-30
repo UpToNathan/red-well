@@ -75,11 +75,15 @@ priv fn limits(addr: u32, port: u16) -> http.ServerConfig {
 }
 
 /// Runs until it is told to stop.
-pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Process } {
     let w = read_wish(args)
     if w.bad { std.sys.Stdio.eprintln("usage: ${HELP}"); return 2u8 }
     let ready = try { ensure_keys()?; true } catch { _ => false }
     if !ready { std.sys.Stdio.eprintln("redwell: could not make this server's keys in ${server_dir()}"); return 1u8 }
+    let mine = take_lock()
+    let .Some(lock) = move mine else { std.sys.Stdio.eprintln("redwell: another server of yours is running"); return 1u8 }
+    defer std.sys.Fs.Lock.release(move lock)
+    redwell.library.move_old_link()
     let addr = http.LOOPBACK
     if w.reach == Reach.Tailscale {
         let found = tailscale_addr()
@@ -95,11 +99,47 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net,
         else { "Red Well serves your library on port ${w.port} of ${dotted(addr)} only." })
     say("Only paired devices get in: `redwell pair` lets one in.")
     save_listening(Listening { addr, port: w.port })
+    let list = ""
+    for f in w.folders { list = "${list}${f}\n" }
+    redwell.library.write_private("${server_dir()}/folders.txt", std.bytes.of_str(list)) ?? ()
     let ran = try { run_library(limits(addr, w.port), w.folders)? }
     match ran {
         .Ok(_) => 0u8
         .Err(e) => { std.sys.Stdio.eprintln(why(e, w.port)); 1u8 }
     }
+}
+
+/// Held for as long as this server runs. Others look at it for a moment to see whether one does.
+priv fn take_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for _ in 0u32..10u32 {
+        let free = try { std.sys.Fs.try_lock_path("${server_dir()}/lock")? } catch { _ => return .None }
+        if move free is .Some(lock) { return .Some(move lock) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+/// The names and addresses other computers can reach this one by.
+pub fn own_routes() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
+    let out = Vec.new<str>()
+    let .Some(at) = load_listening() else { return out }
+    if at.addr == http.LOOPBACK { out.push("localhost"); return out }
+    if at.addr != http.ANY_ADDR { out.push(dotted(at.addr)); return out }
+    if home_addr() is .Some(a) { out.push(dotted(a)) }
+    if redwell.wire.good_route(own_name()) { out.push(own_name()) }
+    if tailscale_addr() is .Some(a) { out.push(dotted(a)) }
+    out
+}
+
+/// Lets the server called `name` in, and says what it needs for that. None when no server runs here.
+pub fn way_here(name: str) -> Option<redwell.wire.Peer> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(at) = load_listening() else { return .None }
+    let ca: Option<str> = try { std.sys.Fs.read_text("${server_dir()}/ca.pem")? }
+    let .Some(authority) = ca else { return .None }
+    let routes = own_routes()
+    let made: Option<str> = try { add_device(name)? }
+    let .Some(token) = made else { return .None }
+    .Some(redwell.wire.Peer { server: own_name(), port: at.port, ca: authority, token, routes })
 }
 
 priv enum ServeError { Keys, Bind, Run }
@@ -112,9 +152,10 @@ priv fn why(e: ServeError, port: u16) -> str {
     }
 }
 
-priv fn run_library(move limits: http.ServerConfig, folders: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { ServeError } {
+priv fn run_library(move limits: http.ServerConfig, folders: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process } fails { ServeError } {
+    limits.tick_ms = .Some(3000u64)
     let id = try { own_identity()? } catch { _ => fail .Keys }
-    provide { tls.Unaudited, Shelves(folders.clone()), http.Exchange.FromAppGated, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { tls.Unaudited, Shelves(folders.clone()), http.Exchange.FromAppGated, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         run_tls(move limits, move id)?
     }
 }
@@ -159,7 +200,7 @@ struct PairDoor {
 }
 
 /// One question and its answer. `.None` refuses.
-priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwell.wire.PairAnswer> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwell.wire.PairAnswer> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if d.end != PairEnd.Waiting { return .None }
     if std.sys.Clock.now() >= d.until { d.end = .Late; return .None }
     if !std.crypto.ct_eq(ask.code, d.code) {
@@ -174,7 +215,7 @@ priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwe
     // The code is spent now, even if the answer gets lost on its way.
     d.end = .Paired
     d.device = plain_name(ask.device)
-    .Some(redwell.wire.PairAnswer { server: own_name(), port: d.port, ca: authority, token })
+    .Some(redwell.wire.PairAnswer { server: own_name(), port: d.port, ca: authority, token, routes: own_routes() })
 }
 
 /// What this computer calls itself.
@@ -182,7 +223,7 @@ pub fn own_name() -> str needs { std.sys.Fs } {
     plain_name((try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "" }).trim())
 }
 
-layer Door(state: std.sync.Shared<std.sync.Mutex<PairDoor>>): http.App, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+layer Door(state: std.sync.Shared<std.sync.Mutex<PairDoor>>): http.App, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/v1/pair", 1u32)? }
 
     fn handle(mut req: http.Request) -> http.Response {

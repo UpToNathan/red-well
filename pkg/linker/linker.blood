@@ -1,0 +1,231 @@
+/// Links the voice of every book to its text, one book after the other, for as long as the server on
+/// this computer runs. Servers that know each other share this: none takes a book that another one
+/// is at or has begun, and what one has done is brought to all by `pkg/link`.
+namespace redwell.linker
+
+/// Which side a book is left to when two servers are at it: one that has its files goes before one
+/// that has to fetch them, and then the lower ID.
+fn yields(own_id: str, own_files: bool, id: str, files: bool) -> bool {
+    if own_files != files { return files }
+    id < own_id
+}
+
+priv fn has(books: redwell.wire.Listing, key: str) -> bool {
+    for b in books.books { if b.key == key { return true } }
+    false
+}
+
+/// Whether a book is another server's to do. `at_it` is true when this one is at it already.
+fn leave_to(h: redwell.library.Heard, it: redwell.library.Item, ours: redwell.wire.Linked, own_id: str, at_it: bool) -> bool {
+    let lost = yields(own_id, !it.away, h.id, has(h.books, it.key))
+    for m in h.news.maps {
+        if m.key != it.key || !redwell.library.same_text(m.text, it.text_print) { continue }
+        // It only has to be brought here.
+        if redwell.library.whole(m) { return true }
+        if h.news.links && m.own && !at_it && (!ours.own || lost) { return true }
+    }
+    h.news.links && h.news.working == it.key && (!at_it || lost)
+}
+
+/// Place of a book in the order: the first line that is its author, or that its title starts with.
+/// Books on no line come last.
+fn rank(order: Vec<str>, it: redwell.library.Item) -> u64 {
+    let author = it.author.lower()
+    let title = it.title.lower()
+    for i in 0u64..order.len() { if author == order[i] || title.starts_with(order[i]) { return i } }
+    order.len()
+}
+
+/// The place of the book to do next: what was asked for first, then by the order.
+fn choose(items: Vec<redwell.library.Item>, asked: Vec<redwell.library.Asked>, order: Vec<str>, open: |redwell.library.Item| -> bool) -> Option<u64> {
+    let pick: Option<u64> = .None
+    let best = (0u64, 0u64, 0u64)
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if it.audio.is_empty() || it.text.is_empty() { continue }
+        let turn = asked.len()
+        for k in 0u64..asked.len() { if asked[k].key == it.key && turn == asked.len() { turn = k } }
+        // What is here already goes before what would have to be fetched.
+        let r = (turn, rank(order, it), if it.away { 1u64 } else { 0u64 })
+        let better = r.0 < best.0 || r.0 == best.0 && (r.1 < best.1 || r.1 == best.1 && r.2 < best.2)
+        if (pick is .None || better) && open(it) { pick = .Some(i); best = r }
+    }
+    pick
+}
+
+/// Whether a laptop runs on its battery.
+fn on_battery() -> bool needs { std.sys.Fs } {
+    let dir = "/sys/class/power_supply"
+    let listed = try { std.sys.Fs.list(dir)? } catch { _ => return false }
+    let off = false
+    for e in listed {
+        if (std.sys.Fs.read_text("${dir}/${e.name}/type") ?? "").trim() != "Mains" { continue }
+        if (std.sys.Fs.read_text("${dir}/${e.name}/online") ?? "").trim() == "1" { return false }
+        off = true
+    }
+    off
+}
+
+/// Whether Hex is installed: it does the listening.
+pub fn hex_here() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if !d.is_empty() && (std.sys.Fs.exists("${d}/hex") ?? false) { return true } }
+    false
+}
+
+priv fn held_back() -> str needs { std.sys.Fs, std.sys.Env } {
+    if redwell.syncjob.paused() { "paused" } else if !hex_here() { "hex" } else if on_battery() { "battery" } else { "" }
+}
+
+/// This computer's order, or else the first one another server has.
+priv fn order_now(others: Vec<redwell.library.Heard>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let own = redwell.library.sync_order()
+    if own.len() > 0u64 { return own }
+    for h in others { if h.news.order.len() > 0u64 { return h.news.order.clone() } }
+    own
+}
+
+/// How far a book is linked here, counting only what was made for the text it has now.
+priv fn so_far(it: redwell.library.Item) -> redwell.wire.Linked needs { std.sys.Fs, std.sys.Env } {
+    let l = redwell.library.linked_here(it.key)
+    if !redwell.library.same_text(l.text, it.text_print) { l.upto_ms = 0u64 }
+    l
+}
+
+/// Whether this computer should be at `it`, as things are now.
+priv fn ours_to_do(it: redwell.library.Item, others: Vec<redwell.library.Heard>, own_id: str, at_it: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ours = so_far(it)
+    if redwell.library.whole(ours) { return false }
+    for h in others { if leave_to(h, it, ours, own_id, at_it) { return false } }
+    true
+}
+
+/// `redwell-sync --serve`. Ends soon after the server does.
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let dir = redwell.library.maps_dir()
+    let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/linker.lock")? } catch { _ => return 1u8 }
+    let .Some(lock) = move free else { return 0u8 }
+    let own_id = redwell.library.own_id()
+    // Books whose files cannot be read, until the server starts again.
+    let bad = Set.new<str>()
+    while redwell.library.serving() {
+        let why = held_back()
+        redwell.library.say_linking("", why)
+        if !why.is_empty() { std.sys.Clock.sleep(std.time.seconds(5)); continue }
+        let items = redwell.library.with_away(redwell.library.scan(redwell.library.shared_folders()))
+        let others = redwell.library.heard(std.sys.Clock.wall().ns)
+        for a in redwell.library.asked() { if redwell.library.whole(redwell.library.linked_here(a.key)) { redwell.library.unask_link(a.key) } }
+        let pick = choose(items, redwell.library.asked(), order_now(others), { it => !bad.contains(it.key) && ours_to_do(it, others, own_id, false) })
+        let .Some(i) = pick else { rest(); continue }
+        let it = items[i].clone()
+        redwell.library.say_linking(it.key, "")
+        if it.away && !fetched(it, own_id) { bad.insert(it.key.clone()); redwell.library.give_back(it.key); continue }
+        let code = provide { Mine(it.clone(), own_id.clone()) } { redwell.syncjob.run(it.key, it.audio, it.text, 0u64) }
+        if it.away { redwell.library.give_back(it.key) }
+        if code == redwell.syncjob.HEX_FAILED { redwell.library.say_linking("", "hex"); std.sys.Clock.sleep(std.time.seconds(60)) }
+        else if code != 0u8 { bad.insert(it.key.clone()) }
+    }
+    redwell.library.say_linking("", "")
+    std.sys.Fs.Lock.release(move lock)
+    0u8
+}
+
+/// For as long as `it` is this computer's to do.
+priv layer Mine(it: redwell.library.Item, own_id: str): redwell.syncjob.Turn needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn goes_on() -> bool { going_on(it, own_id) }
+}
+
+priv fn going_on(it: redwell.library.Item, own_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !held_back().is_empty() || !redwell.library.serving() { return false }
+    let asked = redwell.library.asked()
+    // Something was asked for meanwhile, and this was not.
+    if asked.len() > 0u64 && !is_asked(asked, it.key) && can_do(asked[0].key, own_id) { return false }
+    ours_to_do(it, redwell.library.heard(std.sys.Clock.wall().ns), own_id, true)
+}
+
+priv fn is_asked(asked: Vec<redwell.library.Asked>, key: str) -> bool {
+    for a in asked { if a.key == key { return true } }
+    false
+}
+
+/// Whether a book that was asked for is one this computer would take now.
+priv fn can_do(key: str, own_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for it in redwell.library.with_away(redwell.library.scan(redwell.library.shared_folders())) {
+        if it.key == key { return !it.audio.is_empty() && !it.text.is_empty() && ours_to_do(it, redwell.library.heard(std.sys.Clock.wall().ns), own_id, false) }
+    }
+    false
+}
+
+/// Nothing to do: half a minute, or until something is asked for.
+priv fn rest() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let before = redwell.library.asked().len()
+    for _ in 0u32..15u32 {
+        std.sys.Clock.sleep(std.time.seconds(2))
+        if redwell.library.asked().len() > before || !redwell.library.serving() || redwell.syncjob.paused() { return }
+    }
+}
+
+/// Waits until all of a book of another computer is here. False when it does not come.
+priv fn fetched(it: redwell.library.Item, own_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let last = 101u64
+    let still = 0u32
+    redwell.library.borrow_whole(it.key)
+    loop {
+        let n = redwell.library.here_percent(it.key)
+        if it.ready() && n == 100u64 { return true }
+        still = if n == last { still + 1u32 } else { 0u32 }
+        last = n
+        // Two minutes without any progress.
+        if still > 120u32 || !going_on(it, own_id) { return false }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn book(move key: str, move title: str, away: bool) -> redwell.library.Item {
+    redwell.library.Item { key, title, author: "Ann Example", series: "", part: 0u32, added_ns: 0i64, audio: "a", text: "t", text_print: "p", away }
+}
+priv fn other(move id: str, move working: str, move maps: Vec<redwell.wire.Linked>, books: Vec<str>) -> redwell.library.Heard {
+    let l = redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() }
+    for k in books { l.books.push(redwell.wire.Book { key: k.clone(), title: "", author: "", series: "", part: 0u32, added_ns: 0i64, playing_ms: 0u64, audio_len: 1u64, audio_stamp: 0i64, text_len: 1u64, text_stamp: 0i64, text_print: "p", place: redwell.wire.Place {} }) }
+    redwell.library.Heard { id, server: "s", books: l, news: redwell.wire.News { routes: Vec.new<str>(), working, links: true, order: Vec.new<str>(), maps } }
+}
+priv fn part(move key: str, upto: u64, own: bool) -> redwell.wire.Linked { redwell.wire.Linked { key, upto_ms: upto, total_ms: 100u64, text: "p", own } }
+
+test "two servers never do the same book" {
+    let k = book("k", "Lamp", false)
+    let none = part("k", 0u64, false)
+    // Nobody is at it.
+    assert !leave_to(other("b", "", Vec.new<redwell.wire.Linked>(), ["k"]), k, none, "a", false)
+    // The other one is at it, or has begun it, or is done.
+    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, none, "a", false)
+    assert leave_to(other("b", "", [part("k", 10u64, true)], ["k"]), k, none, "a", false)
+    assert leave_to(other("b", "", [part("k", 100u64, false)], ["k"]), k, none, "a", true)
+    // It only holds a copy of a beginning.
+    assert !leave_to(other("b", "", [part("k", 10u64, false)], ["k"]), k, none, "a", false)
+    // Both began at once: exactly one of them stops.
+    assert !leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, part("k", 5u64, true), "a", true)
+    assert leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, part("k", 5u64, true), "b", true)
+    // The one that has the files goes on, whatever the IDs are.
+    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), book("k", "Lamp", true), part("k", 5u64, true), "a", true)
+    assert !leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), []), k, part("k", 5u64, true), "b", true)
+    // A map for another text is none.
+    let odd = part("k", 100u64, true)
+    odd.text = "q"
+    assert !leave_to(other("b", "", [odd], ["k"]), k, none, "a", false)
+    // One that does no linking now holds nothing up.
+    let off = other("b", "", [part("k", 10u64, true)], ["k"])
+    off.news.links = false
+    assert !leave_to(off, k, none, "a", false)
+}
+
+test "what comes next" {
+    let items = Vec.new<redwell.library.Item>()
+    for b in [book("x", "Zinc", false), book("y", "Amber", true), book("z", "Amber", false)] { items.push(b.clone()) }
+    let order = Vec.new<str>()
+    order.push("amber")
+    let asked = Vec.new<redwell.library.Asked>()
+    assert choose(items, asked, order, { _ => true }) == .Some(2u64)
+    assert choose(items, asked, order, { i => i.key != "z" }) == .Some(1u64)
+    asked.push(redwell.library.Asked { key: "x", at_ns: 1i64 })
+    assert choose(items, asked, order, { _ => true }) == .Some(0u64)
+    assert choose(items, asked, order, { _ => false }) is .None
+}

@@ -43,6 +43,8 @@ enum Msg {
     Voice
     /// Keep a server's book on this computer, or remove it.
     Keep
+    /// Link this book's voice to its text before any other's.
+    LinkNext
     /// The window's close button; put the window away; the desktop has something to say.
     Close
     Hide
@@ -233,7 +235,6 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
     b.trial = s.trial
-    if !s.trial { let _ = b.start_sync() }
     s.reader = redwell.session.Reader.new()
     if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh }) }
     s.open_ix = i
@@ -412,6 +413,12 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
             else if s.pick < s.order.len() { s.keys = true; s.far.toggle_keep(s.items[s.order[s.pick]]) }
             return
         }
+        .LinkNext => {
+            let at = std.sys.Clock.wall().ns
+            if s.book.len() > 0u64 { s.book[0].link_next(at) }
+            else if s.pick < s.order.len() { s.keys = true; s.far.link_next(s.items[s.order[s.pick]], at) }
+            return
+        }
         .Desk => { heed(mut s, mut c); return }
         .Tick => {
             if s.mode.poll() { apply_settings(mut s) }
@@ -487,7 +494,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
                 s.scrub = .None
             } else { s.scrub = .Some(at) }
         }
-        .Keep => {}
+        .Keep | .LinkNext => {}
         .Voice => { s.book[0].return_to_voice() }
         .Link(d) => { if s.book[0].has_text() && s.front.len() == 0u64 { s.reader.step_link(mut s.book[0], d) } }
         .GoBack => { let _ = s.book[0].go_back() }

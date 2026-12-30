@@ -1,23 +1,6 @@
 /// One server, found and trusted.
 namespace redwell.link
 
-/// What pairing left behind, in a file only its owner can read: the token opens the library.
-@derive(std.Json)
-pub struct Link {
-    /// The name or address it was reached by, and its port.
-    pub host: str
-    pub port: u16
-    /// What the server calls itself.
-    pub server: str
-    /// The one certificate authority whose word is taken for this server.
-    pub ca: str
-    pub token: str
-}
-
-pub fn load_link() -> Option<Link> needs { std.sys.Fs, std.sys.Env } {
-    try { std.json.decode<Link>(std.sys.Fs.read_text(redwell.library.link_file())?)? }
-}
-
 /// What went wrong, as far as the reader can do something about it.
 @derive(Copy, Eq)
 pub enum Trouble {
@@ -29,13 +12,30 @@ pub enum Trouble {
     Refused
     /// It has no such file.
     Gone
+    /// It has a way to this computer already.
+    Known
     /// It answered with something unexpected.
     Odd
 }
 
-/// Whatever name is asked for is at `host`. With `Only`, a client reaches one server and no other.
-pub layer At(host: str): http.HostLookup needs { http.HostLookup } {
-    fn resolve(_name: str) -> Vec<str> fails { http.FetchError } { http.HostLookup.resolve(host)? }
+/// Whatever name is asked for is at one of these `routes`: the client tries one address after the
+/// other. With `Only`, it reaches one server and no other. A file in the cache says where to begin.
+pub layer At(routes: Vec<str>, first: str): http.HostLookup needs { http.HostLookup, std.sys.Fs } {
+    fn resolve(_name: str) -> Vec<str> fails { http.FetchError } {
+        let out = Vec.new<str>()
+        let n = routes.len()
+        let from = first_route(first)
+        for k in 1u64..n {
+            for a in http.HostLookup.resolve(routes[(from + k - 1u64) % n]) ?? Vec.new<str>() { if !out.contains(a) { out.push(a.clone()) } }
+        }
+        let last: Option<Vec<str>> = try { http.HostLookup.resolve(routes[(from + n - 1u64) % n])? }
+        if last is .Some(l) { for a in l { if !out.contains(a) { out.push(a.clone()) } } }
+        if out.len() > 0u64 { out } else { http.HostLookup.resolve(routes[from % n])? }
+    }
+}
+
+priv fn first_route(path: str) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() { 0u64 } else { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64 }
 }
 
 /// Trusts `ca` and nobody else: not what the system trusts, and no company.
@@ -63,30 +63,39 @@ pub fn answer(move req: http.ClientRequest) -> http.ClientResponse needs { http.
     let r = http.Client.execute(req.with_timeout(quick).with_max_response_bytes(16777216u64)) catch { e => fail trouble(e) }
     if r.status == 401u16 || r.status == 403u16 { fail .Refused }
     if r.status == 404u16 { fail .Gone }
+    if r.status == 409u16 { fail .Known }
     if r.status != 200u16 && r.status != 206u16 && r.status != 204u16 { fail .Odd }
     r
 }
 
 priv fn url(port: u16, path: str) -> str { "https://${redwell.wire.HOST}:${port}${path}" }
 
-pub fn Link.get(l: Link, path: str) -> http.ClientRequest fails { Trouble } {
+pub fn get(l: redwell.library.Link, path: str) -> http.ClientRequest fails { Trouble } {
     http.ClientRequest.get(url(l.port, path)).with_bearer(l.token) catch { _ => fail .Odd }
 }
-pub fn Link.put(l: Link, path: str) -> http.ClientRequest fails { Trouble } {
+pub fn put(l: redwell.library.Link, path: str) -> http.ClientRequest fails { Trouble } {
     http.ClientRequest.put(url(l.port, path)).with_bearer(l.token) catch { _ => fail .Odd }
 }
 
-pub fn Link.listing(l: Link) -> redwell.wire.Listing needs { http.Client } fails { Trouble } {
-    let r = answer(l.get("/v1/library")?)?
+pub fn listing(l: redwell.library.Link) -> redwell.wire.Listing needs { http.Client } fails { Trouble } {
+    let r = answer(get(l, "/v1/library")?)?
     let got = r.json<redwell.wire.Listing>() catch { _ => fail .Odd }
     for b in got.books { if !redwell.wire.good_key(b.key) { fail .Odd } }
     got
 }
 
-/// Up to one block of a book's file from `from` on, and how long the whole file is.
-pub fn Link.portion(l: Link, key: str, part: str, from: u64) -> (Vec<u8>, u64) needs { http.Client } fails { Trouble } {
+pub fn news(l: redwell.library.Link) -> redwell.wire.News needs { http.Client } fails { Trouble } {
+    let r = answer(get(l, "/v1/news")?)?
+    let got = r.json<redwell.wire.News>() catch { _ => fail .Odd }
+    if !got.working.is_empty() && !redwell.wire.good_key(got.working) { fail .Odd }
+    for m in got.maps { if !redwell.wire.good_key(m.key) { fail .Odd } }
+    got
+}
+
+/// Up to one block of a file from `from` on, and how long the whole file is.
+pub fn portion(l: redwell.library.Link, path: str, from: u64) -> (Vec<u8>, u64) needs { http.Client } fails { Trouble } {
     let range = "bytes=${from}-${from + redwell.wire.BLOCK - 1u64}"
-    let req = l.get("/v1/book/${key}/${part}")?.with_header("range", range) catch { _ => fail .Odd }
+    let req = get(l, path)?.with_header("range", range) catch { _ => fail .Odd }
     let r = answer(move req)?
     let said = r.header("content-range") ?? ""
     let ends = said.split("/")
@@ -102,7 +111,7 @@ pub fn why(t: Trouble, server: str) -> str {
         .Away => "${server} cannot be reached."
         .Stranger => "What answers for ${server} is not the computer this one was paired with."
         .Refused => "${server} no longer lets this computer in. Pair them again."
-        .Gone | .Odd => "${server} gave an answer this version of Red Well does not understand."
+        .Gone | .Known | .Odd => "${server} gave an answer this version of Red Well does not understand."
     }
 }
 
@@ -133,37 +142,37 @@ pub fn read_connect(args: Vec<str>) -> Option<Meeting> needs { std.sys.Stdio } {
 
 /// Meets the server that shows this code, trusting nothing that does not know it, and keeps what
 /// it takes to recognize that server from now on. Runs `At` the host and with `Only` the code's CA.
-pub fn meet(m: Meeting) -> Option<Link> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn meet(m: Meeting) -> Option<redwell.library.Link> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let met = try { introduce(m)? }
     match met {
         .Err(t) => {
             std.sys.Stdio.eprintln(match t {
                 .Away => "redwell: ${m.host} does not answer. Is `redwell pair` still waiting there, and can this computer reach it?"
                 .Stranger | .Refused => "redwell: this is not the code ${m.host} shows"
-                .Gone | .Odd => "redwell: ${m.host} runs another version of Red Well"
+                .Gone | .Known | .Odd => "redwell: ${m.host} runs another version of Red Well"
             })
             .None
         }
         .Ok(l) => {
-            // Nothing of an earlier server's books may be taken for this one's.
-            std.sys.Fs.remove_tree(redwell.library.away_dir()) ?? ()
-            let saved = try { redwell.library.write_private(redwell.library.link_file(), std.json.encode(l))?; true } catch { _ => false }
-            if saved { .Some(l) } else { std.sys.Stdio.eprintln("redwell: could not write ${redwell.library.link_file()}"); .None }
+            if l.id() == redwell.library.own_id() { std.sys.Stdio.eprintln("redwell: that is this computer's own server"); return .None }
+            // Paired anew: what was agreed on before is void.
+            if redwell.library.load_link(l.id()) is .Some(old) { redwell.server.drop_device(old.device) }
+            if redwell.library.save_link(l) { .Some(l) } else { std.sys.Stdio.eprintln("redwell: could not write to ${redwell.library.links_dir()}"); .None }
         }
     }
 }
 
-priv fn introduce(m: Meeting) -> Link needs { http.Client, std.sys.Fs } fails { Trouble } {
+priv fn introduce(m: Meeting) -> redwell.library.Link needs { http.Client, std.sys.Fs } fails { Trouble } {
     let name = (try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "another computer" }).trim().clone()
     let ask = redwell.wire.PairAsk { code: m.code.clone(), device: name }
     let r = answer(http.ClientRequest.post(url(m.port + 1u16, "/v1/pair")).with_json<redwell.wire.PairAsk>(ask))?
     let a = r.json<redwell.wire.PairAnswer>() catch { _ => fail .Odd }
-    Link { host: m.host.clone(), port: a.port, server: a.server.clone(), ca: a.ca.clone(), token: a.token.clone() }
+    redwell.library.Link { host: m.host.clone(), port: a.port, server: a.server.clone(), ca: a.ca.clone(), token: a.token.clone(), routes: a.routes.clone() }
 }
 
 /// The first look at the library, right after pairing.
-pub fn greet(l: Link) -> u8 needs { http.Client, std.sys.Stdio } {
-    let r: Option<redwell.wire.Listing> = try { l.listing()? }
+pub fn greet(l: redwell.library.Link) -> u8 needs { http.Client, std.sys.Stdio } {
+    let r: Option<redwell.wire.Listing> = try { listing(l)? }
     say(match r {
         .Some(x) => "Connected to ${l.server}: ${if x.books.len() == 1u64 { "1 book" } else { "${x.books.len()} books" }}, in Red Well from now on."
         .None => "Paired with ${l.server}, but its library does not answer yet. Red Well keeps trying."
@@ -171,12 +180,24 @@ pub fn greet(l: Link) -> u8 needs { http.Client, std.sys.Stdio } {
     0u8
 }
 
-/// `redwell disconnect`: forgets the server, and everything of its books that is here.
-pub fn disconnect() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let .Some(l) = load_link() else { std.sys.Stdio.eprintln("redwell: not connected to a server"); return 1u8 }
-    std.sys.Fs.remove(redwell.library.link_file()) ?? ()
-    std.sys.Fs.remove_tree(redwell.library.away_dir()) ?? ()
-    say("Disconnected from ${l.server}. To take its permission back too, run `redwell forget` there.")
+/// `redwell disconnect [NAME]`: forgets a server, everything of its books that is here, and the way
+/// in it has to this computer.
+pub fn disconnect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let all = redwell.library.links()
+    if all.len() == 0u64 { std.sys.Stdio.eprintln("redwell: not connected to a server"); return 1u8 }
+    let hit = Vec.new<redwell.library.Link>()
+    for l in all { if if args.len() == 0u64 { all.len() == 1u64 } else { args.len() == 1u64 && (l.server == args[0] || l.host == args[0]) } { hit.push(l.clone()) } }
+    if hit.len() == 0u64 {
+        let names = ""
+        for l in all { names = "${names} ${l.server}" }
+        std.sys.Stdio.eprintln("usage: redwell disconnect NAME\nConnected to:${names}")
+        return 2u8
+    }
+    for l in hit {
+        redwell.library.remove_link(l.id())
+        redwell.server.drop_device(l.device)
+        say("Disconnected from ${l.server}. To take its permission back too, run `redwell forget` there.")
+    }
     0u8
 }
 
