@@ -33,7 +33,16 @@ struct CoverArt {
     strips: Vec<ui.ImageId>
     /// Height over width; 0 when the book has no cover.
     ratio: f32
+    /// Color of the boards, and how thick the book is, 0 to 1.
+    cloth: u32
+    deep: f32
 }
+
+/// A board of the cover: how thick it is, and how far it reaches past the pages, for a book `h` high.
+priv fn board_t(h: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(h * 0.0085, 1.2), 6.0) }
+priv fn overhang(h: f32) -> f32 { std.f32.round(std.num.min<f32>(h * 0.009, 6.0)) }
+/// How wide the edge of the pages looks beside the open or closed book.
+priv fn fore_w(s: App, h: f32) -> f32 { std.num.max<f32>(h * 0.034 * s.art.deep, 2.0) }
 
 fn moving(s: App) -> bool { s.front.len() > 0u64 && s.front[0].stage != Stage.Shut }
 
@@ -138,6 +147,12 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
             i = i + 1u64
         }
     }
+    // The free edge of the board, seen more the farther it stands up.
+    let thick = board_t(at.h)
+    let kf = 1.0 / (1.0 - depth)
+    let xf = at.x + at.w * c * kf
+    let hf = at.h * kf
+    let show = thick * (if angle <= 0.0 { 0.0 } else { std.num.max<f32>(n, 0.25) }) * kf
     v.stack("light", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let black = ui.Color.from_rgb(0u32, 1.0)
         let inside = rgb(if s.theme.dark { s.theme.surface_raised } else { s.theme.background })
@@ -152,38 +167,83 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
             let h = at.h * (k0 + k1) * 0.5
             if c > 0.0 {
                 // The front darkens as it turns away from the light; the hinge is a soft groove.
-                let groove = if d0 > 0.02 && d0 < 0.06 { 0.13f32 } else { 0.0 }
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, mid - h * 0.5, x1 - x0, h), fill: black.with_alpha((0.5 * n * n + groove) * alpha) })
+                let r = ui.Rect.new(x0, mid - h * 0.5, x1 - x0, h)
+                let g = (d0 - 0.052) / 0.012
+                let round = std.num.max<f32>(1.0 - d0 / 0.03, 0.0)
+                let groove = 0.42 * std.f32.exp(0.0 - g * g) + 0.3 * round * round
+                let _ = v.paint_rect(ui.PaintRect { at: r, fill: black.with_alpha(std.num.min<f32>(0.5 * n * n + groove + 0.05 * d0, 0.9) * alpha) })
+                // A raised lip beside the groove, and light sliding over the board as it lifts.
+                let l = (d0 - 0.078) / 0.012
+                let s0 = (d0 - 1.2 + 1.3 * n) / 0.34
+                let shine = 0.012 * std.f32.exp(0.0 - l * l) + 0.014 * n * std.f32.exp(0.0 - s0 * s0)
+                if shine > 0.0002 { let _ = v.paint_rect(ui.PaintRect { at: r, fill: ui.Color.from_rgb(0xfff4e0u32, shine * alpha) }) }
+                // The top and bottom edges of the board.
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, r.w, 1.0), fill: ui.Color.from_rgb(0xffffffu32, 0.06 * alpha) })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y + r.h - 1.2, r.w, 1.2), fill: black.with_alpha(0.3 * alpha) })
             } else if x0 - x1 > 0.05 {
-                // Paper, falling into shadow toward the spine.
+                // Inside: the cloth is folded over the edge of the board, and paper is glued over it,
+                // falling into shadow toward the spine.
                 let near = std.num.max<f32>(1.0 - d0 * 5.0, 0.0)
                 let r = ui.Rect.new(x1, mid - h * 0.5, x0 - x1 + 0.3, h)
-                let _ = v.paint_rect(ui.PaintRect { at: r, fill: inside.with_alpha(alpha) })
+                let lip = overhang(at.h)
+                let cloth = rgb(redwell.theme.mix(s.art.cloth, 0u32, 22u32))
+                let _ = v.paint_rect(ui.PaintRect { at: r, fill: cloth.with_alpha(alpha) })
+                if d1 * at.w < at.w - lip {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y + lip * k0, r.w, r.h - lip * 2.0 * k0), fill: inside.with_alpha(alpha) })
+                }
                 let _ = v.paint_rect(ui.PaintRect { at: r, fill: black.with_alpha((0.02 + 0.2 * n * n + near * near * 0.16) * alpha) })
             }
             i = i + 1u64
         }
+        if show > 0.2 {
+            // The edge faces the light when the board stands, and is the far side once it lies down.
+            let ex = if c > 0.0 { xf } else { xf - show }
+            let edge = rgb(redwell.theme.mix(s.art.cloth, if c > 0.0 { 0xffffffu32 } else { 0u32 }, if c > 0.0 { 16u32 } else { 30u32 }))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ex, mid - hf * 0.5, show, hf), fill: edge.with_alpha(alpha), radius: std.num.min<f32>(show * 0.4, 1.5) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if c > 0.0 { ex + show - 1.0 } else { ex }, mid - hf * 0.5 + 1.0, 1.0, hf - 2.0), fill: black.with_alpha(0.35 * alpha) })
+        }
     }
 }
 
-/// The pages under the cover, `w` wide from the spine at `x`, and their edges at the right.
-priv fn draw_block(s: App, mut v: ui.View<Msg>, g: Geometry, at: ui.Rect, dim: f32) needs { redwell.audio.AudioSink } {
-    let cast = v.style(ui.Style { bg: .Some(rgb(s.theme.background)), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: if s.theme.dark { 0.6 } else { 0.34 }, clip_children: true })
-    v.row("block", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
-        v.stack("paper", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: cast }) { mut v =>
-            let leaf = view_leaf(s)
-            sheet(s, mut v, "r", g, 0.0, at.w, leaf, g.step - 1u64, 0.0, s.book[0].spoken())
-            shade(mut v, "dim", g, 0.0, at.w, dim, dim * 0.5)
-        }
+/// The back board, the block of pages on it and their edges at the right. `at` is the cover's place;
+/// `open` goes from 0, when the boards reach past the pages, to 1, when the page fills its place.
+priv fn draw_block(s: App, mut v: ui.View<Msg>, g: Geometry, at: ui.Rect, dim: f32, open: f32) needs { redwell.audio.AudioSink } {
+    let lip = overhang(at.h) * (1.0 - open)
+    let side = fore_w(s, at.h)
+    let thick = board_t(at.h)
+    let gone = 1.0 - open
+    let black = ui.Color.from_rgb(0u32, 1.0)
+    let cloth = v.style(ui.Style { bg: .Some(rgb(redwell.theme.mix(s.art.cloth, 0u32, 30u32))), radius: 3.0, shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: if s.theme.dark { 0.65 } else { 0.38 } })
+    // The back board shows past the pages, and its own thickness past that.
+    v.row("back", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+        v.rect("r", ui.Box { w: .Fixed { pt: at.w + (side + thick * 0.6) * gone }, h: .Fixed { pt: at.h }, style: cloth })
     }
-    v.stack("edges", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        let k = 0u64
-        while k < 3u64 {
-            let x = at.x + at.w + k.to_f32() * 2.0
-            let inset = 3.0 + k.to_f32()
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, at.y + inset, 1.2, at.h - inset * 2.0), fill: rgb(s.theme.background) })
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.2, at.y + inset, 0.8, at.h - inset * 2.0), fill: rgb(s.theme.border) })
-            k = k + 1u64
+    v.stack("fore", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Under the cover, then page after page, each a hair farther back.
+        let right = at.x + at.w - lip
+        let wide = (side + lip) * gone
+        let n = std.num.max<f32>(std.f32.floor(wide), 0.0)
+        let k = 0.0f32
+        while k < n {
+            let far = k / std.num.max<f32>(n, 1.0)
+            let paper = redwell.theme.mix(0xe6dbc4u32, 0u32, (8.0 + 20.0 * far + 12.0 * speck(k.to_i64(), 4i64, 9u32)).to_u32())
+            let inset = lip + 0.8 * far
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(right + k, at.y + inset, 1.0, at.h - inset * 2.0), fill: rgb(paper) })
+            k = k + 1.0
+        }
+        // The edge of the back board, a little in the light.
+        if gone > 0.05 {
+            let end = at.x + at.w + (side + thick * 0.6) * gone
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(end - 1.0, at.y + 2.0, 1.0, at.h - 4.0), fill: rgb(redwell.theme.mix(s.art.cloth, 0xffffffu32, 22u32)).with_alpha(gone) })
+        }
+        // The front board's shade on them.
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x + at.w, at.y + lip, std.num.min<f32>(2.0, wide), at.h - lip * 2.0), fill: black.with_alpha(0.3 * gone) })
+    }
+    v.row("block", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y + lip } }) { mut v =>
+        v.stack("paper", ui.Box { w: .Fixed { pt: at.w - lip }, h: .Fixed { pt: at.h - lip * 2.0 }, style: v.style(ui.Style { bg: .Some(rgb(s.theme.background)), clip_children: true }) }) { mut v =>
+            let leaf = view_leaf(s)
+            sheet(s, mut v, "r", g, 0.0, at.w - lip, leaf, g.step - 1u64, 0.0, s.book[0].spoken())
+            shade(mut v, "dim", g, 0.0, at.w - lip, dim, dim * 0.5)
         }
     }
 }
@@ -205,14 +265,11 @@ fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
                 let veil = v.style(ui.Style { bg: .Some(rgb(s.theme.surface).with_alpha(t)) })
                 v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
                 let at = ui.Rect.new(mix(f.from.x, shut.x, t), mix(f.from.y, shut.y, t), mix(f.from.w, shut.w, t), mix(f.from.h, shut.h, t))
-                let cast = v.style(ui.Style { bg: .Some(rgb(s.theme.border)), shadow_blur: 14.0 + 16.0 * t, shadow_dy: 5.0 + 5.0 * t, shadow_alpha: 0.34 })
-                v.row("cast", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(at.x, 0.0), top: std.num.max<f32>(at.y, 0.0) } }) { mut v =>
-                    v.rect("r", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: cast })
-                }
+                draw_block(s, mut v, g, at, 0.0, 0.0)
                 draw_board(s, mut v, at, 0.0, 1.0)
             }
             .Shut => {
-                draw_block(s, mut v, g, shut, 0.0)
+                draw_block(s, mut v, g, shut, 0.0, 0.0)
                 draw_board(s, mut v, shut, 0.0, 1.0)
                 v.row("tap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: shut.x, top: shut.y } }) { mut v =>
                     v.col("hit", ui.Box { w: .Fixed { pt: shut.w }, h: .Fixed { pt: shut.h } }) { mut v => v.space() }
@@ -225,7 +282,7 @@ fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
                 let t = if f.stage == Stage.Open { ease(f.u) } else { 1.0 - ease(f.u) }
                 // The book slides to where its spine belongs and takes the page's shape on the way.
                 let at = ui.Rect.new(mix(shut.x, spine, t), mix(shut.y, g.top, t), mix(shut.w, g.page_w, t), mix(shut.h, g.page_h, t))
-                draw_block(s, mut v, g, at, 0.34 * (1.0 - t))
+                draw_block(s, mut v, g, at, 0.34 * (1.0 - t), t)
                 // With one page there is no room for the cover beside it, so it fades as it lands.
                 let alpha = if g.step == 2u64 || t < 0.6 { 1.0 } else { (1.0 - t) / 0.4 }
                 draw_board(s, mut v, at, PI * t, alpha)

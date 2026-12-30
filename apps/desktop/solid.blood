@@ -154,6 +154,12 @@ fn fore_edge(h: f32, deep: f32) -> Thumb {
     Thumb { w: iw.to_u32(), h: ih.to_u32(), rgba: out }
 }
 
+/// The same as a color.
+fn cover_edge(t: Thumb) -> u32 {
+    let c = edge_color(image.Image { w: t.w, h: t.h, pixels: t.rgba.clone() })
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
 /// What the boards are covered in: the average color down the outer edge of the cover.
 priv fn edge_color(front: image.Image) -> Ink {
     let c = Ink { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }

@@ -18,6 +18,8 @@ const BOARD: f32 = 46.0
 /// The top of the board, seen from a little above, and how far from its front edge books stand.
 const LEDGE: f32 = 7.0
 const SET_BACK: f32 = 2.0
+/// How much larger the chosen book looks for being nearer.
+const FORWARD: f32 = 1.07
 /// Extra room for the name of a group.
 const PLATE: f32 = 22.0
 
@@ -51,7 +53,7 @@ fn arrange(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     s.sections = redwell.library.arrange(s.items, read, redwell.library.Sort.at(s.settings.pick(.Sort)), redwell.library.Group.at(s.settings.pick(.Group)))
     s.order.clear()
     for x in s.sections { for i in x.items { s.order.push(i) } }
-    s.next_cover = 0u64
+    s.waiting = true
     s.pick = if kept is .Some(i) { place_of(s, i) } else { 0u64 }
 }
 
@@ -73,16 +75,78 @@ fn front_size(s: App, i: u64) -> ui.Size {
     ui.Size { w: std.f32.round(c.w * k), h: std.f32.round(c.h * k) }
 }
 
+/// Books kept ready at once. The window holds 256 images, and opening a book takes `STRIPS` of them.
+const READY: u64 = 120u64
+
+/// Places in `order` that are in view, `from..to`.
+priv fn in_view(s: App) -> (u64, u64) {
+    let rows = s.shelf.shown()
+    let n = s.rows.len()
+    if n == 0u64 || rows.first >= n { return (0u64, 0u64) }
+    (s.rows[rows.first].first, s.rows[std.num.min(rows.end, n) - 1u64].end)
+}
+
+priv fn missing(s: App, k: u64) -> bool { let c = s.covers[s.order[k]]; c.solid.is_none() && !c.tried }
+
+/// The next book to make ready: one in view, or while there is room the nearest one after or before.
+fn next_book(s: App) -> Option<u64> {
+    let n = s.order.len()
+    let view = in_view(s)
+    let k = view.0
+    while k < std.num.min(view.1, n) { if missing(s, k) { return .Some(s.order[k]) }; k = k + 1u64 }
+    if ready(s) >= READY { return .None }
+    while k < n { if missing(s, k) { return .Some(s.order[k]) }; k = k + 1u64 }
+    k = view.0
+    while k > 0u64 { k = k - 1u64; if missing(s, k) { return .Some(s.order[k]) } }
+    .None
+}
+
+priv fn ready(s: App) -> u64 {
+    let n = 0u64
+    for c in s.covers { if !c.solid.is_none() { n = n + 1u64 } }
+    n
+}
+
+/// Lets go of the book farthest from the view when there is no room for another.
+fn make_room(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
+    if ready(s) < READY { return }
+    let view = in_view(s)
+    let worst = 0u64
+    let at: Option<u64> = .None
+    let k = 0u64
+    while k < s.order.len() {
+        let far = if k < view.0 { view.0 - k } else if k >= view.1 { k + 1u64 - view.1 } else { 0u64 }
+        if far > worst && !s.covers[s.order[k]].solid.is_none() { worst = far; at = .Some(s.order[k]) }
+        k = k + 1u64
+    }
+    if at is .Some(i) { win.release_image(s.covers[i].solid); s.covers[i].solid = ui.ImageId.none(); s.covers[i].tried = false }
+}
+
+/// Before a book opens: a very large window may have more than `READY` in view.
+fn trim(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
+    let over = ready(s)
+    let k = s.order.len()
+    while k > 0u64 && over > READY {
+        k = k - 1u64
+        let i = s.order[k]
+        if s.covers[i].solid.is_none() || i == s.open_ix { continue }
+        win.release_image(s.covers[i].solid)
+        s.covers[i].solid = ui.ImageId.none()
+        s.covers[i].tried = false
+        over = over - 1u64
+    }
+}
+
 /// Makes the image of book `i` standing on the shelf.
 fn stand(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
-    if !s.covers[i].solid.is_none() { return }
+    s.covers[i].tried = true
+    s.loaded = s.loaded + 1u64
+    let art = load_thumb(s.items[i])
+    if art is .Some(t) { s.covers[i].w = t.w.to_f32(); s.covers[i].h = t.h.to_f32() }
     let deep = depth_of(page_count(s.items[i]))
     let size = front_size(s, i)
-    let art = load_thumb(s.items[i]) ?? cloth(s.items[i].key)
-    if solid(art, size.w, size.h, deep) is .Some(t) {
+    if solid(art ?? cloth(s.items[i].key), size.w, size.h, deep) is .Some(t) {
         s.covers[i].solid = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
-        let e = fore_edge(size.h, deep)
-        s.covers[i].edge = win.upload_image(e.rgba, e.w.to_u64(), e.h.to_u64())
         s.covers[i].deep = deep
         s.covers[i].front_w = size.w
     }
@@ -120,7 +184,7 @@ priv fn row_of(s: App, k: u64) -> u64 {
 /// Lays the shelves out again when the window, the covers or the order changed, keeping the scroll.
 fn fit_shelf(mut s: App) {
     let cols = std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64)
-    let want = ShelfFor { w: s.w, h: s.h, covers: s.next_cover, cols, arranged: s.arranged, wood: wooden(s) }
+    let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s) }
     if want == s.shelf_for { return }
     let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged
     let at = s.shelf.offset()
@@ -197,7 +261,8 @@ fn shelf_rect(s: App, i: u64) -> ui.Rect {
     let base = LIBRARY_HEAD + row_top(s, row) + row_h(s, row) - BOARD - SET_BACK - ui.engine.points(s.shelf.offset())
     let size = front_size(s, i)
     let left = SIDE + (k - s.rows[row].first).to_f32() * (card(s) + ROOM + col_gap(s)) + 8.0
-    ui.Rect.new(left, base - size.h, size.w, size.h)
+    let k = if s.keys && k == s.pick { FORWARD } else { 1.0f32 }
+    ui.Rect.new(left - size.w * (k - 1.0) * 0.5, base - size.h * k, size.w * k, size.h * k)
 }
 
 const GRAIN_W: u64 = 1600u64
@@ -364,7 +429,8 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
 }
 
 /// Book `i` at the bottom of its room, which is `room_h` high and starts at `at_x` in the window.
-priv fn draw_solid(s: App, mut v: ui.View<Msg>, i: u64, room_h: f32, at_x: f32) {
+/// The `chosen` one is pulled forward, into the light.
+priv fn draw_solid(s: App, mut v: ui.View<Msg>, i: u64, room_h: f32, at_x: f32, chosen: bool) {
     let c = s.covers[i]
     let size = front_size(s, i)
     // Drawn for the usual width; a narrow window shows it smaller.
@@ -372,13 +438,14 @@ priv fn draw_solid(s: App, mut v: ui.View<Msg>, i: u64, room_h: f32, at_x: f32) 
     // In line with the title below it.
     let left = 8.0f32
     let top = room_h - SET_BACK - size.h
-    v.stack("art", ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: room_h } }) { mut v =>
+    let out = v.style(ui.Style { scale: if chosen { FORWARD } else { 1.0 }, anchor_x: (left + size.w * 0.5) / (card(s) + ROOM), anchor_y: 1.0 })
+    v.stack("art", ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: room_h }, style: out }) { mut v =>
         if c.solid.is_none() { return }
         let above = (TOP + c.deep * RISE) * k
         v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left - LEFT * k, top: top - above } }) { mut v =>
             v.image("img", ui.Size { w: (LEFT + c.front_w + c.deep + RIGHT) * k, h: above + size.h + BELOW * k }, c.solid)
         }
-        if wooden(s) { draw_dim(s, mut v, at_x + left + size.w * 0.5, left, top, size, c, k) }
+        draw_dim(s, mut v, at_x + left + size.w * 0.5, left, top, size, c, k, chosen)
         if c.w <= 0.0 {
             let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe9d9b0u32, 1.0)), font: ui.Font.aligned(T_LEAD, FACE_BOOK_BOLD, .Center) })
             v.col("title", ui.Box { w: .Fixed { pt: left + size.w }, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: left + 16.0, right: 10.0, top } }) { mut v => v.text("t", s.items[i].title, st) }
@@ -393,9 +460,6 @@ priv fn draw_shelf(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
     let wood = wooden(s)
     let ink = v.style(ui.Style { color: .Some(rgb(c.ink)), font: ui.Font.sized(T_TEXT, FACE_UI_MEDIUM) })
     let by = v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_SMALL, FACE_UI) })
-    let shade = ui.Color.from_rgb(if wood { 0xffffffu32 } else { s.theme.foreground }, 0.07)
-    let plain = v.style(ui.Style { radius: 6.0, hover_bg: .Some(shade) })
-    let chosen = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(s.theme.primary).with_alpha(0.07)), border_w: 2.0, border: .Some(rgb(s.theme.primary)) })
     v.stack_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
         if wood {
             let g = s.wood.len() > 0u64
@@ -454,8 +518,8 @@ priv fn draw_shelf(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
             while k < r.end {
                 let i = s.order[k]
                 let it = s.items[i]
-                v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: tall + SET_BACK + BOARD + 12.0 }, justify: .End, style: if s.keys && k == s.pick { chosen } else { plain } }) { mut v =>
-                    draw_solid(s, mut v, i, tall + SET_BACK + 12.0, SIDE + (k - r.first).to_f32() * each)
+                v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: tall + SET_BACK + BOARD + 12.0 }, justify: .End }) { mut v =>
+                    draw_solid(s, mut v, i, tall + SET_BACK + 12.0, SIDE + (k - r.first).to_f32() * each, s.keys && k == s.pick)
                     v.col("label", ui.Box { w: .Fill, h: .Fixed { pt: BOARD }, gap: 1.0, pad: ui.Insets { left: 8.0, right: ROOM - 8.0, top: 8.0 } }) { mut v =>
                         v.text("t", fit_text(mut v, it.title, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), card(s)), ink)
                         v.row("by", ui.Box { w: .Fill, align: .Center }) { mut v =>

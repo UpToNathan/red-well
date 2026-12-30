@@ -14,7 +14,7 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.film_ns > 0u64 { return }
     sh.every("tick", std.time.millis(if s.book.len() > 0u64 { 30i64 } else { 500i64 }), .Tick)
     if s.turning.len() > 0u64 || moving(s) { sh.every("frame", std.time.millis(8i64), .Frame) }
-    if s.next_cover < s.items.len() { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+    if s.waiting && s.book.len() == 0u64 { sh.every("cover", std.time.millis(4i64), .LoadCover) }
 }
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
@@ -55,24 +55,25 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
         let reading = s.book.len() > 0u64
         if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
         if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
-        // Covers already loaded before the books changed places.
-        while !reading && s.next_cover < s.order.len() && !s.covers[s.order[s.next_cover]].solid.is_none() { s.next_cover = s.next_cover + 1u64 }
-        // On the shelf, one cover per pass; with a book open, only that book's.
-        if (!reading && s.next_cover < s.order.len()) || (reading && !s.covers[s.open_ix].tried) {
-            let i = if reading { s.open_ix } else { s.order[s.next_cover] }
-            if !reading { s.next_cover = s.next_cover + 1u64 }
-            s.covers[i].tried = true
-            if s.covers[i].image.is_none() && load_thumb(s.items[i]) is .Some(t) {
-                s.covers[i].image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
-                s.covers[i].w = t.w.to_f32()
-                s.covers[i].h = t.h.to_f32()
+        // One book per pass, the ones in view first.
+        if !reading {
+            if s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
+            let next = next_book(s)
+            s.waiting = !(next is .None)
+            if next is .Some(i) { make_room(mut win, mut s); stand(mut win, mut s, i); changed = true }
+        } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
+            s.covers[s.open_ix].flat_tried = true
+            if load_thumb(s.items[s.open_ix]) is .Some(t) {
+                s.covers[s.open_ix].image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
+                s.covers[s.open_ix].w = t.w.to_f32()
+                s.covers[s.open_ix].h = t.h.to_f32()
                 changed = true
             }
-            if !reading { stand(mut win, mut s, i); changed = true }
         }
         if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
             for id in s.art.strips { win.release_image(id) }
-            s.art = CoverArt { book: s.open_ix + 1u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }
+            trim(mut win, mut s)
+            s.art = CoverArt { book: s.open_ix + 1u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
             if load_cover(s.items[s.open_ix]) is .Some(t) {
                 let i = 0u64
                 while i < STRIPS {
@@ -80,6 +81,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
                     i = i + 1u64
                 }
                 s.art.ratio = t.h.to_f32() / t.w.to_f32()
+                s.art.cloth = cover_edge(t)
+                s.art.deep = depth_of(page_count(s.items[s.open_ix])) / MAX_DEEP
             } else { s.front.clear() }
             // Loading takes a moment; the animation starts after it, not in the middle.
             s.last_ns = 0u64
@@ -312,6 +315,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Net, ui.WindowHo
         else if a == "down" { msg = .Move { dx: 0i64, dy: 1i64 } }
         else if a == "up" { msg = .Move { dx: 0i64, dy: -1i64 } }
         else if a == "right" { msg = .Move { dx: 1i64, dy: 0i64 } }
+        else if a == "end" { msg = .Ends(true) }
         else if a == "enter" { msg = .Enter }
         else if a == "sort" { msg = .Cycle(.Sort) }
         else if a == "group" { msg = .Cycle(.Group) }
@@ -319,7 +323,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Net, ui.WindowHo
         else if a == "covers" {
             // Until every cover is on its shelf.
             let end = r.now_ns() + 20000000000u64
-            while r.now_ns() < end && s.next_cover < s.order.len() { if !pass(mut r, mut s) { return 1u8 } }
+            while r.now_ns() < end && s.waiting { if !pass(mut r, mut s) { return 1u8 } }
             wait = 100u64
         }
         else if a == "autoturn" {
@@ -354,11 +358,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let settings_text = redwell.settings.read_file(settings_path)
     let items = begin.items.clone()
     let covers = Vec.new<Cover>()
-    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), edge: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false }) }
+    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false, flat_tried: false }) }
     let s = App {
-        items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
+        items, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64

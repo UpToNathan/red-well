@@ -11,8 +11,9 @@ const POOL_H: u64 = 220u64
 const SOFT: f32 = 9.0
 
 /// `dark` is what the spots leave in the dark on the wall, `glow` the warmth near them, `ledge` the
-/// same darkness along the top of the board; `cast` is one soft shadow, for any book.
-struct Lamps { dark: ui.ImageId, glow: ui.ImageId, ledge: ui.ImageId, cast: ui.ImageId }
+/// same darkness along the top of the board; `cast` is one soft shadow and `edge` the shape
+/// of the pages' edge, for any book.
+struct Lamps { dark: ui.ImageId, glow: ui.ImageId, ledge: ui.ImageId, cast: ui.ImageId, edge: ui.ImageId }
 
 fn lamp_count(s: App) -> u64 { std.num.max(std.f32.round(s.w / LAMP_SPAN).to_u64(), 1u64) }
 fn lamp_x(s: App, i: u64) -> f32 { (i.to_f32() + 0.5) * s.w / lamp_count(s).to_f32() }
@@ -59,11 +60,13 @@ fn load_lamps(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
     let ledge = painted(POOL_W, 4u64, black) { x, _ => 0.42 * (1.0 - reach(x - POOL_W.to_f32() * 0.5)) }
     // Six points to a border here, stretched to SOFT when drawn.
     let cast = painted(96u64, 128u64, black) { x, y => fade(0.0, 14.0, x) * (1.0 - fade(82.0, 96.0, x)) * fade(0.0, 16.0, y) * (1.0 - fade(116.0, 128.0, y)) }
+    let edge = fore_edge(COVER_H, MAX_DEEP)
     s.lamps.push(Lamps {
         dark: win.upload_image(dark, POOL_W, POOL_H)
         glow: win.upload_image(glow, POOL_W, POOL_H)
         ledge: win.upload_image(ledge, POOL_W, 4u64)
         cast: win.upload_image(cast, 96u64, 128u64)
+        edge: win.upload_image(edge.rgba, edge.w.to_u64(), edge.h.to_u64())
     })
 }
 
@@ -110,7 +113,8 @@ fn draw_cast(s: App, mut v: ui.View<Msg>, key: u64, at: ui.Rect, deep: f32, lit:
 }
 
 /// What the light leaves dim on a book whose front is in the middle of `size` at `left` and `top` in its room.
-fn draw_dim(s: App, mut v: ui.View<Msg>, mid: f32, left: f32, top: f32, size: ui.Size, c: Cover, k: f32) {
+fn draw_dim(s: App, mut v: ui.View<Msg>, mid: f32, left: f32, top: f32, size: ui.Size, c: Cover, k: f32, chosen: bool) {
+    if s.lamps.len() == 0u64 { return }
     let best = 0.0f32
     let right = 0.0f32
     let i = 0u64
@@ -122,8 +126,11 @@ fn draw_dim(s: App, mut v: ui.View<Msg>, mid: f32, left: f32, top: f32, size: ui
         i = i + 1u64
     }
     let day = if s.theme.dark { 1.0f32 } else { 0.7f32 }
-    let front = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0u32, 0.38 * day * (1.0 - best))), radius: 1.0 })
+    // A plain shelf is lit evenly.
+    if !wooden(s) { best = 1.0; right = 1.0 }
+    let bright = ui.Color.from_rgb(0xfff4e0u32, 0.004)
+    let front = v.style(ui.Style { bg: .Some(if chosen { bright } else { ui.Color.from_rgb(0u32, 0.38 * day * (1.0 - best)) }), hover_bg: .Some(bright), inherit_hover: true, radius: 1.0 })
     v.col("dim", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top } }) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: front }) }
     let edge = v.style(ui.Style { opacity: 0.12 + 0.5 * day * (1.0 - right) })
-    v.col("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left + size.w, top: top - c.deep * RISE * k } }) { mut v => v.image_styled("r", ui.Size { w: c.deep * k, h: size.h + c.deep * RISE * k }, c.edge, edge) }
+    v.col("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left + size.w, top: top - c.deep * RISE * k } }) { mut v => v.image_styled("r", ui.Size { w: c.deep * k, h: size.h + c.deep * RISE * k }, s.lamps[0].edge, edge) }
 }

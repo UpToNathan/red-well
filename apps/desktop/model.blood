@@ -55,16 +55,16 @@ enum Msg {
 enum Scrolled { Shelf, Contents, Settings, Page }
 
 struct Cover {
+    /// The cover by itself, only while the book is open without text.
     image: ui.ImageId
     w: f32
     h: f32
     /// The book standing on the shelf, how deep it looks and how large its front was drawn.
     solid: ui.ImageId
-    /// The shape of its pages' edge, to dim it with.
-    edge: ui.ImageId
     deep: f32
     front_w: f32
     tried: bool
+    flat_tried: bool
 }
 
 /// What was on screen when a page turn began.
@@ -89,7 +89,9 @@ struct Turning {
 struct App {
     items: Vec<redwell.library.Item>
     covers: Vec<Cover>
-    next_cover: u64
+    /// Counts books made ready for the shelf; `waiting` while some near the view are not.
+    loaded: u64
+    waiting: bool
     /// Library places in the order they stand on the shelves, and the shelves themselves.
     order: Vec<u64>
     rows: Vec<ShelfRow>
