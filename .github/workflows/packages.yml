@@ -1,0 +1,80 @@
+name: Packages
+
+on:
+  push:
+    branches: [cross-platform]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-15 }
+          - { target: windows-x64, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Install Blood
+        run: |
+          version=$(sed -n 's/.*"version": "\(.*\)".*/\1/p' nix/blood.json)
+          raw=https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install
+          if [ "$RUNNER_OS" = Windows ]; then
+            curl -fsSL -o "$RUNNER_TEMP/install.ps1" "$raw/install.ps1"
+            pwsh -File "$RUNNER_TEMP/install.ps1" -Version "$version" -NoPathUpdate
+            echo "$LOCALAPPDATA\\Programs\\Blood\\bin" >> "$GITHUB_PATH"
+          else
+            curl -fsSL -o "$RUNNER_TEMP/install.sh" "$raw/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --root "$HOME/.blood" --version "$version"
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          fi
+
+      - run: bun npm/wgpu.ts ${{ matrix.target }}
+
+      - name: Build
+        run: |
+          mkdir -p target
+          blood --version
+          x=; [ "$RUNNER_OS" = Windows ] && x=.exe
+          blood build apps/redwell -o target/redwell$x
+          blood build apps/sync -o target/redwell-sync$x
+          ls -l target
+
+      - name: Test
+        if: always()
+        run: blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/server pkg/settings pkg/sync pkg/theme pkg/wire
+
+      - name: Look
+        if: always()
+        run: |
+          case "$RUNNER_OS" in macOS) otool -L target/redwell; otool -l target/redwell | grep -A3 LC_BUILD_VERSION ;; esac
+          printf '# Settings\n' > "$RUNNER_TEMP/settings.txt"
+          export REDWELL_SETTINGS="$RUNNER_TEMP/settings.txt"
+          x=; [ "$RUNNER_OS" = Windows ] && x=.exe
+          target/redwell$x --shot target/shot.png 760x560@2 covers || echo "shot: $?"
+          ls -l target
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: redwell-${{ matrix.target }}
+          path: target/
+          if-no-files-found: ignore

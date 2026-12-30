@@ -55,7 +55,7 @@ pub fn main() -> u8 {
                 }
             }
         }
-        provide { redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32) } {
+        provide { redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32) } {
             if for_terminal(args) is .Some(rest) {
                 provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
             } else {

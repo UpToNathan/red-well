@@ -1,22 +1,47 @@
-// Draws the bookcase on the graphics card, Linux backend: the same wgpu library Blood's window
-// draws with. One thread of its own does all of it, so the window never waits: Blood asks for a
-// picture, goes on, and takes it when it is ready.
+// Draws the bookcase on the graphics card through wgpu: Vulkan on Linux, where Blood's window uses
+// the same library, Metal on macOS and Direct3D 12 on Windows. One thread of its own does all of it,
+// so the window never waits: Blood asks for a picture, goes on, and takes it when it is ready.
 //
 // A picture is drawn in parts, each its own piece of work for the card, and a more urgent picture
 // goes in between. That keeps the window and the animation smooth while shelves are drawn.
-//
-// Other platforms (future): implement the same redwell_scene_* symbols; the shader is plain WGSL.
 
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#define CARD WGPUBackendType_D3D12
+// As much of pthread as is used here.
+typedef SRWLOCK pthread_mutex_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+typedef HANDLE pthread_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
+#define pthread_mutex_lock AcquireSRWLockExclusive
+#define pthread_mutex_unlock ReleaseSRWLockExclusive
+#define pthread_cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
+#define pthread_cond_signal WakeConditionVariable
+static void *drawing(void *arg);
+static DWORD WINAPI begin(void *arg) { drawing(arg); return 0; }
+static int pthread_create(pthread_t *t, void *a, void *(*f)(void *), void *arg) { (void)a; (void)f; return (*t = CreateThread(NULL, 0, begin, arg, 0, NULL)) ? 0 : 1; }
+static void pthread_join(pthread_t t, void **r) { (void)r; WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+static void rest(void) { Sleep(1); }
+#else
+#include <pthread.h>
+#include <time.h>
+#ifdef __APPLE__
+#define CARD WGPUBackendType_Metal
+#else
+#define CARD WGPUBackendType_Vulkan
+#endif
+static void rest(void) { nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
+#endif
 
 static const char SHADER[] = {
 #embed "scene.wgsl"
@@ -96,7 +121,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, voi
 static bool wait_for(atomic_bool *done) {
     for (int i = 0; i < 5000 && !atomic_load(done); i++) {
         wgpuInstanceProcessEvents(D.inst);
-        if (!atomic_load(done)) nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+        if (!atomic_load(done)) rest();
     }
     return atomic_load(done);
 }
@@ -181,7 +206,7 @@ static bool start(void) {
     if (!D.inst) return false;
     atomic_bool done = false;
     WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    ao.backendType = WGPUBackendType_Vulkan;
+    ao.backendType = CARD;
     WGPURequestAdapterCallbackInfo ac = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     ac.mode = WGPUCallbackMode_AllowSpontaneous; ac.callback = on_adapter; ac.userdata1 = &done;
     wgpuInstanceRequestAdapter(D.inst, &ao, ac);
