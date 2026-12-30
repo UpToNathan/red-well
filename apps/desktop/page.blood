@@ -97,14 +97,14 @@ priv fn baseline_of(s: App, w: redwell.layout.Word) -> f32 {
     w.y + (w.h - t.natural) * 0.5 + t.ascent
 }
 
-/// Top and height of the highlight behind a word: as far over its tall letters (b, h, l) as under its
-/// tails, whatever room the font leaves around them, and never into the next line's band.
+/// Top and height of the highlight behind a word: the depth it needs under the line for the tails of
+/// p, g and q, it rises over the tall letters too, so a word sits in its middle. Whatever room the
+/// font leaves around its letters, and never into the next line's band.
 priv fn band_of(s: App, w: redwell.layout.Word) -> (f32, f32) {
-    let t = tall_of(s, w.look & redwell.text.HEADING)
-    let baseline = baseline_of(s, w)
-    // In book faces tall letters rise 1.07 of a capital and tails hang 0.29.
-    let tall = std.num.min<f32>(t.cap * 1.36 + s.font_pt * 0.36, w.h - 1.0)
-    (baseline - t.cap * 0.39 - tall * 0.5, tall)
+    let cap = tall_of(s, w.look & redwell.text.HEADING).cap
+    // In book faces tall letters rise 1.07 of a capital and tails hang 0.29; the rest is air.
+    let tall = std.num.min<f32>(cap * 1.90, w.h - 1.0)
+    (baseline_of(s, w) - cap * 0.535 - tall * 0.5, tall)
 }
 
 /// A band of color behind bytes `bs..be` of a block, in one piece on each line.
