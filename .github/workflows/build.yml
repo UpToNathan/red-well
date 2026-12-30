@@ -1,0 +1,60 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.26
+  WGPU_VERSION: v29.0.1.1
+  BLOOD_CC: /usr/bin/clang-19 # the desktop code needs 19 or newer
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 pkg-config curl unzip ca-certificates \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev x11proto-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libpulse-dev
+
+      - name: Install wgpu-native
+        run: |
+          curl -fsSL -o /tmp/wgpu.zip "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          sudo cp -r /tmp/wgpu/include/webgpu /usr/include/
+          sudo cp /tmp/wgpu/lib/libwgpu_native.a /usr/lib/x86_64-linux-gnu/
+
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/install.sh --root "$HOME/.blood" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: blood test pkg/epub pkg/layout pkg/library pkg/settings pkg/sync pkg/theme
+
+      - name: Build
+        run: |
+          mkdir -p target
+          blood build apps/desktop -o target/redwell
+          blood build apps/tui -o target/redwell-tui
+          blood build apps/sync -o target/redwell-sync
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: red-well-linux-x86_64
+          path: |
+            target/redwell
+            target/redwell-tui
+            target/redwell-sync
+          if-no-files-found: error
