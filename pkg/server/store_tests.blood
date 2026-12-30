@@ -26,3 +26,14 @@ test "a device is known by its token until it is forgotten" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+test "a private file is written where there is no folder yet" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/redwell-private-${std.sys.Clock.now()}"
+        redwell.library.write_private("${dir}/state/redwell/link.json", std.bytes.of_str("one"))?
+        redwell.library.write_private("${dir}/state/redwell/link.json", std.bytes.of_str("two"))?
+        assert std.sys.Fs.read_text("${dir}/state/redwell/link.json")? == "two"
+        assert (std.sys.Fs.stat("${dir}/state/redwell/link.json")?.mode & 0o777u16) == 0o600u16
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
