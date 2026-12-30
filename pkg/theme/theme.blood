@@ -129,8 +129,8 @@ priv fn calm(c: u32, like: u32, most: u32) -> u32 {
 /// not come through: under a blue it would only turn grey.
 pub fn stained(wood: u32, stain: u32) -> u32 { as_bright(calm(stain, wood, 62u32), luma(wood)) }
 
-/// Lamplight with a little of a color in it.
-priv fn toned(lamp: u32, tone: u32) -> u32 { mix(lamp, as_bright(calm(tone, lamp, 60u32), luma(lamp)), 75u32) }
+/// Light of a color, as bright as the lamp was.
+priv fn lit_in(lamp: u32, tone: u32) -> u32 { as_bright(calm(tone, lamp, 115u32), luma(lamp)) }
 
 test "stained wood keeps its brightness and takes the color" {
     for w in [light().shelf, dark().shelf] {
@@ -183,7 +183,7 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
         highlight: color(text, "highlight") ?? primary
         // Without a color of its own the shelf is the same wood as ever, stained with the theme's.
         shelf: color(text, "shelf") ?? stained(d.shelf, primary)
-        lamp: color(text, "lamp") ?? toned(d.lamp, primary)
+        lamp: color(text, "lamp") ?? lit_in(d.lamp, primary)
     })
 }
 

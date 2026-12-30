@@ -32,7 +32,7 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
   Other missing keys fall back to the built-in colors.
 - `highlight` is the band behind the words being read aloud; it defaults to `primary`.
 - `shelf` is the color of the bookcase. The wood grain is drawn over it, so any color works; without
-  it the usual wood gets a light stain of `primary`.
-- `lamp` is the light of the bookcase's lamps; without it they burn as usual, with some `primary` in it.
+  it the usual wood is stained with a muted `primary`.
+- `lamp` is the light of the bookcase's lamps; without it they burn in `primary`.
 - A file with one set of colors and no `light` or `dark` counts for the side its colors suit.
   Unknown keys are ignored.
