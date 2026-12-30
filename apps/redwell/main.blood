@@ -50,7 +50,7 @@ pub fn main() -> u8 {
                 _ => {
                     let .Some(l) = redwell.library.load_link(if c.1.len() > 0u64 { c.1[0].clone() } else { "" }) else { return 1u8 }
                     return provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(l.ca.clone()) } { provide { redwell.link.At(l.all_routes(), redwell.library.away_file(l.id(), "first")) } { provide { http.ClientFetch(redwell.link.dialing()) } {
-                        redwell.link.run_helper(l)
+                        redwell.link.run_helper(l, c.1.len() > 1u64)
                     } } }
                 }
             }

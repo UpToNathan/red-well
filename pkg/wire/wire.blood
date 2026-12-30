@@ -64,6 +64,8 @@ pub struct News {
     /// The order it links books in, as in sync-order.txt.
     pub order: Vec<str>
     pub maps: Vec<Linked>
+    /// When a place in any book last changed, in nanoseconds since 1970.
+    pub placed_ns: i64
 }
 
 /// Sent once to `redwell pair`, and its answer.

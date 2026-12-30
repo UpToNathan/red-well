@@ -26,6 +26,8 @@ struct Helper {
     offered: bool
     listed: Option<u64>
     news_at: u64
+    /// When a place last changed here and there.
+    placed: (i64, i64)
     /// When to look for a place to send on.
     places_at: u64
     /// No request before this, after one failed.
@@ -36,18 +38,18 @@ struct Helper {
 }
 
 fn Helper.new(l: redwell.library.Link) -> Helper {
-    let news = redwell.wire.News { routes: Vec.new<str>(), working: "", links: false, order: Vec.new<str>(), maps: Vec.new<redwell.wire.Linked>() }
-    Helper { link: l.clone(), id: l.id(), books: Vec.new<redwell.wire.Book>(), news, here: Map.new<str, str>(), looked: .None, offered: false, listed: .None, news_at: 0u64, places_at: 0u64, rest_until: 0u64, trouble: "?", current: "" }
+    let news = redwell.wire.News { routes: Vec.new<str>(), working: "", links: false, order: Vec.new<str>(), maps: Vec.new<redwell.wire.Linked>(), placed_ns: 0i64 }
+    Helper { link: l.clone(), id: l.id(), books: Vec.new<redwell.wire.Book>(), news, here: Map.new<str, str>(), looked: .None, offered: false, listed: .None, news_at: 0u64, placed: (0i64, 0i64), places_at: 0u64, rest_until: 0u64, trouble: "?", current: "" }
 }
 
 /// There is one helper for each server.
-pub fn run_helper(l: redwell.library.Link) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
+pub fn run_helper(l: redwell.library.Link, server: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let dir = redwell.library.away_dir()
     let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/${l.id()}.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }
     let h = Helper.new(l)
     h.books = redwell.library.load_listing(h.id).books
-    while wanted_here(l) {
+    while wanted_here(l) && (server || !redwell.library.serving()) {
         if !h.step() { std.sys.Clock.sleep(std.time.millis(60)) }
     }
     std.sys.Fs.Lock.release(move lock)
@@ -272,7 +274,11 @@ priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs,
 /// Asks what the server is at. When both link books this must not be old, or they do the same one.
 priv fn Helper.hear(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
     h.news = news(h.link)?
-    h.news_at = now + (if redwell.library.serving() { 5u64 } else { 30u64 }) * SECOND
+    let busy = !(wanted_now() is .None) || !h.news.working.is_empty() || !redwell.library.linking().key.is_empty()
+    h.news_at = now + (if busy { 5u64 } else { 15u64 }) * SECOND
+    // A book was read on, here or there.
+    let placed = (redwell.library.last_read_any(), h.news.placed_ns)
+    if placed != h.placed { h.placed = placed; h.listed = .None }
     let path = redwell.library.away_file(h.id, "news.json")
     let text = std.json.encode(h.news)
     if (std.sys.Fs.read_text(path) ?? "") != text { std.sys.Fs.write_atomic(path, text) ?? () }

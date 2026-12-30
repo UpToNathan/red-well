@@ -10,8 +10,9 @@
 | Order books are linked in (an author or start of a title per line) | `~/.config/redwell/sync-order.txt` |
 | Covers, their thumbnails and page counts | `~/.cache/redwell/covers/` |
 | On the server: its certificate, key and paired devices | `~/.local/state/redwell/server/` |
-| On another computer: how to reach the server, and its token | `~/.local/state/redwell/link.json` |
-| The server's books, as far as they are here | `~/.cache/redwell/server/` |
+| The servers this computer is connected to: how to reach them, and a token for each | `~/.local/state/redwell/links/` |
+| Books you asked to have linked next | `~/.local/state/redwell/sync/asked.txt` |
+| Other servers' books, as far as they are here | `~/.cache/redwell/server/` |
 
 Book folders are only ever read. `redwell FOLDER` adds a folder to the library; `redwell BOOK` opens
 one book; to remove a folder, edit `library.txt`.

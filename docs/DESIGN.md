@@ -14,7 +14,8 @@ on Linux, plus libpulse.
 | `layout` | line breaking and pages, in any unit (points or cells) |
 | `library` | finds books and pairs audio with text: a folder with one of each, else titles and authors that agree. A book is known by its contents, so it keeps its place and links when files are renamed, moved or tagged anew. Progress, command-line arguments |
 | `settings`, `theme` | shared reading settings and colors |
-| `sync`, `syncjob` | aligner and map; the background job that builds it |
+| `sync`, `syncjob` | aligner and map; the background job that builds it for one book |
+| `linker` | which book is linked next, shared with the other servers; `redwell map` |
 | `bus` | a small D-Bus client: calls, answers, signals and names |
 | `remote` | media keys and player controls (MPRIS), and the tray icon with its menu |
 | `wire`, `pairing` | what server and apps say to each other; the one-time code and the certificates made from it |
@@ -32,14 +33,16 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - **Themes**: Red Well reads its own file and knows nothing of any desktop. A desktop theme manager may write that file.
 - **Following the voice**: the page turns itself about a third of a second ahead. Turning by hand
   stops that until play is pressed again or the reader returns to the voice.
-- **Sync** is a background job at low priority: about 20 s of audio at a time through
-  `hex --transcribe-wav`, aligned to the text, resumable. Jobs for several books take turns. If Hex
+- **Linking** belongs to the server, which runs `redwell-sync --serve` beside itself at low priority: about
+  20 s of audio at a time through `hex --transcribe-wav`, aligned to the text, resumable. Servers tell each
+  other what they are at every few seconds; two that begin the same book at once notice, and one of them,
+  the same one from both sides, leaves it. A map says which text it is for, and is used for no other. If Hex
   fails the job stops and says so; there is no fallback to anything else. Hex gives no timestamps, so
   word times inside a window are estimated and corrected by the alignment.
 - **One window**: starting the desktop app while it is open, or only in the tray, brings that one up.
 - **Server** ([SERVER.md](SERVER.md)): ordinary HTTPS, so other kinds of clients can follow. The apps never
-  touch the network: a helper process does (`redwell --helper`, started by them, gone a minute after them),
-  and they read what it puts in the cache folder. A slow or broken network cannot stall or crash reading.
+  touch the network: a helper process for each server does (`redwell --helper ID`, started by them or by the
+  server on this computer, gone a minute after them), and they read what it puts in the cache folder. A slow or broken network cannot stall or crash reading.
   `library/away.blood` describes that folder. A half-fetched M4B has its full length from the start and a
   list of the blocks that are there, so the same code opens it; playback waits at a missing block.
 - **Blood** moves with `nix/update-blood.sh`: `nix/blood.json` has the version, and everything that
@@ -62,6 +65,6 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - `blood lint` reports style warnings (mostly caught errors that are dropped on purpose).
 
 ## Checking
-- Tests: `blood test pkg/{bus,epub,layout,library,link,pairing,remote,server,settings,sync,theme,wire}`
+- Tests: `blood test pkg/{bus,epub,layout,library,link,linker,pairing,remote,server,settings,sync,theme,wire}`
 - `redwell --shot out.png 1180x820 "open=TITLE" next half` draws off-screen; it saves nothing and
   starts no jobs. `REDWELL_SETTINGS` and `REDWELL_THEME` point it at other files.

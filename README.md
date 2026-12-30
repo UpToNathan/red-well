@@ -19,7 +19,7 @@ The computer with the books runs `redwell serve`. Then, once for each other comp
 
 From then on Red Well there shows the server's books beside its own. Sound plays where you are and is
 fetched as you listen; `D` keeps a whole book for when the server is out of reach. Your place in a
-book goes both ways. All of it is in [docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
+book goes both ways. Any number of computers can be servers and readers at once. All of it is in [docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
 
 ## Status
 Early, and Linux only for now. Reading, listening, the shelf, themes and both apps work. Linking voice
@@ -41,10 +41,10 @@ Everything comes from `devenv` (Blood itself is installed into `.blood`, not glo
     blood build apps/redwell -o target/redwell
     blood build apps/sync -o target/redwell-sync    # links voice to text; must sit beside redwell
 
-`target/redwell-sync --library` links every book that has audio and text, in the order of
-`~/.config/redwell/sync-order.txt`. Stopping and restarting it is safe.
-
-Uses [Hex](https://github.com/anomalyco/hex) for transcription (`hex` on the PATH).
+## Linking voice to text
+`redwell serve` does this by itself, one book after the other, with
+[Hex](https://github.com/anomalyco/hex) (`hex` on the PATH); servers that know each other share the work.
+`redwell map` shows how far it is. On a single computer `redwell serve --local` is enough.
 
 ## License
 [MIT](LICENSE)

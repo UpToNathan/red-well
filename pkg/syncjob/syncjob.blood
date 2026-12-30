@@ -30,8 +30,8 @@ pub fn paused() -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Starts what fetches books and news from the servers this computer is paired with, one process for
-/// each that has none.
-pub fn start_helpers() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// each that has none. Those of an app make way for those of the server on this computer.
+pub fn start_helpers(server: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     for l in redwell.library.links() {
         let id = l.id()
         if redwell.library.held(redwell.library.away_file(id, "lock")) { continue }
@@ -40,6 +40,7 @@ pub fn start_helpers() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
         let cmd = std.sys.command(exe)
         cmd.args.push("--helper")
         cmd.args.push(id)
+        if server { cmd.args.push("--serve") }
         let _ = run_alone(cmd)
     }
 }

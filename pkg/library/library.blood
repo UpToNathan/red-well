@@ -348,6 +348,14 @@ pub fn load_progress(key: str) -> Progress needs { std.sys.Fs, std.sys.Env } {
 /// When a book was last read or listened to, in nanoseconds since 1970; 0 for never.
 pub fn last_read(key: str) -> i64 needs { std.sys.Fs, std.sys.Env } { file_time(progress_path(key)) }
 
+/// When any book was.
+pub fn last_read_any() -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let last = 0i64
+    let dir = "${state_dir()}/progress"
+    for e in try { std.sys.Fs.list(dir)? } catch { _ => return last } { last = std.num.max(last, file_time("${dir}/${e.name}")) }
+    last
+}
+
 /// Dates a book's progress as it was on the computer it came from.
 pub fn set_last_read(key: str, at_ns: i64) needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.set_times(progress_path(key), .Omit, .At { value: std.time.Timestamp { ns: at_ns } }) ?? ()

@@ -31,7 +31,7 @@ pub fn Far.poll(mut f: Far, now_ns: u64) -> Option<str> needs { std.sys.Fs, std.
     f.look_ns = now_ns + 200000000u64
     if now_ns >= f.beat_ns {
         f.beat_ns = now_ns + 5000000000u64
-        if !f.trial && redwell.library.links().len() > 0u64 { redwell.library.say_alive(); redwell.syncjob.start_helpers() }
+        if !f.trial && redwell.library.links().len() > 0u64 { redwell.library.say_alive(); redwell.syncjob.start_helpers(false) }
     }
     if !f.note.is_empty() { f.note_looks = f.note_looks + 1u32; if f.note_looks > 30u32 { f.note = "" } }
     f.trouble.clear()

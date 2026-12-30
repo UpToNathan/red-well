@@ -186,7 +186,7 @@ priv fn book(move key: str, move title: str, away: bool) -> redwell.library.Item
 priv fn other(move id: str, move working: str, move maps: Vec<redwell.wire.Linked>, books: Vec<str>) -> redwell.library.Heard {
     let l = redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() }
     for k in books { l.books.push(redwell.wire.Book { key: k.clone(), title: "", author: "", series: "", part: 0u32, added_ns: 0i64, playing_ms: 0u64, audio_len: 1u64, audio_stamp: 0i64, text_len: 1u64, text_stamp: 0i64, text_print: "p", place: redwell.wire.Place {} }) }
-    redwell.library.Heard { id, server: "s", books: l, news: redwell.wire.News { routes: Vec.new<str>(), working, links: true, order: Vec.new<str>(), maps } }
+    redwell.library.Heard { id, server: "s", books: l, news: redwell.wire.News { routes: Vec.new<str>(), working, links: true, order: Vec.new<str>(), maps, placed_ns: 0i64 } }
 }
 priv fn part(move key: str, upto: u64, own: bool) -> redwell.wire.Linked { redwell.wire.Linked { key, upto_ms: upto, total_ms: 100u64, text: "p", own } }
 

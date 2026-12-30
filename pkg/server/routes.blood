@@ -146,7 +146,7 @@ priv fn take_place(key: str, body: [u8]) -> http.Response needs { std.sys.Fs, st
 
 priv fn news() -> redwell.wire.News needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
     let now = redwell.library.linking()
-    redwell.wire.News { routes: own_routes(), working: now.key.clone(), links: now.why.is_empty(), order: redwell.library.sync_order(), maps: redwell.library.all_linked() }
+    redwell.wire.News { routes: own_routes(), working: now.key.clone(), links: now.why.is_empty(), order: redwell.library.sync_order(), maps: redwell.library.all_linked(), placed_ns: redwell.library.last_read_any() }
 }
 
 /// Puts a book first in line to have its voice linked to its text.
@@ -223,7 +223,7 @@ pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate, http.Ticker needs
 
     fn on_tick(_now_ms: u64) -> http.TickAction {
         redwell.library.say_alive()
-        redwell.syncjob.start_helpers()
+        redwell.syncjob.start_helpers(true)
         redwell.syncjob.start_linker()
         .Continue
     }
