@@ -8,7 +8,7 @@
 | Your place in each book | `~/.local/state/redwell/progress/` |
 | Voice-to-text links | `~/.local/state/redwell/sync/` |
 | Order books are linked in (an author or start of a title per line) | `~/.config/redwell/sync-order.txt` |
-| Cover thumbnails and page counts | `~/.cache/redwell/covers/` |
+| Covers, their thumbnails and page counts | `~/.cache/redwell/covers/` |
 
 Book folders are only ever read. `redwell FOLDER` adds a folder to the library; `redwell BOOK` opens
 one book; to remove a folder, edit `library.txt`.
@@ -36,5 +36,13 @@ that line, so comments stay.
 | `sort` | `author` (a series stays in reading order), `title`, `recent`, `added` |
 | `group` | `none`, `author`, `series`, `format` |
 | `shelf` | `wood`, `plain` |
+| `close` | `quit`, `tray`: what closing the window does. In the tray the book plays on; where there is no tray, closing always quits |
+
+## Media keys and the tray
+Play, next and previous buttons on keyboards and headphones, a desktop's player widget and its lock
+screen control the open book in both apps (over MPRIS). Next and previous go by chapter.
+
+`W` puts the desktop app's window away in the tray. Clicking the icon, or starting `redwell` again,
+brings it back; its menu also plays, pauses and quits.
 
 The terminal app uses `speed`, `volume`, `skip`, `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.

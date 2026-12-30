@@ -21,7 +21,8 @@ The same address works as a flake input. The short `github:` form does not: Nix 
 repository's SHA-256 commit ids.
 
 ## Building
-Everything comes from `devenv` (Blood itself is installed into `.blood`, not globally):
+Everything comes from `devenv` (Blood itself is installed into `.blood`, not globally).
+`nix/update-blood.sh` moves the project to the newest Blood:
 
     devenv shell
     install-blood                                   # once

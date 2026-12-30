@@ -1,0 +1,190 @@
+/// The icon in the tray (StatusNotifierItem) and its menu (dbusmenu). It is announced as soon as
+/// the app starts, so it is known whether there is a tray, and stays out of sight until wanted.
+namespace redwell.remote
+
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const MENU_PATH: str = "/MenuBar"
+
+const SHOW_ID: i32 = 1i32
+const PLAY_ID: i32 = 2i32
+const LINE_ID: i32 = 3i32
+const QUIT_ID: i32 = 4i32
+
+fn Remote.offer_icon(mut r: Remote) {
+    r.bus.listen("type='signal',sender='${redwell.bus.DESK}',interface='${redwell.bus.DESK}',member='NameOwnerChanged',arg0='${WATCHER}'")
+    r.item_asked = r.bus.take_name(r.item_name)
+}
+
+/// By our own name for it, or as "the one at this path here" when that name could not be had.
+priv fn Remote.register(mut r: Remote) {
+    let b = redwell.bus.Body.new("s")
+    b.text(if r.item_named { r.item_name } else { ITEM_PATH })
+    r.tray_asked = r.bus.call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", b)
+}
+
+fn Remote.hear_tray(mut r: Remote, m: redwell.bus.Message) {
+    let a = m.args.clone()
+    let good = m.kind == redwell.bus.Kind.Reply
+    if m.kind == redwell.bus.Kind.Signal {
+        if m.member != "NameOwnerChanged" || m.sender != redwell.bus.DESK || a.text() != WATCHER { return }
+        // The tray went away, or a new one came.
+        let _ = a.text()
+        r.in_tray = false
+        if !a.text().is_empty() { r.register() }
+    }
+    else if m.answers == r.item_asked && r.item_asked > 0u32 { r.item_named = good && a.u32() != 3u32; r.register() }
+    else if m.answers == r.tray_asked && r.tray_asked > 0u32 { r.in_tray = good }
+}
+
+fn Remote.tell_tray(mut r: Remote, was: Now, now: Now) {
+    if was.tray != now.tray {
+        let b = redwell.bus.Body.new("s")
+        b.text(status_of(now))
+        r.bus.signal(ITEM_PATH, ITEM, "NewStatus", b)
+    }
+    if headline(was) != headline(now) { r.bus.signal(ITEM_PATH, ITEM, "NewToolTip", redwell.bus.Body.new("")) }
+    if was.shown != now.shown || was.open != now.open || was.playing != now.playing {
+        r.menu_turn = r.menu_turn + 1u32
+        let b = redwell.bus.Body.new("ui")
+        b.u32(r.menu_turn)
+        b.i32(0i32)
+        r.bus.signal(MENU_PATH, MENU, "LayoutUpdated", b)
+    }
+}
+
+priv fn status_of(now: Now) -> str { if now.tray { "Active" } else { "Passive" } }
+
+fn Remote.asked_tray(mut r: Remote, m: redwell.bus.Message, mut asks: Vec<Ask>) {
+    let a = m.args.clone()
+    let menu = m.path == MENU_PATH
+    if m.interface == PROPERTIES {
+        let _ = a.text()
+        if m.member == "GetAll" {
+            let b = redwell.bus.Body.new("a{sv}")
+            let all = b.open(8u64)
+            for n in (if menu { MENU_NAMES } else { ITEM_NAMES }).split(" ") { b.pair(); b.text(n); let _ = put_item(n, menu, r.now, mut b) }
+            b.close(all)
+            r.bus.reply(m, b)
+            return
+        }
+        let name = a.text()
+        let b = redwell.bus.Body.new("v")
+        if m.member == "Get" && put_item(name, menu, r.now, mut b) { r.bus.reply(m, b) }
+        else { r.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty", "Red Well's icon has no ${name} to ${m.member.lower()}") }
+        return
+    }
+    let out = redwell.bus.Body.new("")
+    match m.member {
+        "Activate" => { asks.push(Ask.Toggle) }
+        "SecondaryActivate" => { if r.now.open { asks.push(Ask.PlayPause) } }
+        // The desktop shows the menu itself.
+        "ContextMenu" | "Scroll" => {}
+        "GetLayout" => {
+            let id = a.i32()
+            out = redwell.bus.Body.new("u(ia{sv}av)")
+            out.u32(r.menu_turn)
+            put_entry(id, r.now, mut out)
+        }
+        "GetGroupProperties" => {
+            let ids = Vec.new<i32>()
+            let end = a.array(4u64)
+            while a.inside(end) { ids.push(a.i32()) }
+            if ids.len() == 0u64 { for i in [SHOW_ID, PLAY_ID, LINE_ID, QUIT_ID] { ids.push(i) } }
+            out = redwell.bus.Body.new("a(ia{sv})")
+            let all = out.open(8u64)
+            for i in ids { out.pair(); out.i32(i); put_look(i, r.now, mut out) }
+            out.close(all)
+        }
+        "Event" => { chosen(mut a, r.now, mut asks) }
+        "EventGroup" => {
+            let end = a.array(8u64)
+            while a.inside(end) { a.pair(); if !chosen(mut a, r.now, mut asks) { break } }
+            out = redwell.bus.Body.new("ai")
+            out.close(out.open(4u64))
+        }
+        "AboutToShow" => { out = redwell.bus.Body.new("b"); out.bool(false) }
+        "AboutToShowGroup" => { out = redwell.bus.Body.new("aiai"); out.close(out.open(4u64)); out.close(out.open(4u64)) }
+        _ => { r.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "Red Well's icon does not know ${m.member}"); return }
+    }
+    r.bus.reply(m, out)
+}
+
+/// One event of the menu. False when it could not be read to its end.
+priv fn chosen(mut a: redwell.bus.Args, now: Now, mut asks: Vec<Ask>) -> bool {
+    let id = a.i32()
+    let what = a.text()
+    let kind = a.kind()
+    let whole = a.skip(kind)
+    let _ = a.u32()
+    if what == "clicked" {
+        if id == SHOW_ID { asks.push(Ask.Toggle) }
+        if id == PLAY_ID && now.open { asks.push(Ask.PlayPause) }
+        if id == QUIT_ID { asks.push(Ask.Quit) }
+    }
+    whole
+}
+
+/// An entry of the menu with everything in it; 0 is the menu itself.
+priv fn put_entry(id: i32, now: Now, mut b: redwell.bus.Body) {
+    b.pair()
+    b.i32(id)
+    put_look(id, now, mut b)
+    let inside = b.open(1u64)
+    if id == 0i32 {
+        for i in [SHOW_ID, PLAY_ID, LINE_ID, QUIT_ID] { b.kind("(ia{sv}av)"); put_entry(i, now, mut b) }
+    }
+    b.close(inside)
+}
+
+priv fn put_look(id: i32, now: Now, mut b: redwell.bus.Body) {
+    let all = b.open(8u64)
+    if id == 0i32 { b.entry("children-display", "s"); b.text("submenu") }
+    else if id == LINE_ID { b.entry("type", "s"); b.text("separator") }
+    else {
+        b.entry("label", "s")
+        b.text(if id == SHOW_ID { if now.shown { "Hide Red Well" } else { "Show Red Well" } } else if id == PLAY_ID { if now.playing { "Pause" } else { "Play" } } else { "Quit" })
+        b.entry("enabled", "b")
+        b.bool(id != PLAY_ID || now.open)
+    }
+    b.close(all)
+}
+
+const ITEM_NAMES: str = "Category Id Title Status WindowId IconName IconPixmap OverlayIconName AttentionIconName ToolTip ItemIsMenu Menu"
+const MENU_NAMES: str = "Version TextDirection Status IconThemePath"
+
+priv fn put_item(name: str, menu: bool, now: Now, mut b: redwell.bus.Body) -> bool {
+    if menu {
+        match name {
+            "Version" => { b.kind("u"); b.u32(3u32) }
+            "TextDirection" => { b.kind("s"); b.text("ltr") }
+            "Status" => { b.kind("s"); b.text("normal") }
+            "IconThemePath" => { b.kind("as"); b.close(b.open(4u64)) }
+            _ => return false
+        }
+        return true
+    }
+    match name {
+        "Category" => { b.kind("s"); b.text("ApplicationStatus") }
+        "Id" | "IconName" => { b.kind("s"); b.text("red-well") }
+        "Title" => { b.kind("s"); b.text("Red Well") }
+        "Status" => { b.kind("s"); b.text(status_of(now)) }
+        "WindowId" => { b.kind("i"); b.i32(0i32) }
+        "OverlayIconName" | "AttentionIconName" => { b.kind("s"); b.text("") }
+        "IconPixmap" => { b.kind("a(iiay)"); b.close(b.open(8u64)) }
+        "ToolTip" => {
+            b.kind("(sa(iiay)ss)")
+            b.pair()
+            b.text("")
+            b.close(b.open(8u64))
+            b.text("Red Well")
+            b.text(if now.open { headline(now) } else { "" })
+        }
+        "ItemIsMenu" => { b.kind("b"); b.bool(false) }
+        "Menu" => { b.kind("o"); b.text(MENU_PATH) }
+        _ => return false
+    }
+    true
+}

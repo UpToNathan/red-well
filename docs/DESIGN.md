@@ -15,6 +15,8 @@ on Linux, plus libpulse.
 | `library` | finds books, pairs audio with text, progress, command-line arguments |
 | `settings`, `theme` | shared reading settings and colors |
 | `sync`, `syncjob` | aligner and map; the background job that builds it |
+| `bus` | a small D-Bus client: calls, answers, signals and names |
+| `remote` | media keys and player controls (MPRIS), and the tray icon with its menu |
 | `session` | one open book: playback, place, following the voice, contents |
 
 Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwell-sync`, started by it),
@@ -31,6 +33,9 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   `hex --transcribe-wav`, aligned to the text, resumable. Jobs for several books take turns. If Hex
   fails the job stops and says so; there is no fallback to anything else. Hex gives no timestamps, so
   word times inside a window are estimated and corrected by the alignment.
+- **One window**: starting the desktop app while it is open, or only in the tray, brings that one up.
+- **Blood** moves with `nix/update-blood.sh`: `nix/blood.json` has the version, and everything that
+  builds Red Well reads it there.
 - **Audio** is gapless: encoder padding is trimmed.
 
 ## Known limits
@@ -49,6 +54,6 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - `blood lint` reports style warnings (mostly caught errors that are dropped on purpose).
 
 ## Checking
-- Tests: `blood test pkg/{layout/layout,settings/settings,theme/theme,library/library,sync/map,sync/align}.blood`
+- Tests: `blood test pkg/{bus,epub,layout,library,remote,settings,sync,theme}`
 - `redwell --shot out.png 1180x820 "open=TITLE" next half` draws off-screen; it saves nothing and
   starts no jobs. `REDWELL_SETTINGS` and `REDWELL_THEME` point it at other files.

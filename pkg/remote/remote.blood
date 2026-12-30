@@ -1,0 +1,436 @@
+/// Red Well as the desktop sees it: a media player that keyboard and headphone buttons, player
+/// widgets and lock screens can control (MPRIS), and an icon in the tray (see tray.blood).
+///
+/// Linux only, over the session bus. Where there is none, or nobody asks, nothing happens.
+namespace redwell.remote
+
+/// What the desktop asks of the app.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    Play
+    Pause
+    PlayPause
+    /// Chapters.
+    Next
+    Previous
+    /// By this many milliseconds, or to this one.
+    Skip { ms: i64 }
+    GoTo { ms: u64 }
+    Speed { percent: u32 }
+    Volume { percent: u32 }
+    /// Bring the window up; put it away or bring it up.
+    Show
+    Toggle
+    Quit
+}
+
+/// What is playing, and what the app looks like now.
+@derive(Eq)
+pub struct Now {
+    /// Whether a book that can be listened to is open.
+    pub open: bool = false
+    pub playing: bool = false
+    pub key: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub chapter: str = ""
+    pub art: str = ""
+    pub at_ms: u64 = 0u64
+    pub length_ms: u64 = 0u64
+    pub speed: u32 = 100u32
+    pub volume: u32 = 100u32
+    /// Whether the window is there, and whether the tray icon should be.
+    pub shown: bool = true
+    pub tray: bool = false
+}
+
+pub struct Remote {
+    bus: redwell.bus.Bus
+    /// The desktop app has a window to show and a tray icon; the terminal app does not.
+    desktop: bool
+    name_asked: u32
+    named: bool
+    /// Another Red Well has the name already.
+    pub taken: bool
+    now: Now
+    now_ns: u64
+    art_key: str
+    art: str
+    item_name: str
+    item_asked: u32
+    item_named: bool
+    tray_asked: u32
+    /// A tray has the icon, so a window put away can be brought back.
+    pub in_tray: bool
+    menu_turn: u32
+}
+
+const NAME: str = "org.mpris.MediaPlayer2.redwell"
+const PATH: str = "/org/mpris/MediaPlayer2"
+const APP: str = "org.mpris.MediaPlayer2"
+const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const NO_TRACK: str = "/org/mpris/MediaPlayer2/TrackList/NoTrack"
+const TRACK: str = "/org/redwell/book"
+
+fn Remote.over(move bus: redwell.bus.Bus, desktop: bool, pid: u32) -> Remote {
+    Remote {
+        bus: move bus, desktop, name_asked: 0u32, named: false, taken: false, now: Now {}, now_ns: 0u64, art_key: "", art: ""
+        item_name: "org.kde.StatusNotifierItem-${pid}-1", item_asked: 0u32, item_named: false, tray_asked: 0u32, in_tray: false, menu_turn: 1u32
+    }
+}
+
+/// Makes this program known to the desktop. `taken` is set when another desktop app of ours is.
+pub fn Remote.open(desktop: bool) -> Remote needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let r = Remote.over(redwell.bus.Bus.open(), desktop, std.sys.Process.pid())
+    r.begin()
+    let tries = 0u64
+    while r.bus.is_open() && !r.named && !r.taken && tries < 60u64 {
+        let _ = r.turn(Now {})
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        tries = tries + 1u64
+    }
+    r
+}
+
+/// Known to nobody.
+pub fn Remote.none() -> Remote { Remote.over(redwell.bus.Bus.none(), false, 0u32) }
+
+priv fn Remote.begin(mut r: Remote) {
+    r.name_asked = r.bus.take_name(if r.desktop { NAME } else { "${NAME}.terminal" })
+}
+
+/// Brings up the window of the Red Well that has the name.
+pub fn Remote.show_other(mut r: Remote) needs { std.sys.Net } {
+    let _ = r.bus.call(NAME, PATH, APP, "Raise", redwell.bus.Body.new(""))
+    r.bus.flush()
+}
+
+/// To be woken when the desktop has something to say.
+pub fn Remote.socket(r: Remote) -> Option<i32> { r.bus.socket() }
+
+pub fn Remote.close(mut r: Remote) needs { std.sys.Net } { r.bus.close() }
+
+/// Tells the desktop what has changed and returns what it asks for. `book` has the open book, if
+/// any; `shown` is whether the window is there and `tray` whether the icon should be.
+pub fn Remote.poll(mut r: Remote, book: Vec<redwell.session.Session>, shown: bool, tray: bool) -> Vec<Ask> needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
+    if !r.bus.is_open() { return Vec.new<Ask>() }
+    let now = Now { shown, tray }
+    if book.len() > 0u64 && book[0].has_audio() {
+        let item = book[0].item
+        if r.art_key != item.key { r.art_key = item.key.clone(); r.art = art_of(item) }
+        now.open = true
+        now.playing = book[0].playing
+        now.key = item.key.clone()
+        now.title = item.title.clone()
+        now.author = item.author.clone()
+        now.art = r.art.clone()
+        now.at_ms = book[0].position_ms()
+        now.length_ms = book[0].duration_ms()
+        now.speed = book[0].speed
+        now.volume = if book[0].muted { 0u32 } else { book[0].volume }
+        if book[0].audio[0].chapters.len() > 0u64 { now.chapter = book[0].audio[0].chapters[book[0].chapter(now.at_ms)].title.clone() }
+    }
+    r.turn(now)
+}
+
+priv fn Remote.turn(mut r: Remote, now: Now) -> Vec<Ask> needs { std.sys.Net, std.sys.Clock } {
+    r.tell(now, std.sys.Clock.now())
+    let asks = Vec.new<Ask>()
+    for m in r.bus.poll() { r.hear(m, mut asks) }
+    r.bus.flush()
+    asks
+}
+
+/// The book's own cover, as a file other programs can show.
+priv fn art_of(item: redwell.library.Item) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = "${redwell.library.cache_dir()}/covers/${item.key}.art"
+    let there = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !there {
+        let raw = if item.audio.is_empty() { Vec.new<u8>() } else { redwell.core.read_tags(item.audio, true).cover }
+        if raw.len() == 0u64 && !item.text.is_empty() { raw = redwell.epub.cover_bytes(item.text) }
+        if raw.len() == 0u64 { return "" }
+        let made = try { std.sys.Fs.make_dir_all("${redwell.library.cache_dir()}/covers")?; std.sys.Fs.write(path, raw)?; true } catch { _ => false }
+        if !made { return "" }
+    }
+    "file://${path.replace("%", "%25").replace(" ", "%20")}"
+}
+
+/// What moved since the last time, to whoever listens.
+fn Remote.tell(mut r: Remote, now: Now, ns: u64) {
+    let was = r.now.clone()
+    let gone = if r.now_ns > 0u64 && ns > r.now_ns { (ns - r.now_ns) / 1_000_000u64 } else { 0u64 }
+    r.now = now.clone()
+    r.now_ns = ns
+    let names = Vec.new<str>()
+    if was.playing != now.playing || was.open != now.open { names.push("PlaybackStatus") }
+    if was.key != now.key || was.chapter != now.chapter || was.length_ms != now.length_ms { names.push("Metadata") }
+    if was.speed != now.speed { names.push("Rate") }
+    if was.volume != now.volume { names.push("Volume") }
+    if was.open != now.open { for n in ["CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"] { names.push(n.clone()) } }
+    if names.len() > 0u64 {
+        let b = redwell.bus.Body.new("sa{sv}as")
+        b.text(PLAYER)
+        let all = b.open(8u64)
+        for n in names { b.pair(); b.text(n); let _ = put_player(n, now, mut b) }
+        b.close(all)
+        b.close(b.open(4u64))
+        r.bus.signal(PATH, PROPERTIES, "PropertiesChanged", b)
+    }
+    // The position moves by itself while playing; only jumps are news.
+    let due = was.at_ms + if was.playing { gone * was.speed.to_u64() / 100u64 } else { 0u64 }
+    if now.open && was.key == now.key && (now.at_ms > due + 1500u64 || now.at_ms + 1500u64 < due) {
+        let b = redwell.bus.Body.new("x")
+        b.u64(now.at_ms * 1000u64)
+        r.bus.signal(PATH, PLAYER, "Seeked", b)
+    }
+    if r.desktop { r.tell_tray(was, now) }
+}
+
+fn Remote.hear(mut r: Remote, m: redwell.bus.Message, mut asks: Vec<Ask>) {
+    let a = m.args.clone()
+    match m.kind {
+        .Call => {}
+        .Reply | .Error => {
+            if m.answers == r.name_asked && r.name_asked > 0u32 {
+                r.named = m.kind == redwell.bus.Kind.Reply && a.u32() != 3u32
+                r.taken = !r.named
+                // Not for one that only brings up another and leaves.
+                if r.named && r.desktop { r.offer_icon() }
+            } else if r.desktop { r.hear_tray(m) }
+            return
+        }
+        .Signal => { if r.desktop { r.hear_tray(m) }; return }
+    }
+    if m.interface == "org.freedesktop.DBus.Peer" && m.member == "Ping" { r.bus.reply(m, redwell.bus.Body.new("")); return }
+    if r.desktop && (m.path == ITEM_PATH || m.path == MENU_PATH) { r.asked_tray(m, mut asks); return }
+    if m.path != PATH { r.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownObject", "There is nothing at ${m.path}"); return }
+    if m.interface == PROPERTIES { r.asked_property(m, mut asks); return }
+    let ask: Option<Ask> = match m.member {
+        "Raise" => .Some(Ask.Show)
+        "Quit" => .Some(Ask.Quit)
+        "Play" => .Some(Ask.Play)
+        "Pause" => .Some(Ask.Pause)
+        // A book has no beginning to go back to: stopping keeps the place.
+        "Stop" => .Some(Ask.Pause)
+        "PlayPause" => .Some(Ask.PlayPause)
+        "Next" => .Some(Ask.Next)
+        "Previous" => .Some(Ask.Previous)
+        "Seek" => .Some(Ask.Skip { ms: a.i64() / 1000i64 })
+        "SetPosition" => {
+            let track = a.text()
+            let us = a.i64()
+            // A place in a book that was closed meanwhile, or outside this one, means nothing.
+            if track != track_of(r.now) || us < 0i64 || us.to_u64() / 1000u64 > r.now.length_ms { .None } else { .Some(Ask.GoTo { ms: us.to_u64() / 1000u64 }) }
+        }
+        _ => { r.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "Red Well does not know ${m.member}"); return }
+    }
+    if ask is .Some(x) {
+        let of_app = x == Ask.Show || x == Ask.Quit
+        if if of_app { r.desktop } else { r.now.open } { asks.push(x) }
+    }
+    r.bus.reply(m, redwell.bus.Body.new(""))
+}
+
+priv fn Remote.asked_property(mut r: Remote, m: redwell.bus.Message, mut asks: Vec<Ask>) {
+    let a = m.args.clone()
+    let interface = a.text()
+    if m.member == "GetAll" {
+        let b = redwell.bus.Body.new("a{sv}")
+        let all = b.open(8u64)
+        if interface == PLAYER { for n in PLAYER_NAMES.split(" ") { b.pair(); b.text(n); let _ = put_player(n, r.now, mut b) } }
+        else if interface == APP { for n in APP_NAMES.split(" ") { b.pair(); b.text(n); let _ = put_app(n, r.desktop, mut b) } }
+        b.close(all)
+        r.bus.reply(m, b)
+        return
+    }
+    let name = a.text()
+    if m.member == "Get" {
+        let b = redwell.bus.Body.new("v")
+        if if interface == PLAYER { put_player(name, r.now, mut b) } else { interface == APP && put_app(name, r.desktop, mut b) } { r.bus.reply(m, b); return }
+    } else if m.member == "Set" && interface == PLAYER && (name == "Rate" || name == "Volume") && a.kind() == "d" {
+        let v = a.f64()
+        // Not a number, or a negative one, is 0; 0 as a speed means pause.
+        let percent = if v > 0.0 { std.f64.to_u64(std.num.min<f64>(v, 10.0) * 100.0 + 0.5).to_u32() } else { 0u32 }
+        if name == "Volume" { asks.push(Ask.Volume { percent: std.num.min(percent, 100u32) }) }
+        else if percent == 0u32 { asks.push(Ask.Pause) }
+        else { asks.push(Ask.Speed { percent }) }
+        r.bus.reply(m, redwell.bus.Body.new(""))
+        return
+    }
+    r.bus.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty", "Red Well has no ${name} to ${m.member.lower()}")
+}
+
+const APP_NAMES: str = "CanQuit CanRaise HasTrackList Identity DesktopEntry SupportedUriSchemes SupportedMimeTypes"
+const PLAYER_NAMES: str = "PlaybackStatus Rate Metadata Volume Position MinimumRate MaximumRate CanGoNext CanGoPrevious CanPlay CanPause CanSeek CanControl"
+
+priv fn put_app(name: str, desktop: bool, mut b: redwell.bus.Body) -> bool {
+    match name {
+        "CanQuit" | "CanRaise" => { b.kind("b"); b.bool(desktop) }
+        "HasTrackList" => { b.kind("b"); b.bool(false) }
+        "Identity" => { b.kind("s"); b.text("Red Well") }
+        "DesktopEntry" => { b.kind("s"); b.text("red-well") }
+        "SupportedUriSchemes" | "SupportedMimeTypes" => { b.kind("as"); b.close(b.open(4u64)) }
+        _ => return false
+    }
+    true
+}
+
+priv fn put_player(name: str, now: Now, mut b: redwell.bus.Body) -> bool {
+    match name {
+        "PlaybackStatus" => { b.kind("s"); b.text(if now.playing { "Playing" } else if now.open { "Paused" } else { "Stopped" }) }
+        "Rate" => { b.kind("d"); b.f64(now.speed.to_f64() / 100.0) }
+        "MinimumRate" => { b.kind("d"); b.f64(0.5) }
+        "MaximumRate" => { b.kind("d"); b.f64(3.0) }
+        "Volume" => { b.kind("d"); b.f64(now.volume.to_f64() / 100.0) }
+        "Position" => { b.kind("x"); b.u64(now.at_ms * 1000u64) }
+        "CanControl" => { b.kind("b"); b.bool(true) }
+        "CanGoNext" | "CanGoPrevious" | "CanPlay" | "CanPause" | "CanSeek" => { b.kind("b"); b.bool(now.open) }
+        "Metadata" => {
+            b.kind("a{sv}")
+            let all = b.open(8u64)
+            b.entry("mpris:trackid", "o")
+            b.text(track_of(now))
+            if now.open {
+                b.entry("mpris:length", "x")
+                b.u64(now.length_ms * 1000u64)
+                b.entry("xesam:title", "s")
+                b.text(headline(now))
+                b.entry("xesam:album", "s")
+                b.text(now.title)
+                b.entry("xesam:artist", "as")
+                let who = b.open(4u64)
+                b.text(now.author)
+                b.close(who)
+                if !now.art.is_empty() { b.entry("mpris:artUrl", "s"); b.text(now.art) }
+            }
+            b.close(all)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// "Red Rising · Chapter 3": most players show only a title and a name.
+fn headline(now: Now) -> str {
+    if now.chapter.is_empty() || now.chapter == now.title { return now.title.clone() }
+    // Many books name their chapters "1", "2", "3".
+    let number = try { std.num.parse_u64(now.chapter)?; true } catch { _ => false }
+    "${now.title} · ${if number { "Chapter " } else { "" }}${now.chapter}"
+}
+
+/// A book's name on the bus: only letters, digits and `_` may be in it.
+priv fn track_of(now: Now) -> str {
+    if !now.open { return NO_TRACK }
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(now.key) {
+        let plain = c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        out.push_byte(if plain { c } else { 95u8 })
+    }
+    "${TRACK}/_${std.text.from_utf8_lossy(out.view_of())}"
+}
+
+/// What the desktop asks, through a bus of its own.
+priv fn asked(mut r: Remote, mut desk: redwell.bus.Bus) -> Vec<Ask> {
+    let asks = Vec.new<Ask>()
+    for m in desk.said() { r.hear(m, mut asks) }
+    asks
+}
+
+priv fn listening() -> Now {
+    Now { open: true, playing: true, key: "red-rising.1", title: "Red Rising", author: "Pierce Brown", chapter: "Chapter 3", at_ms: 60000u64, length_ms: 3600000u64 }
+}
+
+test "media keys become requests, and only for an open book" {
+    let r = Remote.over(redwell.bus.Bus.pretend(), true, 7u32)
+    let desk = redwell.bus.Bus.pretend()
+    let nothing = redwell.bus.Body.new("")
+    let _ = desk.call(NAME, PATH, PLAYER, "PlayPause", nothing)
+    let _ = desk.call(NAME, PATH, APP, "Raise", nothing)
+    let asks = asked(mut r, mut desk)
+    assert asks.len() == 1u64 && asks[0] == Ask.Show
+    r.tell(listening(), 1000000000u64)
+    for m in ["PlayPause", "Next", "Previous", "Stop"] { let _ = desk.call(NAME, PATH, PLAYER, m, nothing) }
+    let back = redwell.bus.Body.new("x")
+    back.u64(18446744073704551616u64)
+    let _ = desk.call(NAME, PATH, PLAYER, "Seek", back)
+    // A place in this book, and one in a book that is no longer open.
+    for track in [track_of(r.now), "/org/redwell/book/_other"] {
+        let to = redwell.bus.Body.new("ox")
+        to.text(track)
+        to.u64(120000000u64)
+        let _ = desk.call(NAME, PATH, PLAYER, "SetPosition", to)
+    }
+    let rate = redwell.bus.Body.new("ssv")
+    rate.text(PLAYER)
+    rate.text("Rate")
+    rate.kind("d")
+    rate.f64(1.25)
+    let _ = desk.call(NAME, PATH, PROPERTIES, "Set", rate)
+    asks = asked(mut r, mut desk)
+    assert asks.len() == 7u64
+    assert asks[0] == Ask.PlayPause && asks[1] == Ask.Next && asks[2] == Ask.Previous && asks[3] == Ask.Pause
+    assert asks[4] == Ask.Skip { ms: -5000i64 }
+    assert asks[5] == Ask.GoTo { ms: 120000u64 }
+    assert asks[6] == Ask.Speed { percent: 125u32 }
+}
+
+test "the desktop hears of changes and jumps, and of nothing else" {
+    let r = Remote.over(redwell.bus.Bus.pretend(), false, 7u32)
+    r.tell(Now {}, 1000000000u64)
+    assert r.bus.said().len() == 0u64
+    let now = listening()
+    r.tell(now, 2000000000u64)
+    let said = r.bus.said()
+    assert said.len() == 1u64 && said[0].member == "PropertiesChanged"
+    let a = said[0].args.clone()
+    assert a.text() == PLAYER
+    let end = a.array(8u64)
+    a.pair()
+    assert a.inside(end) && a.text() == "PlaybackStatus" && a.kind() == "s" && a.text() == "Playing"
+    // A second later, a second further.
+    now.at_ms = 61000u64
+    r.tell(now, 3000000000u64)
+    assert r.bus.said().len() == 0u64
+    now.at_ms = 91000u64
+    r.tell(now, 4000000000u64)
+    said = r.bus.said()
+    assert said.len() == 1u64 && said[0].member == "Seeked"
+    let b = said[0].args.clone()
+    assert b.i64() == 91000000i64
+}
+
+test "the tray icon answers for its menu" {
+    let r = Remote.over(redwell.bus.Bus.pretend(), true, 7u32)
+    r.tell(listening(), 1000000000u64)
+    let _ = r.bus.said()
+    let desk = redwell.bus.Bus.pretend()
+    let ask = redwell.bus.Body.new("iias")
+    ask.i32(0i32)
+    ask.i32(-1i32)
+    ask.close(ask.open(4u64))
+    let _ = desk.call("x", "/MenuBar", "com.canonical.dbusmenu", "GetLayout", ask)
+    let _ = desk.call("x", "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", redwell.bus.Body.new(""))
+    let click = redwell.bus.Body.new("isvu")
+    click.i32(4i32)
+    click.text("clicked")
+    click.kind("i")
+    click.i32(0i32)
+    click.u32(0u32)
+    let _ = desk.call("x", "/MenuBar", "com.canonical.dbusmenu", "Event", click)
+    let asks = asked(mut r, mut desk)
+    assert asks.len() == 2u64 && asks[0] == Ask.Toggle && asks[1] == Ask.Quit
+    let said = r.bus.said()
+    assert said.len() == 3u64
+    let a = said[0].args.clone()
+    let _ = a.u32()
+    a.pair()
+    assert a.i32() == 0i32
+    let look = a.array(8u64)
+    a.pair()
+    assert a.inside(look) && a.text() == "children-display" && a.kind() == "s" && a.text() == "submenu"
+    let _ = a.array(1u64)
+    assert a.kind() == "(ia{sv}av)"
+    a.pair()
+    assert a.i32() == 1i32
+}

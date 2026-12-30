@@ -1,0 +1,6 @@
+/// Red Well bus: a small client for the desktop's session bus (D-Bus).
+Package {
+    name: "redwell.bus"
+    src: "."
+    caps: [.Env, .Net]
+}

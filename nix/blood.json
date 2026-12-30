@@ -1,0 +1,6 @@
+{
+  "version": "0.0.27",
+  "x86_64-linux": "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a",
+  "aarch64-linux": "ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8",
+  "packages": "sha256-DKfnm++b3o4NekHjTOjK5C0WoRtt0crZouLDbreFlfs="
+}

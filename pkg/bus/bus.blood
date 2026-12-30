@@ -1,0 +1,325 @@
+/// A client for the session bus: calls, answers, signals and names. Nothing here waits: messages
+/// go out and come in when `poll` is called. Where there is no bus, everything does nothing.
+namespace redwell.bus
+
+pub const DESK: str = "org.freedesktop.DBus"
+const DESK_PATH: str = "/org/freedesktop/DBus"
+/// Nothing said here comes near this; a longer message means the connection makes no sense.
+const LONGEST: u64 = 4_194_304
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Reply, Error, Signal }
+
+pub struct Message {
+    pub kind: Kind
+    /// Its number, by which its sender knows it, and the number of the call it answers.
+    pub serial: u32
+    pub answers: u32
+    pub path: str
+    pub interface: str
+    pub member: str
+    pub sender: str
+    pub wants_reply: bool
+    pub args: Args
+}
+
+pub struct Bus {
+    /// The open connection, or -1.
+    sock: i32
+    heard: std.bytes.Bytes
+    unsent: std.bytes.Bytes
+    /// Past the sign-in lines, where messages begin.
+    greeted: bool
+    serial: u32
+}
+
+/// A connection to nothing.
+pub fn Bus.none() -> Bus { Bus { sock: -1i32, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), greeted: false, serial: 0u32 } }
+
+/// Signs in as whoever owns this process.
+pub fn Bus.open() -> Bus needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let b = Bus.none()
+    let .Some(path) = address() else { return b }
+    b.sock = try { let fd = std.sys.Unix.connect(path)?; std.os.into_raw(move fd) } catch { _ => return b }
+    let fd = std.os.from_raw(b.sock)
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    b.sock = std.os.into_raw(move fd)
+    if !ready { b.close(); return b }
+    b.unsent.push_byte(0u8)
+    b.unsent.push_str("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+    let _ = b.ask("Hello", Body.new(""))
+    b
+}
+
+pub fn Bus.is_open(b: Bus) -> bool { b.sock >= 0i32 }
+
+/// To be woken when there is something to read.
+pub fn Bus.socket(b: Bus) -> Option<i32> { if b.sock >= 0i32 { .Some(b.sock) } else { .None } }
+
+pub fn Bus.close(mut b: Bus) needs { std.sys.Net } {
+    if b.sock < 0i32 { return }
+    let fd = std.os.from_raw(b.sock)
+    b.sock = -1i32
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Asks `to` to do something; the returned number is in the `answers` of what comes back.
+pub fn Bus.call(mut b: Bus, to: str, path: str, interface: str, member: str, args: Body) -> u32 {
+    let f = std.bytes.Bytes.new()
+    push_field(mut f, 1u8, 'o', path)
+    push_field(mut f, 2u8, 's', interface)
+    push_field(mut f, 3u8, 's', member)
+    push_field(mut f, 6u8, 's', to)
+    b.put(1u8, move f, args)
+}
+
+/// Asks the bus itself.
+pub fn Bus.ask(mut b: Bus, member: str, args: Body) -> u32 { b.call(DESK, DESK_PATH, DESK, member, args) }
+
+/// To hear the signals `rule` describes.
+pub fn Bus.listen(mut b: Bus, rule: str) {
+    let args = Body.new("s")
+    args.text(rule)
+    let _ = b.ask("AddMatch", args)
+}
+
+/// Asks for a name others can find this program by. The answer is 1 when it has it, and 3 when
+/// another program does.
+pub fn Bus.take_name(mut b: Bus, name: str) -> u32 {
+    let args = Body.new("su")
+    args.text(name)
+    // Do not wait in line for it.
+    args.u32(4u32)
+    b.ask("RequestName", args)
+}
+
+pub fn Bus.reply(mut b: Bus, m: Message, args: Body) {
+    if !m.wants_reply { return }
+    let f = std.bytes.Bytes.new()
+    push_number(mut f, 5u8, m.serial)
+    push_field(mut f, 6u8, 's', m.sender)
+    let _ = b.put(2u8, move f, args)
+}
+
+/// Answers that something cannot be done; `name` is the kind of error, `why` is for people.
+pub fn Bus.refuse(mut b: Bus, m: Message, name: str, why: str) {
+    if !m.wants_reply { return }
+    let f = std.bytes.Bytes.new()
+    push_field(mut f, 4u8, 's', name)
+    push_number(mut f, 5u8, m.serial)
+    push_field(mut f, 6u8, 's', m.sender)
+    let args = Body.new("s")
+    args.text(why)
+    let _ = b.put(3u8, move f, args)
+}
+
+/// Tells everyone who listens.
+pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, args: Body) {
+    let f = std.bytes.Bytes.new()
+    push_field(mut f, 1u8, 'o', path)
+    push_field(mut f, 2u8, 's', interface)
+    push_field(mut f, 3u8, 's', member)
+    let _ = b.put(4u8, move f, args)
+}
+
+priv fn Bus.put(mut b: Bus, kind: u8, move fields: std.bytes.Bytes, args: Body) -> u32 {
+    if b.sock < 0i32 { return 0u32 }
+    b.serial = b.serial + 1u32
+    if args.kinds.len() > 0u64 {
+        align(mut fields, 8u64)
+        for x in [8u8, 1u8, 103u8, 0u8, args.kinds.len().to_u8()] { fields.push_byte(x) }
+        fields.push_str(args.kinds)
+        fields.push_byte(0u8)
+    }
+    let m = std.bytes.Bytes.new()
+    // 'l': numbers are little-endian.
+    for x in [108u8, kind, 0u8, 1u8] { m.push_byte(x) }
+    m.push_u32_le(args.bytes.len().to_u32())
+    m.push_u32_le(b.serial)
+    m.push_u32_le(fields.len().to_u32())
+    align(mut fields, 8u64)
+    m.push_bytes(fields.view_of())
+    m.push_bytes(args.bytes.view_of())
+    b.unsent.push_bytes(m.view_of())
+    b.serial
+}
+
+/// Sends what is waiting to go and returns the messages that have come in.
+pub fn Bus.poll(mut b: Bus) -> Vec<Message> needs { std.sys.Net } {
+    if b.sock < 0i32 { return Vec.new<Message>() }
+    b.flush()
+    let fd = std.os.from_raw(b.sock)
+    let open = true
+    let more = true
+    while more {
+        more = false
+        try {
+            if std.sys.Net.recv_upto(fd, mut b.heard, 4096u64)? == 0u64 { open = false } else { more = true }
+        } catch { e => { open = e.kind == std.sys.IoKind.WouldBlock } }
+    }
+    b.sock = std.os.into_raw(move fd)
+    let out = b.take()
+    if !open { b.close() }
+    out
+}
+
+/// Sends what is waiting to go, as far as the bus takes it now.
+pub fn Bus.flush(mut b: Bus) needs { std.sys.Net } {
+    if b.sock < 0i32 || b.unsent.is_empty() { return }
+    let fd = std.os.from_raw(b.sock)
+    let went = 0u64
+    let open = true
+    while open && went < b.unsent.len() {
+        let n = try { std.sys.Net.send_from(fd, b.unsent, went)? } catch { e => { open = e.kind == std.sys.IoKind.WouldBlock; 0u64 } }
+        if n == 0u64 { break }
+        went = went + n
+    }
+    b.sock = std.os.into_raw(move fd)
+    b.unsent.consume(went)
+    if !open { b.close() }
+}
+
+/// Every whole message heard so far.
+fn Bus.take(mut b: Bus) -> Vec<Message> {
+    let out = Vec.new<Message>()
+    let heard = b.heard.view_of()
+    let at = 0u64
+    if !b.greeted {
+        // "DATA", "OK <id>": two lines, then messages.
+        let lines = 0u64
+        while at < heard.len && lines < 2u64 { if heard[at] == '\n' { lines = lines + 1u64 }; at = at + 1u64 }
+        if lines < 2u64 { return out }
+        b.greeted = true
+    }
+    let lost = false
+    while at + 16u64 <= heard.len {
+        let body = word(heard, at + 4u64)
+        let fields = word(heard, at + 12u64)
+        if body > LONGEST || fields > LONGEST { lost = true; break }
+        let start = 16u64 + (fields + 7u64) / 8u64 * 8u64
+        if at + start + body > heard.len { break }
+        // Every program on one machine writes numbers the same way round.
+        if heard[at] == 'l' { if read_message(heard[at..at + start + body], fields, start) is .Some(m) { out.push(move m) } }
+        at = at + start + body
+    }
+    b.heard.consume(if lost { heard.len } else { at })
+    out
+}
+
+priv fn read_message(m: [u8], fields: u64, start: u64) -> Option<Message> {
+    let kind: Kind = match m[1u64] { 1u8 => Kind.Call, 2u8 => .Reply, 3u8 => .Error, 4u8 => .Signal, _ => return .None }
+    let out = Message {
+        kind, serial: word(m, 8u64).to_u32(), answers: 0u32, path: "", interface: "", member: "", sender: ""
+        wants_reply: kind == Kind.Call && m[2u64] % 2u8 == 0u8, args: Args.new(m[start..m.len])
+    }
+    // Fields begin at 16, itself a multiple of 8, so they line up on their own too.
+    let f = Args.new(m[16u64..16u64 + fields])
+    while f.at < f.bytes.len() {
+        f.pair()
+        if f.at >= f.bytes.len() { break }
+        let code = f.bytes.byte(f.at)
+        f.at = f.at + 1u64
+        let kind_of = f.kind()
+        if kind_of == "s" || kind_of == "o" {
+            let v = f.text()
+            match code { 1u8 => { out.path = v }, 2u8 => { out.interface = v }, 3u8 => { out.member = v }, 7u8 => { out.sender = v }, _ => {} }
+        } else if kind_of == "u" { let v = f.u32(); if code == 5u8 { out.answers = v } }
+        else if kind_of == "g" { let _ = f.kind() }
+        else { break }
+    }
+    .Some(out)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, code: u8, kind: u8, value: str) {
+    align(mut out, 8u64)
+    for b in [code, 1u8, kind, 0u8] { out.push_byte(b) }
+    push_text(mut out, value)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, code: u8, value: u32) {
+    align(mut out, 8u64)
+    for b in [code, 1u8, 117u8, 0u8] { out.push_byte(b) }
+    out.push_u32_le(value)
+}
+
+priv fn address() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(all) {
+        for one in all.split(";") {
+            if !one.starts_with("unix:") { continue }
+            let rest = one[5u64..one.len()].clone()
+            for part in rest.split(",") { if part.starts_with("path=") { return .Some(part[5u64..part.len()].clone()) } }
+        }
+        return .None
+    }
+    match std.sys.Env.var("XDG_RUNTIME_DIR") { .Some(d) => .Some("${d}/bus"), .None => .None }
+}
+
+/// A bus nobody listens to: what is said to it stays in `unsent`, for tests.
+pub fn Bus.pretend() -> Bus {
+    let b = Bus.none()
+    b.sock = 1_000_000i32
+    b
+}
+
+/// What was said to a pretend bus, as the other side reads it.
+pub fn Bus.said(mut b: Bus) -> Vec<Message> {
+    let other = Bus.none()
+    other.greeted = true
+    other.heard.push_bytes(b.unsent.view_of())
+    b.unsent.clear()
+    other.take()
+}
+
+test "a message arrives as it was sent, whole or in pieces" {
+    let b = Bus.pretend()
+    let args = Body.new("sixda{sv}")
+    args.text("héllo")
+    args.i32(-7i32)
+    args.u64(0xffffffffffffffffu64)
+    args.f64(1.25)
+    let m = args.open(8u64)
+    args.entry("Name", "s")
+    args.text("Red")
+    args.entry("On", "b")
+    args.bool(true)
+    args.close(m)
+    let n = b.call("some.one", "/a/b", "x.y", "Do", args)
+    let bytes = b.unsent.clone()
+    let other = Bus.none()
+    other.heard.push_str("DATA\r\nOK 0123\r\n")
+    other.heard.push_bytes(bytes.view_of()[0u64..50u64])
+    assert other.take().len() == 0u64
+    other.heard.push_bytes(bytes.view_of()[50u64..bytes.len()])
+    let got = other.take()
+    assert got.len() == 1u64 && other.heard.len() == 0u64
+    assert got[0].kind == Kind.Call && got[0].serial == n && got[0].wants_reply
+    assert got[0].path == "/a/b" && got[0].interface == "x.y" && got[0].member == "Do"
+    let a = got[0].args.clone()
+    assert a.text() == "héllo"
+    assert a.i32() == -7i32
+    assert a.i64() == -1i64
+    assert a.f64() == 1.25
+    let end = a.array(8u64)
+    a.pair()
+    assert a.inside(end) && a.text() == "Name" && a.kind() == "s" && a.text() == "Red"
+    a.pair()
+    assert a.inside(end) && a.text() == "On" && a.kind() == "b" && a.u32() == 1u32
+    assert !a.inside(end)
+    // Past the end there is nothing, and nothing breaks.
+    assert a.text() == "" && a.u32() == 0u32 && a.kind() == ""
+}
+
+test "an answer names the call it is for" {
+    let b = Bus.pretend()
+    let ask = Message { kind: .Call, serial: 41u32, answers: 0u32, path: "", interface: "", member: "", sender: ":1.5", wants_reply: true, args: Args.new(Vec.new<u8>()) }
+    b.reply(ask, Body.new(""))
+    b.refuse(ask, "a.b.No", "not here")
+    ask.wants_reply = false
+    b.reply(ask, Body.new(""))
+    let said = b.said()
+    assert said.len() == 2u64
+    assert said[0].kind == Kind.Reply && said[0].answers == 41u32
+    assert said[1].kind == Kind.Error && said[1].answers == 41u32
+    let a = said[1].args.clone()
+    assert a.text() == "not here"
+}

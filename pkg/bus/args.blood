@@ -1,0 +1,139 @@
+/// The arguments of a message: written in order with `Body`, read in order with `Args`.
+namespace redwell.bus
+
+/// Arguments to send. `kinds` is their D-Bus signature, such as "ssv"; the caller puts exactly
+/// what it says, in that order.
+pub struct Body {
+    bytes: std.bytes.Bytes
+    kinds: str
+}
+
+/// Where an open array began, to fill in its length when it closes.
+@derive(Copy)
+pub struct Mark { at: u64, start: u64 }
+
+pub fn Body.new(kinds: str) -> Body { Body { bytes: std.bytes.Bytes.new(), kinds: kinds.clone() } }
+
+pub fn Body.byte(mut b: Body, v: u8) { b.bytes.push_byte(v) }
+pub fn Body.u32(mut b: Body, v: u32) { align(mut b.bytes, 4u64); b.bytes.push_u32_le(v) }
+/// Also for values that are stored in 32 bits: `i32` and true or false.
+pub fn Body.i32(mut b: Body, v: i32) { b.u32(if v < 0i32 { 0xffffffffu32 - (-1i32 - v).to_u32() } else { v.to_u32() }) }
+pub fn Body.bool(mut b: Body, v: bool) { b.u32(if v { 1u32 } else { 0u32 }) }
+pub fn Body.u64(mut b: Body, v: u64) { align(mut b.bytes, 8u64); b.bytes.push_u64_le(v) }
+pub fn Body.f64(mut b: Body, v: f64) { b.u64(std.f64.to_bits(v)) }
+/// Text, or the path of an object.
+pub fn Body.text(mut b: Body, v: str) { align(mut b.bytes, 4u64); push_text(mut b.bytes, v) }
+pub fn Body.kind(mut b: Body, v: str) { b.bytes.push_byte(v.len().to_u8()); b.bytes.push_str(v); b.bytes.push_byte(0u8) }
+
+/// Starts an array whose elements begin at multiples of `step` bytes: 8 for structures, pairs and
+/// 64-bit numbers, 4 for text and 32-bit numbers, 1 for bytes and variants.
+pub fn Body.open(mut b: Body, step: u64) -> Mark {
+    align(mut b.bytes, 4u64)
+    let at = b.bytes.len()
+    b.bytes.push_u32_le(0u32)
+    align(mut b.bytes, step)
+    Mark { at, start: b.bytes.len() }
+}
+
+pub fn Body.close(mut b: Body, m: Mark) { b.bytes.put_u32_le(m.at, (b.bytes.len() - m.start).to_u32()) }
+
+/// Before each structure or pair.
+pub fn Body.pair(mut b: Body) { align(mut b.bytes, 8u64) }
+
+/// Name and type of an entry of an `a{sv}`; its value comes next.
+pub fn Body.entry(mut b: Body, name: str, kind: str) { b.pair(); b.text(name); b.kind(kind) }
+
+/// Arguments received. Reading past the end, or where the bytes make no sense, gives 0 and "".
+pub struct Args {
+    bytes: std.bytes.Bytes
+    at: u64
+}
+
+pub fn Args.new(bytes: [u8]) -> Args {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    Args { bytes: b, at: 0u64 }
+}
+
+/// Goes to the next multiple of `to`; false when `need` more bytes are not there.
+priv fn Args.ready(mut a: Args, to: u64, need: u64) -> bool {
+    let at = (a.at + to - 1u64) / to * to
+    if at + need > a.bytes.len() { a.at = a.bytes.len(); return false }
+    a.at = at
+    true
+}
+
+pub fn Args.u32(mut a: Args) -> u32 {
+    if !a.ready(4u64, 4u64) { return 0u32 }
+    a.at = a.at + 4u64
+    word(a.bytes.view_of(), a.at - 4u64).to_u32()
+}
+
+pub fn Args.i32(mut a: Args) -> i32 {
+    let v = a.u32()
+    if v > 0x7fffffffu32 { -1i32 - (0xffffffffu32 - v).to_i32() } else { v.to_i32() }
+}
+
+priv fn Args.u64(mut a: Args) -> u64 {
+    if !a.ready(8u64, 8u64) { return 0u64 }
+    a.at = a.at + 8u64
+    let b = a.bytes.view_of()
+    word(b, a.at - 8u64) | (word(b, a.at - 4u64) << 32)
+}
+
+pub fn Args.i64(mut a: Args) -> i64 {
+    let v = a.u64()
+    if v > 0x7fffffffffffffffu64 { -1i64 - (0xffffffffffffffffu64 - v).to_i64() } else { v.to_i64() }
+}
+
+pub fn Args.f64(mut a: Args) -> f64 { std.f64.from_bits(a.u64()) }
+
+pub fn Args.text(mut a: Args) -> str {
+    let n = a.u32().to_u64()
+    if !a.ready(1u64, n + 1u64) { return "" }
+    a.at = a.at + n + 1u64
+    std.text.from_utf8_lossy(a.bytes.view_of()[a.at - n - 1u64..a.at - 1u64])
+}
+
+/// The type of the value that comes next in a variant.
+pub fn Args.kind(mut a: Args) -> str {
+    if !a.ready(1u64, 1u64) { return "" }
+    let n = a.bytes.byte(a.at).to_u64()
+    if !a.ready(1u64, n + 2u64) { return "" }
+    a.at = a.at + n + 2u64
+    std.text.from_utf8_lossy(a.bytes.view_of()[a.at - n - 1u64..a.at - 1u64])
+}
+
+/// Enters an array; it goes on while `inside` says so.
+pub fn Args.array(mut a: Args, step: u64) -> u64 {
+    let n = a.u32().to_u64()
+    if n == 0u64 || !a.ready(step, n) { return 0u64 }
+    a.at + n
+}
+
+pub fn Args.inside(a: Args, end: u64) -> bool { a.at < end }
+
+/// Before each structure.
+pub fn Args.pair(mut a: Args) { let _ = a.ready(8u64, 0u64) }
+
+/// Passes over a value of a simple type; false when it is not one.
+pub fn Args.skip(mut a: Args, kind: str) -> bool {
+    if kind == "s" || kind == "o" { let _ = a.text() }
+    else if kind == "i" || kind == "u" || kind == "b" { let _ = a.u32() }
+    else if kind == "x" || kind == "t" || kind == "d" { let _ = a.u64() }
+    else if kind == "v" { let inner = a.kind(); return a.skip(inner) }
+    else { return false }
+    true
+}
+
+fn word(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1u64].to_u64() << 8) | (b[at + 2u64].to_u64() << 16) | (b[at + 3u64].to_u64() << 24)
+}
+
+fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+fn align(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0u64 { out.push_byte(0u8) } }

@@ -1,0 +1,76 @@
+/// The desktop's side of the app: media keys and player widgets, the tray icon, and a window that
+/// can be put away while the book plays on.
+namespace redwell.desktop
+
+/// Whether closing the window puts it away. Only where a tray has our icon: without one there
+/// would be nothing to bring it back with.
+priv fn stays(s: App) -> bool { s.settings.stays() && s.desk.in_tray }
+
+/// The window's close button.
+fn close_window(mut s: App, mut c: ui.Cmds<Msg>) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if stays(s) { hide(mut s) } else { close_book(mut s); c.quit() }
+}
+
+fn hide(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if s.hidden || !s.desk.in_tray { return }
+    s.hidden = true
+    if s.book.len() > 0u64 { s.book[0].save() }
+}
+
+/// Opens the window again. One that is somewhere else closes for a moment, so it comes to where
+/// the reader is.
+fn show(mut s: App) {
+    if s.hidden { forget_pictures(mut s) } else if !s.focused { s.again = true }
+    s.hidden = s.again
+}
+
+/// Finishes `show` for a window that had to close first.
+fn come_back(mut s: App) {
+    if !s.again { return }
+    s.again = false
+    show(mut s)
+}
+
+/// Pictures belong to a window and went with it; `settle` makes them again for the next one.
+priv fn forget_pictures(mut s: App) {
+    for c in mut s.covers {
+        c.image = ui.ImageId.none()
+        c.solid = ui.ImageId.none()
+        c.tried = false
+        c.flat_tried = false
+    }
+    s.waiting = true
+    s.wood.clear()
+    s.shades.clear()
+    s.lamps.clear()
+    s.art = CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
+    s.pics.clear()
+    s.pics_for = ""
+    s.loaded_scale = 0u32
+}
+
+/// Does what the desktop asks, and tells it what is playing.
+fn heed(mut s: App, mut c: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let asks = s.desk.poll(s.book, !s.hidden, s.hidden || s.settings.stays())
+    for a in asks {
+        match a {
+            .Show => { show(mut s) }
+            .Toggle => { if s.hidden { show(mut s) } else { hide(mut s) } }
+            .Quit => { update(mut s, .Quit, mut c) }
+            _ => {}
+        }
+        if s.book.len() == 0u64 { continue }
+        match a {
+            .Play => { if !s.book[0].playing { update(mut s, .PlayPause, mut c) } }
+            .Pause => { if s.book[0].playing { update(mut s, .PlayPause, mut c) } }
+            .PlayPause => { update(mut s, .PlayPause, mut c) }
+            .Next => { update(mut s, .Chapter(1i64), mut c) }
+            .Previous => { update(mut s, .Chapter(-1i64), mut c) }
+            .Skip { ms } => { s.book[0].skip_ms(ms); s.book[0].follow = true }
+            .GoTo { ms } => { s.book[0].seek_ms(ms); s.book[0].follow = true }
+            .Speed { percent } => { s.settings.speed = percent; s.settings.change_speed(0i32); change_settings(mut s) }
+            .Volume { percent } => { update(mut s, .VolumeTo { at: percent.to_f32() / 100.0, done: true }, mut c) }
+            _ => {}
+        }
+    }
+}

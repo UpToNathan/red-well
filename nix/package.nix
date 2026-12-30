@@ -3,19 +3,17 @@
 let
   inherit (pkgs) lib stdenv;
   inherit (import ./toolchain.nix { inherit pkgs; }) runtimeLibs cc;
-  version = "0.0.26";
-
-  release = {
-    x86_64-linux = { arch = "x86_64"; sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"; };
-    aarch64-linux = { arch = "arm64"; sha256 = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"; };
-  }.${stdenv.hostPlatform.system};
+  # The Blood release and its hashes; nix/update-blood.sh moves them.
+  pin = lib.importJSON ./blood.json;
+  inherit (pin) version;
+  arch = { x86_64-linux = "x86_64"; aarch64-linux = "arm64"; }.${stdenv.hostPlatform.system};
 
   blood = stdenv.mkDerivation {
     pname = "blood";
     inherit version;
     src = pkgs.fetchurl {
-      url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${release.arch}.tar.gz";
-      inherit (release) sha256;
+      url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${arch}.tar.gz";
+      sha256 = pin.${stdenv.hostPlatform.system};
     };
     sourceRoot = ".";
     nativeBuildInputs = [ pkgs.autoPatchelfHook ];
@@ -49,7 +47,7 @@ let
     '';
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-k8J/EbUAm3W44FQ1yYVZ91muYIeHwukt3xoh8GDrM0o=";
+    outputHash = pin.packages;
   };
 in
 stdenv.mkDerivation {
@@ -86,7 +84,7 @@ stdenv.mkDerivation {
     blood build apps/sync -o redwell-sync
   '';
   doCheck = true;
-  checkPhase = "blood test pkg/epub pkg/layout pkg/library pkg/settings pkg/sync pkg/theme";
+  checkPhase = "blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/remote pkg/settings pkg/sync pkg/theme";
   installPhase = ''
     runHook preInstall
     install -Dm755 -t $out/bin redwell redwell-sync
@@ -102,4 +100,5 @@ stdenv.mkDerivation {
     mainProgram = "redwell";
     platforms = [ "x86_64-linux" "aarch64-linux" ];
   };
+  passthru = { inherit blood packages; };
 }

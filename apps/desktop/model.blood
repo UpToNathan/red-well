@@ -41,6 +41,10 @@ enum Msg {
     Help
     ScrubTo { at: f32, done: bool }
     Voice
+    /// The window's close button; put the window away; the desktop has something to say.
+    Close
+    Hide
+    Desk
     /// Next or previous link on the page, and back from one.
     Link(i64)
     GoBack
@@ -87,6 +91,12 @@ struct Turning {
 }
 
 struct App {
+    /// Media keys and the tray. `hidden` while the window is put away, `again` while it is closed only
+    /// to come up somewhere else.
+    desk: redwell.remote.Remote
+    hidden: bool
+    again: bool
+    focused: bool
     items: Vec<redwell.library.Item>
     covers: Vec<Cover>
     /// Counts books made ready for the shelf; `waiting` while some near the view are not.
@@ -339,9 +349,9 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
     }
 }
 
-fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
-    if !(m is .Tick || m is .Frame || m is .LoadCover) { c.focus(ui.Id.none()) }
+    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk) { c.focus(ui.Id.none()) }
     if m is .Open(_) || m is .Page { s.keys = false }
     match m {
         .Open(i) => { open_book(mut s, i); return }
@@ -379,6 +389,9 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
             return
         }
         .Quit => { close_book(mut s); c.quit(); return }
+        .Close => { close_window(mut s, mut c); return }
+        .Hide => { hide(mut s); return }
+        .Desk => { heed(mut s, mut c); return }
         .Tick => {
             if s.mode.poll() { apply_settings(mut s) }
             watch_files(mut s)
@@ -387,6 +400,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
                 s.book[0].tick()
                 if s.book[0].playing && s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
             }
+            heed(mut s, mut c)
             return
         }
         .Frame => { advance_turn(mut s); return }

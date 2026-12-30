@@ -374,7 +374,7 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Every key, for the `?` card.
-priv fn key_list(reading: bool, skip: i64) -> Vec<(str, str)> {
+priv fn key_list(reading: bool, skip: i64, tray: bool) -> Vec<(str, str)> {
     let k = Vec.new<(str, str)>()
     if reading {
         k.push(("Space", "Play or pause"))
@@ -406,6 +406,7 @@ priv fn key_list(reading: bool, skip: i64) -> Vec<(str, str)> {
     k.push(("H", "Next highlight color"))
     if reading { k.push(("- =", "Smaller or larger text")) }
     k.push((if reading { "Ctrl - =" } else { "- =" }, "Smaller or larger interface"))
+    if tray { k.push(("W", "Put the window away in the tray")) }
     k.push(("Ctrl Q", "Quit"))
     k
 }
@@ -419,7 +420,7 @@ priv fn draw_help(s: App, mut v: ui.View<Msg>) {
     v.col("hpos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 20.0, 350.0) }, h: .Hug, gap: 6.0, style: card }) { mut v =>
             let i = 0u64
-            for k in key_list(s.book.len() > 0u64, s.settings.skip()) {
+            for k in key_list(s.book.len() > 0u64, s.settings.skip(), s.desk.in_tray) {
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.row("k", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0 }) { mut v =>
                         let n = 0u64
@@ -467,6 +468,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     let shift = ui.Mods { shift: true }
     v.key(.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
+    v.key(.Char { ch: 'w' }, none, .Hide)
     v.key(.Char { ch: 't' }, none, .Cycle(.Theme))
     v.key(.Char { ch: 'h' }, none, .Cycle(.Highlight))
     v.key(.Char { ch: 'a' }, none, .Settings)

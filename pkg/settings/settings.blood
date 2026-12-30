@@ -4,7 +4,7 @@ namespace redwell.settings
 
 /// A setting chosen from a short list. `names` is the order apps offer them in.
 @derive(Copy, Eq, Show)
-pub enum Field { Theme, Highlight, Pages, PageTurn, Spacing, Margins, Justify, Sort, Group, Shelf, Skip }
+pub enum Field { Theme, Highlight, Pages, PageTurn, Spacing, Margins, Justify, Sort, Group, Shelf, Skip, Close }
 
 @derive(Copy, Eq, Show)
 pub enum Turn { Curl, Slide, None }
@@ -25,15 +25,15 @@ pub const SYSTEM_FONT: str = "system"
 
 pub fn fields() -> Vec<Field> {
     let v = Vec.new<Field>()
-    for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Sort, .Group, .Shelf, .Skip] { v.push(f) }
+    for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Sort, .Group, .Shelf, .Skip, .Close] { v.push(f) }
     v
 }
 
 /// What the settings panel offers over an open book, or over the library.
 pub fn panel_fields(reading: bool) -> Vec<Field> {
     let v = Vec.new<Field>()
-    if reading { for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify] { v.push(f) } }
-    else { for f in [Field.Theme, .Sort, .Group, .Shelf] { v.push(f) } }
+    if reading { for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Close] { v.push(f) } }
+    else { for f in [Field.Theme, .Sort, .Group, .Shelf, .Close] { v.push(f) } }
     v
 }
 
@@ -41,7 +41,7 @@ pub fn Field.key(f: Field) -> str {
     match f {
         .Theme => "theme", .Highlight => "highlight", .Pages => "pages", .PageTurn => "page_turn"
         .Spacing => "line_spacing", .Margins => "margins", .Justify => "justify"
-        .Sort => "sort", .Group => "group", .Shelf => "shelf", .Skip => "skip"
+        .Sort => "sort", .Group => "group", .Shelf => "shelf", .Skip => "skip", .Close => "close"
     }
 }
 
@@ -49,7 +49,7 @@ pub fn Field.label(f: Field) -> str {
     match f {
         .Theme => "Theme", .Highlight => "Highlight", .Pages => "Pages", .PageTurn => "Page turn"
         .Spacing => "Line spacing", .Margins => "Margins", .Justify => "Justified"
-        .Sort => "Sort by", .Group => "Group by", .Shelf => "Shelf", .Skip => "Skip, seconds"
+        .Sort => "Sort by", .Group => "Group by", .Shelf => "Shelf", .Skip => "Skip, seconds", .Close => "When closed"
     }
 }
 
@@ -66,6 +66,7 @@ pub fn Field.names(f: Field) -> Vec<str> {
         .Group => "None Author Series Format"
         .Shelf => "Wood Plain"
         .Skip => "5 10 15 30 60"
+        .Close => "Quit Tray"
     }
     let v = Vec.new<str>()
     for n in all.split(" ") { v.push(n.clone()) }
@@ -170,6 +171,9 @@ priv fn near(whole: u64, part: u64) -> u32 {
 pub fn Settings.skip(s: Settings) -> i64 {
     match s.pick(.Skip) { 0u64 => 5i64, 1u64 => 10i64, 2u64 => 15i64, 3u64 => 30i64, _ => 60i64 }
 }
+
+/// Whether closing the window leaves the app in the tray, playing on.
+pub fn Settings.stays(s: Settings) -> bool { s.pick(.Close) == 1u64 }
 
 pub fn Settings.theme(s: Settings) -> redwell.theme.Choice {
     let names = Field.Theme.names()

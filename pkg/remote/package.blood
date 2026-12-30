@@ -1,0 +1,15 @@
+/// Red Well remote: media keys, the desktop's player controls, and the tray icon.
+Package {
+    name: "redwell.remote"
+    src: "."
+    caps: [.Fs, .Env, .Net, .Process]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "redwell.bus", caps: [.Env, .Net] }
+        Dep { name: "redwell.audio", allow_ffi: true }
+        Dep { name: "redwell.core", caps: [.Fs], allow_ffi: true }
+        Dep { name: "redwell.epub", caps: [.Fs] }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.session", caps: [.Fs, .Env, .Process], allow_ffi: true }
+    ]
+}

@@ -35,6 +35,6 @@ in
     curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o .blood/tmp/install.sh
     # reviewed on 2026-12-29, sha256 below; refuse to run if it changed
     echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  .blood/tmp/install.sh" | sha256sum -c -
-    sh .blood/tmp/install.sh --root "$DEVENV_ROOT/.blood" --version "''${BLOOD_VERSION:-0.0.26}"
+    sh .blood/tmp/install.sh --root "$DEVENV_ROOT/.blood" --version "''${BLOOD_VERSION:-${(lib.importJSON ./nix/blood.json).version}}"
   '';
 }

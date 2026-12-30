@@ -6,6 +6,8 @@ namespace redwell.tui
 enum Msg { Idle }
 
 struct App {
+    /// Media keys.
+    desk: redwell.remote.Remote
     items: Vec<redwell.library.Item>
     /// The books sorted and grouped; `pick` counts through all of them.
     shelves: Vec<redwell.library.Section>
@@ -320,7 +322,27 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
     v.text("${status}space play  ←/→ page  c contents  f full screen  ? all keys", .{ foreground: muted })
 }
 
-priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+/// Does what media keys and the desktop's player controls ask.
+priv fn heed(mut s: App) needs { std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    let asks = s.desk.poll(s.book, true, false)
+    if s.book.len() == 0u64 { return }
+    for a in asks {
+        match a {
+            .Play => { s.book[0].set_playing(true) }
+            .Pause => { s.book[0].set_playing(false) }
+            .PlayPause => { let on = !s.book[0].playing; s.book[0].set_playing(on) }
+            .Next => { s.book[0].skip_chapter(1i64) }
+            .Previous => { s.book[0].skip_chapter(-1i64) }
+            .Skip { ms } => { s.book[0].skip_ms(ms) }
+            .GoTo { ms } => { s.book[0].seek_ms(ms) }
+            .Speed { percent } => { s.settings.speed = percent; s.settings.change_speed(0i32); let _ = s.settings.save(s.settings_path) }
+            .Volume { percent } => { s.book[0].muted = false; s.settings.volume = percent; let _ = s.settings.save(s.settings_path) }
+            .Show | .Toggle | .Quit => {}
+        }
+    }
+}
+
+priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     s.frame = s.frame + 1u64
     if s.frame % 60u64 == 0u64 { 
         s.settings = redwell.settings.Settings.parse(redwell.settings.read_file(s.settings_path))
@@ -328,6 +350,7 @@ priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Net, redwell.audi
     }
     if s.mode.poll() { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
     if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick() }
+    heed(mut s)
     let cols = v.width()
     let rows = v.height()
     s.rows = rows.to_u64()
@@ -441,7 +464,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let mode = redwell.theme.Mode.open()
     let theme = settings.colors(theme_path, mode.dark)
     let state = App {
-        items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
+        desk: redwell.remote.Remote.open(false), items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
         reader: redwell.session.Reader.new(), settings, settings_path, theme, mode, theme_path, frame: 0u64
         help: false, toc: false, full: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
     }
