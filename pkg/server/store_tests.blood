@@ -37,3 +37,8 @@ test "a private file is written where there is no folder yet" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+test "addresses the internet cannot reach" {
+    for a in [0x0A000001u32, 0xAC100001u32, 0xAC1FFFFFu32, 0xC0A80117u32, 0xA9FE0101u32] { assert home_range(a) }
+    for a in [0x08080808u32, 0xAC200001u32, 0xAC0FFFFFu32, 0xC0A90001u32, 0x0B000001u32] { assert !home_range(a) }
+}

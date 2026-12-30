@@ -1,5 +1,5 @@
 # The Red Well server as a service: `services.red-well.enable = true` on the computer with the books.
-# It is reached over Tailscale where that is on, and by nothing else unless `openLan` is set.
+# The home network can reach it, and Tailscale if this computer uses it.
 { package }:
 { config, lib, pkgs, ... }:
 
@@ -35,17 +35,22 @@ in
       default = 7390;
       description = "The port it listens on. Pairing uses the next one up.";
     };
-    openLan = mkOption {
+    tailscaleOnly = mkOption {
       type = types.bool;
       default = false;
-      description = "Whether every network this computer is on may reach the server, not only Tailscale. Only paired devices get in either way.";
+      description = "Whether to answer over Tailscale only, and not on the home network. Only paired devices get in either way.";
     };
   };
 
   config = mkIf cfg.enable {
+    assertions = [ {
+      assertion = cfg.tailscaleOnly -> tailscale;
+      message = "services.red-well.tailscaleOnly needs services.tailscale.enable.";
+    } ];
+
     networking.firewall = {
-      interfaces = mkIf tailscale { ${config.services.tailscale.interfaceName}.allowedTCPPorts = ports; };
-      allowedTCPPorts = mkIf cfg.openLan ports;
+      interfaces = mkIf cfg.tailscaleOnly { ${config.services.tailscale.interfaceName}.allowedTCPPorts = ports; };
+      allowedTCPPorts = mkIf (!cfg.tailscaleOnly) ports;
     };
 
     # Made beforehand if they are missing, because the service sees no other part of the home folder.
@@ -60,9 +65,10 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs ([
           "${cfg.package}/bin/redwell" "serve"
-          (if cfg.openLan then "--lan" else if tailscale then "--tailscale" else "--local")
-          "--port" (toString cfg.port)
-        ] ++ cfg.books);
+        ] ++ lib.optional cfg.tailscaleOnly "--tailscale" ++ [ "--port" (toString cfg.port) ] ++ cfg.books);
+        # Private networks and Tailscale, whatever address this computer gets.
+        IPAddressDeny = "any";
+        IPAddressAllow = [ "localhost" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "100.64.0.0/10" ];
         Restart = "always";
         RestartSec = 3;
         User = cfg.user;

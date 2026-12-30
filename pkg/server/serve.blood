@@ -1,24 +1,24 @@
 /// `redwell serve`, `redwell pair`, `redwell devices` and `redwell forget`.
 namespace redwell.server
 
-priv const HELP: str = "redwell serve [--lan | --tailscale | --local] [--port N] [folder ...]"
+priv const HELP: str = "redwell serve [--tailscale | --local] [--port N] [folder ...]"
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
 
-/// Where to listen, from the narrowest place to the widest.
+/// Who can reach the server: this computer only, its Tailscale network only, or every private
+/// network it is on, which is the home network and Tailscale if it is there.
 @derive(Copy, Eq)
-enum Reach { Auto, Local, Tailscale, Lan }
+enum Reach { Home, Tailscale, Local }
 
 priv struct Wish { reach: Reach, port: u16, folders: Vec<str>, bad: bool }
 
 priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
-    let w = Wish { reach: .Auto, port: redwell.wire.PORT, folders: Vec.new<str>(), bad: false }
+    let w = Wish { reach: .Home, port: redwell.wire.PORT, folders: Vec.new<str>(), bad: false }
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         i = i + 1u64
-        if a == "--lan" { w.reach = .Lan }
-        else if a == "--tailscale" { w.reach = .Tailscale }
+        if a == "--tailscale" { w.reach = .Tailscale }
         else if a == "--local" { w.reach = .Local }
         else if a == "--port" {
             let n: Option<u64> = if i < args.len() { try { std.num.parse_u64(args[i])? } } else { .None }
@@ -37,11 +37,31 @@ priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
 priv fn tailscale_addr() -> Option<u32> needs { std.sys.Fs, std.sys.Net } {
     if !(std.sys.Fs.exists("/sys/class/net/tailscale0") ?? false) { return .None }
     let all = try { std.sys.Net.local_addrs()? } catch { _ => return .None }
-    for a in all {
-        let n = a.bits()
-        if n >> 22u32 == 0x6440_0000u32 >> 22u32 { return .Some(n) }
-    }
+    for a in all { if shared_range(a.bits()) { return .Some(a.bits()) } }
     .None
+}
+
+/// 100.64.0.0/10
+priv fn shared_range(a: u32) -> bool { a >> 22u32 == 0x6440_0000u32 >> 22u32 }
+priv fn loopback(a: u32) -> bool { a >> 24u32 == 127u32 }
+
+/// Whether an address belongs to a home or office network, so that the internet cannot reach it.
+fn home_range(a: u32) -> bool {
+    a >> 24u32 == 10u32 || a >> 20u32 == 0xAC1u32 || a >> 16u32 == 0xC0A8u32 || a >> 16u32 == 0xA9FEu32
+}
+
+/// This computer's address on the home network, if it is on one.
+priv fn home_addr() -> Option<u32> needs { std.sys.Net } {
+    let all = try { std.sys.Net.local_addrs()? } catch { _ => return .None }
+    for a in all { if home_range(a.bits()) { return .Some(a.bits()) } }
+    .None
+}
+
+/// Whether the internet can reach this computer directly, without a router in between.
+priv fn on_the_internet() -> bool needs { std.sys.Net } {
+    let all = try { std.sys.Net.local_addrs()? } catch { _ => return true }
+    for a in all { let n = a.bits(); if !home_range(n) && !shared_range(n) && !loopback(n) { return true } }
+    false
 }
 
 priv fn dotted(a: u32) -> str { std.sys.Ipv4Addr.from_bits(a).text() }
@@ -61,15 +81,18 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net,
     let ready = try { ensure_keys()?; true } catch { _ => false }
     if !ready { std.sys.Stdio.eprintln("redwell: could not make this server's keys in ${server_dir()}"); return 1u8 }
     let addr = http.LOOPBACK
-    if w.reach == Reach.Lan { addr = http.ANY_ADDR } else if w.reach != Reach.Local {
+    if w.reach == Reach.Tailscale {
         let found = tailscale_addr()
-        if found is .None && w.reach == Reach.Tailscale { say("Waiting for Tailscale.") }
-        while found is .None && w.reach == Reach.Tailscale { std.sys.Clock.sleep(std.time.seconds(3)); found = tailscale_addr() }
+        if found is .None { say("Waiting for Tailscale.") }
+        while found is .None { std.sys.Clock.sleep(std.time.seconds(3)); found = tailscale_addr() }
         if found is .Some(a) { addr = a }
+    } else if w.reach == Reach.Home {
+        // Never on an address the internet can reach: then only on the home network's own.
+        addr = if on_the_internet() { home_addr() ?? tailscale_addr() ?? http.LOOPBACK } else { http.ANY_ADDR }
     }
-    say(if addr == http.ANY_ADDR { "Red Well serves your library on port ${w.port} to every network this computer is on." }
-        else if addr == http.LOOPBACK { "Red Well serves your library on port ${w.port} of this computer only. With --lan, other computers on your network can reach it." }
-        else { "Red Well serves your library on port ${w.port} over Tailscale (${dotted(addr)})." })
+    say(if addr == http.ANY_ADDR { "Red Well serves your library on port ${w.port} to your home network${if tailscale_addr() is .Some(_) { " and over Tailscale" } else { "" }}." }
+        else if addr == http.LOOPBACK { "Red Well serves your library on port ${w.port} to this computer only." }
+        else { "Red Well serves your library on port ${w.port} of ${dotted(addr)} only." })
     say("Only paired devices get in: `redwell pair` lets one in.")
     save_listening(Listening { addr, port: w.port })
     let ran = try { run_library(limits(addr, w.port), w.folders)? }
@@ -190,6 +213,10 @@ pub fn pair() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, 
     let port = if at.port == redwell.wire.PORT { "" } else { ":${at.port}" }
     let host = if at.addr == http.LOOPBACK { "localhost" } else if at.addr == http.ANY_ADDR { own_name() } else { dotted(at.addr) }
     say("On the other computer, within ten minutes:\n\n    redwell connect ${host}${port} ${code}\n")
+    if at.addr == http.ANY_ADDR {
+        if home_addr() is .Some(a) { say("If it does not know that name: ${dotted(a)} on your home network.") }
+        if tailscale_addr() is .Some(a) { say("From anywhere, over Tailscale: ${dotted(a)}.") }
+    }
     let ran = try { run_door(at, code, state)? }
     let end = std.sync.Shared.with_mutex<PairDoor, (PairEnd, str)>(state, { mut d => (d.end, d.device.clone()) })
     if ran is .Err(e) && end.0 != PairEnd.Paired { std.sys.Stdio.eprintln(why(e, at.port + 1u16)); return 1u8 }

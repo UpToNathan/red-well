@@ -1,18 +1,19 @@
 # Red Well server
 
 One computer has the books and runs `redwell serve`; Red Well on your other computers reads and plays
-them. Nothing goes through anyone else's computer, and no port of your router is opened.
+them. They talk to each other directly: nothing goes through anyone else's computer, and there is
+nothing to set up on your router.
 
 ## Setting it up
-    redwell serve [--lan | --tailscale | --local] [--port N] [folder ...]
+    redwell serve [--tailscale | --local] [--port N] [folder ...]
 
 | | Who can reach it |
 |---|---|
-| (nothing) | your Tailscale network if this computer is on one, else this computer only |
-| `--tailscale` | your Tailscale network; waits until it is up |
-| `--lan` | every network this computer is on. The firewall has to let ports 7390 and 7391 in |
+| (nothing) | your home network, and your Tailscale network if this computer is on one |
+| `--tailscale` | your Tailscale network only; waits until it is up |
 | `--local` | this computer only, for example through an SSH tunnel |
 
+If this computer has a firewall, it has to let ports 7390 and 7391 in; the NixOS module does that.
 Without folders it shares the ones in `library.txt`. `redwell pair` shows a code; on the other computer
 `redwell connect HOST CODE` uses it. `redwell devices` lists who was let in, `redwell forget NAME` shuts one
 out at once, and `redwell disconnect` makes the other computer forget the server.
@@ -30,11 +31,11 @@ The flake has a module, off until you turn it on:
       enable = true;
       user = "ann";
       books = [ "/home/ann/Books" ];
-      # openLan = true;   # also without Tailscale
+      # tailscaleOnly = true;   # not on the home network
     };
 
-If `services.tailscale` is on, the firewall opens for its interface only. The service may write Red Well's
-state folder, read the books, and sees nothing else in the home folder.
+This computer's firewall is opened for it, and only private addresses and Tailscale's are answered. The
+service may write Red Well's state folder, read the books, and sees nothing else in the home folder.
 
 ## On the other computer
 The server's books stand on the shelf with your own; a book that is on both is opened from here. A book's
@@ -55,9 +56,10 @@ place counts. Voice-to-text links come from the server; linking itself runs ther
 - **What a device can do.** Read the library's books, and set the place in one. Books are asked for by
   their key, never by a path. Requests are small and limited; the token is checked before a body is read.
 - **What to know.** Red Well uses only Blood's own TLS and cryptography. Its authors call these early and
-  unaudited, and say not to use them in production. For that reason the server is reachable only over
-  Tailscale unless you ask for more: WireGuard is then a second layer around it. Do not forward its ports
-  on your router. Whoever has a paired computer's files has its token, so `forget` a lost one.
+  unaudited, and say not to use them in production. The server listens on private
+  IPv4 addresses only, which the internet cannot reach; leave it that way and do not forward its ports.
+  Away from home, reach it over Tailscale or SSH. On a laptop that visits other people's networks, serve
+  with `--tailscale`. Whoever has a paired computer's files has its token, so `forget` a lost one.
 
 ## What is said
 JSON and files over HTTPS (HTTP/1.1), always with `Authorization: Bearer TOKEN`:
