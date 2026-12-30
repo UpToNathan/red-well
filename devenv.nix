@@ -64,7 +64,8 @@ in
 
   enterShell = ''
     export PATH="$DEVENV_ROOT/.blood/bin:$PATH"
-    export BLOOD_DB="$HOME/.cache/redwell-blood"   # Blood rejects a cache inside the checkout
+    # Blood wants its cache outside the checkout, and one for each checkout.
+    export BLOOD_DB="$HOME/.cache/redwell-blood-$(printf %s "$DEVENV_ROOT" | cksum | cut -d' ' -f1)"
     command -v blood >/dev/null 2>&1 && echo "blood $(blood --version 2>/dev/null)" || echo "blood not installed yet: run install-blood"
   '';
 
