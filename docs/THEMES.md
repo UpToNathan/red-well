@@ -6,24 +6,32 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
 
 ```json
 {
-  "background": "#e1e2e7",
-  "surface": "#d0d5e3",
-  "surface_raised": "#c4c8da",
-  "border": "#b4b5b9",
-  "foreground": "#3760bf",
-  "foreground_muted": "#6172b0",
-  "primary": "#2e7de9",
-  "primary_foreground": "#e1e2e7",
-  "highlight": "#8c6c3e",
-  "shelf": "#b4865a"
+  "light": {
+    "background": "#e1e2e7",
+    "surface": "#d0d5e3",
+    "surface_raised": "#c4c8da",
+    "border": "#b4b5b9",
+    "foreground": "#3760bf",
+    "foreground_muted": "#6172b0",
+    "primary": "#2e7de9",
+    "primary_foreground": "#e1e2e7",
+    "highlight": "#8c6c3e",
+    "shelf": "#b4865a"
+  },
+  "dark": {
+    "background": "#1a1b26",
+    "foreground": "#c0caf5",
+    "primary": "#7aa2f7"
+  }
 }
 ```
 
-- `background` and `foreground` are required. Missing keys fall back to a built-in theme.
+- The Theme setting picks the side: Light, Dark, or System, which follows the desktop's light or dark
+  mode as it changes. A side the file leaves out uses the built-in colors.
+- `background` and `foreground` are required on each side, and must be light or dark to match it.
+  Other missing keys fall back to the built-in colors.
 - `highlight` is the band behind the words being read aloud; it defaults to `primary`.
 - `shelf` is the color of the bookcase. The wood grain is drawn over it, so any color works; without
   it the shelf is painted to match the theme.
-- Keys may sit at the top level or inside another object (such as `"colors"`); unknown keys are
-  ignored. Light or dark is worked out from the two required colors.
-- Without the file, "System" looks like the built-in Paper theme. Paper, Sepia and Night are always
-  available in the app.
+- A file with one set of colors and no `light` or `dark` counts for the side its colors suit.
+  Unknown keys are ignored.

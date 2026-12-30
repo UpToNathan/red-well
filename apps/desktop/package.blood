@@ -16,8 +16,8 @@ Package {
         Dep { name: "redwell.layout" }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "redwell.session", caps: [.Fs, .Env, .Process], allow_ffi: true }
-        Dep { name: "redwell.settings", caps: [.Fs, .Env] }
+        Dep { name: "redwell.settings", caps: [.Fs, .Env, .Net] }
         Dep { name: "redwell.text" }
-        Dep { name: "redwell.theme", caps: [.Fs, .Env] }
+        Dep { name: "redwell.theme", caps: [.Fs, .Env, .Net] }
     ]
 }

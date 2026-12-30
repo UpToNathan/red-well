@@ -1,0 +1,212 @@
+/// Whether the desktop is in light or dark mode, and when that changes.
+///
+/// Linux desktops answer this on the session bus: the settings portal's `color-scheme`, 1 for dark
+/// and 2 for light. `Mode` asks once, then listens, and never waits for the desktop. Where nobody
+/// answers (other systems, no desktop) the mode is light.
+namespace redwell.theme
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const PORTAL_SETTINGS: str = "org.freedesktop.portal.Settings"
+const BUS: str = "org.freedesktop.DBus"
+const APPEARANCE: str = "org.freedesktop.appearance"
+const SCHEME: str = "color-scheme"
+
+pub struct Mode {
+    pub dark: bool
+    pub answered: bool
+    /// The open connection, or -1.
+    sock: i32
+    heard: std.bytes.Bytes
+    /// Past the sign-in lines, where messages begin.
+    greeted: bool
+}
+
+pub fn Mode.new() -> Mode { Mode { dark: false, answered: false, sock: -1i32, heard: std.bytes.Bytes.new(), greeted: false } }
+
+/// Asks the desktop, and gives it a moment to answer so the first frame has the right colors.
+pub fn Mode.open() -> Mode needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let m = Mode.new()
+    let .Some(path) = bus_path() else { return m }
+    let sock = try {
+        let fd = std.sys.Unix.connect(path)?
+        std.os.into_raw(move fd)
+    } catch { _ => return m }
+    m.sock = sock
+    let hello = greeting()
+    let fd = std.os.from_raw(sock)
+    let sent = try { std.sys.Net.send(fd, hello.view_of())?; std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    m.sock = std.os.into_raw(move fd)
+    if !sent { m.close(); return m }
+    let tries = 0u64
+    while m.sock >= 0i32 && !m.answered && tries < 60u64 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        let _ = m.poll()
+        tries = tries + 1u64
+    }
+    m
+}
+
+pub fn Mode.close(mut m: Mode) needs { std.sys.Net } {
+    if m.sock < 0i32 { return }
+    let fd = std.os.from_raw(m.sock)
+    m.sock = -1i32
+    let _ = try { std.sys.Net.close(move fd)?; true } catch { _ => false }
+}
+
+/// Takes in what the desktop has said since the last call. True when the mode changed.
+pub fn Mode.poll(mut m: Mode) -> bool needs { std.sys.Net } {
+    if m.sock < 0i32 { return false }
+    let fd = std.os.from_raw(m.sock)
+    let open = true
+    let more = true
+    while more {
+        more = false
+        try {
+            if std.sys.Net.recv_upto(fd, mut m.heard, 4096u64)? == 0u64 { open = false } else { more = true }
+        } catch { e => { open = e.kind == std.sys.IoKind.WouldBlock } }
+    }
+    m.sock = std.os.into_raw(move fd)
+    let before = m.dark
+    m.listen()
+    if !open { m.close() }
+    m.dark != before
+}
+
+/// Reads every whole message heard so far.
+priv fn Mode.listen(mut m: Mode) {
+    let b = m.heard.view_of()
+    let at = 0u64
+    if !m.greeted {
+        // "DATA", "OK <id>": two lines, then messages.
+        let lines = 0u64
+        while at < b.len && lines < 2u64 { if b[at] == '\n' { lines = lines + 1u64 }; at = at + 1u64 }
+        if lines < 2u64 { return }
+        m.greeted = true
+    }
+    while at + 16u64 <= b.len {
+        let body = word(b, at + 4u64)
+        let start = at + 16u64 + (word(b, at + 12u64) + 7u64) / 8u64 * 8u64
+        if start + body > b.len { break }
+        if scheme_in(b[start..start + body]) is .Some(v) { m.dark = v == 1u64; m.answered = true }
+        at = start + body
+    }
+    m.heard.consume(at)
+}
+
+/// The color scheme a message carries: the answer to the question (a number in a variant or two),
+/// or the news that it changed (namespace, key, number in a variant).
+priv fn scheme_in(body: [u8]) -> Option<u64> {
+    let n = body.len
+    if n < 8u64 { return .None }
+    let answer = body[0u64] == 1u8 && body[2u64] == 0u8 && ((n == 8u64 && body[1u64] == 'u') || (n == 12u64 && body[1u64] == 'v' && body[4u64] == 'u'))
+    // Only this key's changes were asked for, and nothing else sent here ends in a number.
+    let k = 4u64 + APPEARANCE.len() + 1u64
+    k = (k + 3u64) / 4u64 * 4u64
+    let news = n > k + 4u64 + SCHEME.len() && word(body, 0u64) == APPEARANCE.len() && word(body, k) == SCHEME.len() && body[k + 4u64] == 'c'
+    if answer || news { .Some(word(body, n - 4u64)) } else { .None }
+}
+
+priv fn word(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1u64].to_u64() << 8) | (b[at + 2u64].to_u64() << 16) | (b[at + 3u64].to_u64() << 24)
+}
+
+priv fn bus_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(all) {
+        for one in all.split(";") {
+            if !one.starts_with("unix:") { continue }
+            let rest = one[5u64..one.len()].clone()
+            for part in rest.split(",") { if part.starts_with("path=") { return .Some(part[5u64..part.len()].clone()) } }
+        }
+        return .None
+    }
+    match std.sys.Env.var("XDG_RUNTIME_DIR") { .Some(d) => .Some("${d}/bus"), .None => .None }
+}
+
+/// Everything there is to say: sign in as whoever owns this process, ask to be told of changes,
+/// and ask for the setting.
+priv fn greeting() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0u8)
+    out.push_str("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+    push_call(mut out, 1u32, BUS, "/org/freedesktop/DBus", BUS, "Hello", Vec.new<str>())
+    let rule = Vec.new<str>()
+    rule.push("type='signal',interface='${PORTAL_SETTINGS}',member='SettingChanged',arg0='${APPEARANCE}',arg1='${SCHEME}'")
+    push_call(mut out, 2u32, BUS, "/org/freedesktop/DBus", BUS, "AddMatch", rule)
+    let what = Vec.new<str>()
+    what.push(APPEARANCE.clone())
+    what.push(SCHEME.clone())
+    push_call(mut out, 3u32, PORTAL, PORTAL_PATH, PORTAL_SETTINGS, "Read", what)
+    out
+}
+
+/// One method call whose arguments are all text.
+priv fn push_call(mut out: std.bytes.Bytes, serial: u32, to: str, path: str, interface: str, member: str, args: Vec<str>) {
+    let body = std.bytes.Bytes.new()
+    let kinds = ""
+    for a in args { align(mut body, 4u64); push_string(mut body, a); kinds = "${kinds}s" }
+    let fields = std.bytes.Bytes.new()
+    push_field(mut fields, 1u8, 'o', path)
+    push_field(mut fields, 2u8, 's', interface)
+    push_field(mut fields, 3u8, 's', member)
+    push_field(mut fields, 6u8, 's', to)
+    if args.len() > 0u64 {
+        align(mut fields, 8u64)
+        for b in [8u8, 1u8, 103u8, 0u8, kinds.len().to_u8()] { fields.push_byte(b) }
+        fields.push_str(kinds)
+        fields.push_byte(0u8)
+    }
+    // 'l': numbers are little-endian.
+    for b in [108u8, 1u8, 0u8, 1u8] { out.push_byte(b) }
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    align(mut fields, 8u64)
+    out.push_bytes(fields.view_of())
+    out.push_bytes(body.view_of())
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, code: u8, kind: u8, value: str) {
+    align(mut out, 8u64)
+    for b in [code, 1u8, kind, 0u8] { out.push_byte(b) }
+    push_string(mut out, value)
+}
+
+priv fn push_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn align(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0u64 { out.push_byte(0u8) } }
+
+test "the desktop's answer and its later changes are both understood" {
+    let m = Mode.new()
+    m.heard.push_str("DATA\r\nOK 0123\r\n")
+    // An answer: a number inside two variants. Fields are left empty; they are skipped.
+    for b in [108u8, 2u8, 1u8, 1u8, 12u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { m.heard.push_byte(b) }
+    for b in [1u8, 'v', 0u8, 1u8, 'u', 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8] { m.heard.push_byte(b) }
+    m.listen()
+    assert m.answered && m.dark
+    assert m.heard.len() == 0u64
+    let body = std.bytes.Bytes.new()
+    push_string(mut body, APPEARANCE)
+    align(mut body, 4u64)
+    push_string(mut body, SCHEME)
+    for b in [1u8, 'u', 0u8] { body.push_byte(b) }
+    align(mut body, 4u64)
+    body.push_u32_le(2u32)
+    let news = std.bytes.Bytes.new()
+    for b in [108u8, 4u8, 1u8, 1u8] { news.push_byte(b) }
+    news.push_u32_le(body.len().to_u32())
+    news.push_u32_le(10u32)
+    news.push_u32_le(0u32)
+    news.push_bytes(body.view_of())
+    // It may arrive in two pieces.
+    m.heard.push_bytes(news.view_of()[0u64..30u64])
+    m.listen()
+    assert m.dark
+    m.heard.push_bytes(news.view_of()[30u64..news.len()])
+    m.listen()
+    assert !m.dark
+}

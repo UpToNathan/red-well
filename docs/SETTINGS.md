@@ -4,7 +4,7 @@
 |---|---|
 | Book folders, one per line | `~/.config/redwell/library.txt` |
 | Reading settings, both apps | `~/.config/redwell/settings.txt` |
-| Colors for the System theme | `~/.config/redwell/theme.json` (see THEMES.md) |
+| Theme colors | `~/.config/redwell/theme.json` (see THEMES.md) |
 | Your place in each book | `~/.local/state/redwell/progress/` |
 | Voice-to-text links | `~/.local/state/redwell/sync/` |
 | Order books are linked in (an author or start of a title per line) | `~/.config/redwell/sync-order.txt` |
@@ -22,8 +22,8 @@ that line, so comments stay.
 | `font` | `Bellona Serif`, or any installed family; when it is not installed, another book font that is |
 | `text_size` | `14`, from 9 to 40 |
 | `interface_font` | `system` (the desktop's own font), or any installed family |
-| `interface_size` | `85`, a percentage from 75 to 160: buttons, lists, shelves, everything but the book text |
-| `theme` | `system`, `paper`, `sepia`, `night` |
+| `interface_size` | `100`, a percentage from 80 to 200: buttons, lists, shelves, everything but the book text |
+| `theme` | `system` (whatever the desktop is in, light or dark), `light`, `dark` |
 | `highlight` | `theme`, `yellow`, `green`, `blue`, `pink`, `purple`, or `#rrggbb` |
 | `pages` | `auto`, `one`, `two` |
 | `page_turn` | `curl`, `slide`, `none` |

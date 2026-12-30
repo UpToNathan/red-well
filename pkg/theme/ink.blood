@@ -61,7 +61,7 @@ pub fn Theme.ink(t: Theme, mut rgba: Vec<u8>, w: u64, h: u64, clear: bool = fals
 }
 
 test "a drawing takes the page's colors and a photograph does not" {
-    let t = paper()
+    let t = light()
     let px = Vec.new<u8>()
     let i = 0u64
     while i < 25u64 {

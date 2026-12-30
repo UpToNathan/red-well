@@ -16,11 +16,14 @@ struct App {
     settings: redwell.settings.Settings
     settings_path: str
     theme: redwell.theme.Theme
+    mode: redwell.theme.Mode
     theme_path: str
     frame: u64
     /// The list of keys, or the contents of the open book, shown instead of the page.
     help: bool
     toc: bool
+    /// Nothing but text, over the whole terminal.
+    full: bool
     entries: Vec<redwell.session.Entry>
     toc_pick: u64
     rows: u64
@@ -34,15 +37,35 @@ struct App {
 priv fn ink(c: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(c) }
 priv fn cells(s: view str, _look: u8) -> f32 { std.text.str_width(s).to_f32() }
 
-/// Empty columns left of a book: the page sits in the middle of a wide terminal.
-fn side_margin(cols: u16) -> u16 { if cols > 80u16 { std.num.min((cols - 72u16) / 2u16, 250u16) } else { 1u16 } }
+/// Where the text goes: one page in the middle, or in full screen as much text as the terminal
+/// holds, in two columns when it is wide.
+@derive(Copy)
+struct Fit {
+    spec: redwell.layout.Spec
+    /// Pages side by side, and the empty columns between them.
+    step: u64
+    gap: u64
+    /// Empty columns left of the text, and the first row of it, counted from 1.
+    side: u16
+    top: u64
+}
 
-priv fn page_spec(cols: u16, rows: u16, cell: f32) -> redwell.layout.Spec {
-    let w = if cols > 80u16 { 72u16 } else if cols > 12u16 { cols - 6u16 } else { cols }
-    let h = if rows > 12u16 { rows - 7u16 } else { 5u16 }
-    redwell.layout.Spec {
-        width: w.to_f32(), height: h.to_f32(), line_h: 1.0, indent: 3.0, para_gap: 0.0
-        heading_line_h: 1.0, heading_gap: 1.0, space: 1.0, justify: false, pixel: 0.11, cell
+fn fit_of(s: App, cols: u16, rows: u16) -> Fit {
+    let step = if s.full && cols >= 124u16 { 2u64 } else { 1u64 }
+    let gap = 6u16
+    let w = if !s.full { if cols > 80u16 { 72u16 } else if cols > 12u16 { cols - 6u16 } else { cols } }
+        else if step == 2u64 { std.num.min((cols - gap - 4u16) / 2u16, 96u16) }
+        else if cols > 12u16 { std.num.min(cols - 4u16, 100u16) } else { cols }
+    let chrome = if s.full { 3u16 } else { 7u16 }
+    let h = if rows > chrome + 5u16 { rows - chrome } else { 5u16 }
+    let all = if step == 2u64 { w * 2u16 + gap } else { w }
+    let side = if cols > all + 2u16 { std.num.min((cols - all) / 2u16, 250u16) } else { 1u16 }
+    Fit {
+        spec: redwell.layout.Spec {
+            width: w.to_f32(), height: h.to_f32(), line_h: 1.0, indent: 3.0, para_gap: 0.0
+            heading_line_h: 1.0, heading_gap: 1.0, space: 1.0, justify: false, pixel: 0.11, cell: s.kitty.cell_h / s.kitty.cell_w
+        }
+        step, gap: gap.to_u64(), side: if s.full || cols > 80u16 { side } else { 1u16 }, top: if s.full { 2u64 } else { 4u64 }
     }
 }
 
@@ -125,57 +148,91 @@ priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
     v.text("↑/↓ choose   enter open   s sort   g group   ? all keys   q quit", .{ foreground: ink(s.theme.foreground_muted) })
 }
 
-/// The page, line by line, with the spoken word and the chosen link marked.
-priv fn draw_page(s: App, mut v: tui.View<Msg>, spec: redwell.layout.Spec) needs { redwell.audio.AudioSink } {
-    if s.reader.page >= s.reader.pages.len() { return }
-    let words = s.reader.pages[s.reader.page].words
+/// How far the drawing of one page has come.
+priv struct Column { i: u64, pic: Option<redwell.layout.Word> }
+
+/// What is marked on the pages: the spoken word, the sentence around it, and the chosen link.
+priv struct Marks { spoken: Option<redwell.session.Spoken>, sentence: (u64, u64), chosen: Option<redwell.session.Link> }
+
+/// The pages showing, line by line.
+priv fn draw_page(s: App, mut v: tui.View<Msg>, fit: Fit) needs { redwell.audio.AudioSink } {
     let spoken = s.book[0].spoken()
-    let chosen = s.reader.chosen(s.book[0])
-    let blocks = s.book[0].text[0].sections[s.reader.sec].blocks
+    let sentence = (0u64, 0u64)
+    if spoken is .Some(p) && p.sec.to_u64() == s.reader.sec {
+        sentence = redwell.layout.sentence_at(s.book[0].text[0].sections[s.reader.sec].blocks[p.blk.to_u64()].text, p.bs.to_u64())
+    }
+    let marks = Marks { spoken, sentence, chosen: s.reader.chosen(s.book[0]) }
+    let left = Column { i: 0u64, pic: .None }
+    let right = Column { i: 0u64, pic: .None }
     let row = 0u64
-    let i = 0u64
-    let pic: Option<redwell.layout.Word> = .None
-    while row < spec.height.to_u64() {
-        let y = row.to_f32()
+    while row < fit.spec.height.to_u64() {
         v.rich(tui.TextOptions { width: .Fill }) { mut v =>
-            let x = 0u64
-            if i < words.len() && words[i].picture && words[i].y < y + 0.5 { pic = .Some(words[i]); i = i + 1u64 }
-            if pic is .Some(w) && y < w.y + w.h - 0.5 {
+            let x = draw_row(s, mut v, s.reader.page, row, marks, mut left)
+            if fit.step == 2u64 {
+                let from = fit.spec.width.to_u64() + fit.gap
                 let gap = ""
-                while x < w.x.to_u64() { gap.push(" "); x = x + 1u64 }
+                while x < from { gap.push(" "); x = x + 1u64 }
                 v.span(gap)
-                let line = row - w.y.to_u64()
-                if s.kitty.on { return }
-                if pic_for(s, w) is .Some(k) && s.pics[k].dots.len() > 0u64 { draw_pic_row(s.pics[k], mut v, line, s.theme.background) }
-                else if line == 0u64 && blocks[w.blk.to_u64()].picture is .Some(p) { v.span("[picture] ${p.alt}", .{ dim: true }) }
-                return
-            }
-            while i < words.len() && !words[i].picture && words[i].y < y + 0.5 {
-                let w = words[i]
-                let at = w.x.to_u64()
-                let gap = ""
-                while x < at { gap = "${gap} "; x = x + 1u64 }
-                // The spaces inside a link belong to it.
-                let inside = i > 0u64 && x > 0u64 && !words[i - 1u64].picture && words[i - 1u64].blk == w.blk && words[i - 1u64].y == w.y && !w.heading() && redwell.text.has(w.look & words[i - 1u64].look, redwell.text.LINK) && blocks[w.blk.to_u64()].link_at(w.bs) == blocks[w.blk.to_u64()].link_at(words[i - 1u64].bs)
-                if inside && chosen is .Some(c) && c.blk == w.blk && c.bs < w.bs && c.be > w.bs { v.span(gap, .{ background: ink(s.theme.primary) }) }
-                else if inside { v.span(gap, .{ foreground: ink(s.theme.primary), underline: true }) }
-                else { v.span(gap) }
-                let txt = blocks[w.blk.to_u64()].text[w.bs.to_u64()..w.be.to_u64()]
-                let now = if spoken is .Some(p) { p.sec.to_u64() == s.reader.sec && p.blk == w.blk && p.bs < w.be && p.be > w.bs } else { false }
-                let on = if chosen is .Some(c) { c.blk == w.blk && c.bs < w.be && c.be > w.bs } else { false }
-                let link = redwell.text.has(w.look, redwell.text.LINK)
-                let italic = redwell.text.has(w.look, redwell.text.ITALIC)
-                let bold = w.heading() || redwell.text.has(w.look, redwell.text.BOLD)
-                if now { v.span(txt, .{ background: ink(s.theme.highlight), foreground: ink(s.theme.background), bold: true, italic }) }
-                else if on { v.span(txt, .{ background: ink(s.theme.primary), foreground: ink(s.theme.primary_foreground), bold, italic }) }
-                else if w.heading() || link { v.span(txt, .{ foreground: ink(s.theme.primary), bold, italic, underline: link }) }
-                else { v.span(txt, .{ bold, italic }) }
-                x = at + w.w.to_u64()
-                i = i + 1u64
+                let _ = draw_row(s, mut v, s.reader.page + 1u64, row, marks, mut right)
             }
         }
         row = row + 1u64
     }
+}
+
+/// One line of page `page`. Returns how many columns it took.
+priv fn draw_row(s: App, mut v: tui.View<Msg>, page: u64, row: u64, marks: Marks, mut at: Column) -> u64 {
+    if page >= s.reader.pages.len() { return 0u64 }
+    let words = s.reader.pages[page].words
+    let blocks = s.book[0].text[0].sections[s.reader.sec].blocks
+    let band = ink(redwell.theme.mix(s.theme.background, s.theme.highlight, 30u32))
+    let y = row.to_f32()
+    let x = 0u64
+    if at.i < words.len() && words[at.i].picture && words[at.i].y < y + 0.5 { at.pic = .Some(words[at.i]); at.i = at.i + 1u64 }
+    if at.pic is .Some(w) && y < w.y + w.h - 0.5 {
+        let gap = ""
+        while x < w.x.to_u64() { gap.push(" "); x = x + 1u64 }
+        v.span(gap)
+        let line = row - w.y.to_u64()
+        if s.kitty.on { return x }
+        if pic_for(s, w) is .Some(k) && s.pics[k].dots.len() > 0u64 { draw_pic_row(s.pics[k], mut v, line, s.theme.background); return x + w.w.to_u64() }
+        if line == 0u64 && blocks[w.blk.to_u64()].picture is .Some(p) {
+            let label = "[picture] ${p.alt}"
+            v.span(label, .{ dim: true })
+            return x + std.text.str_width(label)
+        }
+        return x
+    }
+    let read = false
+    while at.i < words.len() && !words[at.i].picture && words[at.i].y < y + 0.5 {
+        let w = words[at.i]
+        let from = w.x.to_u64()
+        let gap = ""
+        while x < from { gap = "${gap} "; x = x + 1u64 }
+        let i = at.i
+        // The spaces inside a link belong to it, and so do the ones inside the sentence being read.
+        let inside = i > 0u64 && x > 0u64 && !words[i - 1u64].picture && words[i - 1u64].blk == w.blk && words[i - 1u64].y == w.y && !w.heading() && redwell.text.has(w.look & words[i - 1u64].look, redwell.text.LINK) && blocks[w.blk.to_u64()].link_at(w.bs) == blocks[w.blk.to_u64()].link_at(words[i - 1u64].bs)
+        let here = if marks.spoken is .Some(p) { p.sec.to_u64() == s.reader.sec && p.blk == w.blk && w.bs.to_u64() >= marks.sentence.0 && w.be.to_u64() <= marks.sentence.1 } else { false }
+        if inside && marks.chosen is .Some(c) && c.blk == w.blk && c.bs < w.bs && c.be > w.bs { v.span(gap, .{ background: ink(s.theme.primary) }) }
+        else if here && read { v.span(gap, .{ background: band }) }
+        else if inside { v.span(gap, .{ foreground: ink(s.theme.primary), underline: true }) }
+        else { v.span(gap) }
+        read = here
+        let txt = blocks[w.blk.to_u64()].text[w.bs.to_u64()..w.be.to_u64()]
+        let now = if marks.spoken is .Some(p) { here && p.bs < w.be && p.be > w.bs } else { false }
+        let on = if marks.chosen is .Some(c) { c.blk == w.blk && c.bs < w.be && c.be > w.bs } else { false }
+        let link = redwell.text.has(w.look, redwell.text.LINK)
+        let italic = redwell.text.has(w.look, redwell.text.ITALIC)
+        let bold = w.heading() || redwell.text.has(w.look, redwell.text.BOLD)
+        if now { v.span(txt, .{ background: ink(s.theme.highlight), foreground: ink(redwell.theme.on(s.theme.highlight)), bold: true, italic }) }
+        else if on { v.span(txt, .{ background: ink(s.theme.primary), foreground: ink(s.theme.primary_foreground), bold, italic }) }
+        else if here { v.span(txt, .{ background: band, foreground: ink(if w.heading() || link { s.theme.primary } else { s.theme.foreground }), bold, italic, underline: link }) }
+        else if w.heading() || link { v.span(txt, .{ foreground: ink(s.theme.primary), bold, italic, underline: link }) }
+        else { v.span(txt, .{ bold, italic }) }
+        x = from + w.w.to_u64()
+        at.i = at.i + 1u64
+    }
+    x
 }
 
 priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.audio.AudioSink } {
@@ -194,7 +251,7 @@ priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.a
 priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     v.text("Keys", .{ bold: true, foreground: ink(s.theme.primary) })
     v.text("")
-    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|v          back to where the voice is|c          contents|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
+    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
     for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
     v.text("t          next theme")
@@ -216,26 +273,28 @@ priv fn bar(pos: u64, total: u64, width: u64) -> str {
 }
 
 priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs { redwell.audio.AudioSink } {
-    let spec = page_spec(cols, rows, s.kitty.cell_h / s.kitty.cell_w)
+    let fit = fit_of(s, cols, rows)
     let muted = ink(s.theme.foreground_muted)
-    v.rich(tui.TextOptions { width: .Fill }) { mut v =>
-        v.span(s.book[0].item.title, .{ bold: true })
-        v.span("  ${s.book[0].item.author}", .{ foreground: muted })
+    if !s.full {
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            v.span(s.book[0].item.title, .{ bold: true })
+            v.span("  ${s.book[0].item.author}", .{ foreground: muted })
+        }
+        v.text("")
     }
-    v.text("")
     if s.toc {
-        draw_contents(s, mut v, spec.height.to_u64())
+        draw_contents(s, mut v, fit.spec.height.to_u64())
     } else if s.book[0].has_text() {
-        let _ = s.reader.fit(s.book[0], spec, 1u64, cells)
+        let _ = s.reader.fit(s.book[0], fit.spec, fit.step, cells)
         if !s.kitty.on { load_pics(mut s) }
-        draw_page(s, mut v, spec)
+        draw_page(s, mut v, fit)
     } else {
         v.text("This book has no text; listening only.", .{ foreground: muted })
     }
-    v.text("")
+    if !s.full { v.text("") }
     let pos = s.book[0].position_ms()
     let total = s.book[0].duration_ms()
-    if s.book[0].has_audio() {
+    if s.book[0].has_audio() && !s.full {
         let ci = s.book[0].chapter(pos)
         let name = if s.book[0].audio[0].chapters.len() > 0u64 { s.book[0].audio[0].chapters[ci].title.clone() } else { "" }
         v.text_untrusted("${if s.book[0].playing { "▶" } else { "⏸" }} ${redwell.session.clock(pos)} ${bar(pos, total, 30u64)} ${redwell.session.clock(total)}   ${name}", .{ foreground: ink(s.theme.primary) })
@@ -246,27 +305,34 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
     else if s.book[0].needs_sync() { status = "Linking narration to text: ${s.book[0].sync_percent()}%  " }
     if s.reader.narration(s.book[0]) is .Later { .. } { status = "${status}not narrated, enter skips ahead  " }
     if !s.book[0].follow && s.book[0].playing { status = "${status}v: back to the narration  " }
-    v.text("${status}space play  ←/→ page  c contents  ? all keys", .{ foreground: muted })
+    if s.full { v.text(status, .{ foreground: muted }); return }
+    v.text("${status}space play  ←/→ page  c contents  f full screen  ? all keys", .{ foreground: muted })
 }
 
-priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     s.frame = s.frame + 1u64
     if s.frame % 60u64 == 0u64 { 
         s.settings = redwell.settings.Settings.parse(redwell.settings.read_file(s.settings_path))
-        s.theme = s.settings.colors(s.theme_path)
+        s.theme = s.settings.colors(s.theme_path, s.mode.dark)
     }
+    if s.mode.poll() { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
     if s.book.len() > 0u64 { s.book[0].tick() }
     let cols = v.width()
     let rows = v.height()
     s.rows = rows.to_u64()
-    let side = if s.help || s.book.len() == 0u64 { 1u16 } else { side_margin(cols) }
+    let side = if s.help || s.book.len() == 0u64 { 1u16 } else { fit_of(s, cols, rows).side }
     v.col(tui.Box { padding: .{ left: side.to_u8(), right: 1, top: 1, bottom: 1 }, width: .Fill, height: .Fill }) { mut v =>
         if s.help { draw_help(s, mut v) } else if s.book.len() > 0u64 { draw_book(mut s, mut v, cols, rows) } else { draw_library(s, mut v, rows) }
     }
     show_pictures(mut s, cols, rows, v.now_ns)
 }
 
-priv fn hit(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+priv fn hit(ev: terminal.Event, code: u32) -> bool {
+    if tui.matches_chord(tui.chord(code, 0), ev) { return true }
+    // Some terminals say Shift was held for signs that need it, such as "?".
+    let sign = code > ' ' && code < '0' || code > '9' && code < 'A' || code > 'Z' && code < 'a'
+    sign && tui.matches_chord(tui.chord(code, terminal.MOD_SHIFT), ev)
+}
 
 priv fn page_rows(s: App) -> i64 { if s.rows > 12u64 { (s.rows - 8u64).to_i64() } else { 4i64 } }
 
@@ -293,7 +359,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, 't') || hit(ev, 'h') {
         s.settings.cycle(if hit(ev, 't') { redwell.settings.Field.Theme } else { .Highlight })
         let _ = s.settings.save(s.settings_path)
-        s.theme = s.settings.colors(s.theme_path)
+        s.theme = s.settings.colors(s.theme_path, s.mode.dark)
         s.pics.clear()
         return .Redraw
     }
@@ -329,6 +395,8 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
         if hit(ev, terminal.KEY_BACKSPACE) { let _ = s.book[0].go_back(); return .Redraw }
         if hit(ev, terminal.KEY_ENTER) && s.reader.chosen(s.book[0]) is .Some(l) { s.reader.link = .None; s.book[0].follow_link(l.href); return .Redraw }
     }
+    if hit(ev, 'f') { s.full = !s.full; return .Redraw }
+    if s.full && hit(ev, terminal.KEY_ESCAPE) { s.full = false; return .Redraw }
     if hit(ev, terminal.KEY_ENTER) { if s.book[0].has_text() { s.reader.listen_here(mut s.book[0]) }; return .Redraw }
     if hit(ev, 'l') || hit(ev, terminal.KEY_ESCAPE) { close_book(mut s); arrange(mut s); return .Redraw }
     if hit(ev, ' ') { let on = !s.book[0].playing; s.book[0].set_playing(on); return .Redraw }
@@ -342,24 +410,25 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     .None
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, redwell.audio.AudioSink } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, redwell.audio.AudioSink } {
     let begin = redwell.library.start(args)
     for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
     if begin.unknown.len() > 0u64 { return 2u8 }
     let theme_path = redwell.theme.file_path()
     let settings_path = redwell.settings.file_path()
     let settings = redwell.settings.Settings.parse(redwell.settings.read_file(settings_path))
-    let theme = settings.colors(theme_path)
+    let mode = redwell.theme.Mode.open()
+    let theme = settings.colors(theme_path, mode.dark)
     let state = App {
         items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
-        reader: redwell.session.Reader.new(), settings, settings_path, theme, theme_path, frame: 0u64
-        help: false, toc: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
+        reader: redwell.session.Reader.new(), settings, settings_path, theme, mode, theme_path, frame: 0u64
+        help: false, toc: false, full: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
     }
     arrange(mut state)
     if begin.open is .Some(i) { open_book(mut state, i) }
     let config = tui.RunConfig { title: "Red Well", tick_ms: 30u64 }
-    let mode = if state.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-    let rt = tui.Runtime.new<Msg>(80, 24, mode, terminal.caps_from_env(), config)
+    let shade = if state.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let rt = tui.Runtime.new<Msg>(80, 24, shade, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)

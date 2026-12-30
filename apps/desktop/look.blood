@@ -1,0 +1,35 @@
+/// Sizes and surfaces shared by everything around the book.
+namespace redwell.desktop
+
+/// Captions, authors, times.
+const T_SMALL: f32 = 10.5
+/// Buttons, lists, titles under covers.
+const T_TEXT: f32 = 11.5
+/// Names of groups, and what a panel is about.
+const T_LEAD: f32 = 13.0
+/// The one large line on a screen.
+const T_TITLE: f32 = 20.0
+
+/// What lies behind the pages: darker than paper, whichever way round the theme is.
+fn desk(t: redwell.theme.Theme) -> u32 { redwell.theme.mix(t.background, 0u32, if t.dark { 30u32 } else { 6u32 }) }
+
+/// A trace of the text color, for resting and hovered controls on any surface.
+fn tint(s: App, alpha: f32) -> ui.Color { rgb(s.theme.foreground).with_alpha(alpha) }
+
+/// Something that floats over the window: a hairline edge and a soft shadow, no frame.
+fn floating(s: App, mut v: ui.View<Msg>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(s.theme.surface_raised)), radius: 10.0, pad, clip_children: true, overlay: true
+        border_w: 1.0, border: .Some(tint(s, if s.theme.dark { 0.1 } else { 0.08 }))
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.2 }
+    })
+}
+
+/// Everything outside a panel: a click there puts the panel away, and scrolling stays off what is
+/// under it.
+fn outside(mut v: ui.View<Msg>, move close: Msg) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true })
+    v.row("outside", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut v => v.space() }
+    v.on_click(move close)
+    v.describe_click_label("Close the panel")
+}

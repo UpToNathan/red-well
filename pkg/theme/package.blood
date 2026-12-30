@@ -3,5 +3,5 @@
 Package {
     name: "redwell.theme"
     src: "."
-    caps: [.Fs, .Env]
+    caps: [.Fs, .Env, .Net]
 }

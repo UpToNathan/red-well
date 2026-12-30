@@ -18,23 +18,14 @@ pub struct Theme {
     pub shelf: u32
 }
 
-/// Which colors to read with. `System` is the theme file (or `Paper` when there is none).
+/// Light or dark, or whichever the desktop is in. Where the colors of each come from is up to the
+/// theme file.
 @derive(Copy, Eq, Show)
-pub enum Choice { System, Paper, Sepia, Night }
+pub enum Choice { System, Light, Dark }
 
-pub fn Choice.label(c: Choice) -> str {
-    match c { .System => "System", .Paper => "Paper", .Sepia => "Sepia", .Night => "Night" }
-}
+pub fn Choice.parse(s: str) -> Choice { if s == "Light" { .Light } else if s == "Dark" { .Dark } else { .System } }
 
-pub fn Choice.next(c: Choice) -> Choice {
-    match c { .System => .Paper, .Paper => .Sepia, .Sepia => .Night, .Night => .System }
-}
-
-pub fn Choice.parse(s: str) -> Choice {
-    if s == "Paper" { .Paper } else if s == "Sepia" { .Sepia } else if s == "Night" { .Night } else { .System }
-}
-
-pub fn paper() -> Theme {
+pub fn light() -> Theme {
     Theme {
         dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
         border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
@@ -42,15 +33,7 @@ pub fn paper() -> Theme {
     }
 }
 
-pub fn sepia() -> Theme {
-    Theme {
-        dark: false, background: 0xf4ead5u32, surface: 0xeadfc6u32, surface_raised: 0xfaf3e3u32,
-        border: 0xd3c5a6u32, foreground: 0x4a3b28u32, foreground_muted: 0x8a7757u32,
-        primary: 0x9c4a1au32, primary_foreground: 0xfff8eau32, highlight: 0xe0a340u32, shelf: 0xa06f41u32
-    }
-}
-
-pub fn night() -> Theme {
+pub fn dark() -> Theme {
     Theme {
         dark: true, background: 0x15151au32, surface: 0x1e1e25u32, surface_raised: 0x292932u32,
         border: 0x34343fu32, foreground: 0xd3d1cbu32, foreground_muted: 0x85838au32,
@@ -103,6 +86,9 @@ pub fn luma(c: u32) -> u32 {
     (((c >> 16u32) & 255u32) * 54u32 + ((c >> 8u32) & 255u32) * 183u32 + (c & 255u32) * 19u32) / 256u32
 }
 
+/// Black or white, whichever reads better on `c`.
+pub fn on(c: u32) -> u32 { if luma(c) > 118u32 { 0x15151au32 } else { 0xfbfaf7u32 } }
+
 /// `a` with `percent` of `b` mixed in.
 pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
     let out = 0u32
@@ -113,17 +99,37 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
     out
 }
 
-/// Parses a theme file. Only `background` and `foreground` are required; anything missing is
-/// taken from the closest built-in theme.
-pub fn Theme.parse(text: str) -> Option<Theme> {
+/// The object called `name` in `text`.
+priv fn object(text: str, name: str) -> Option<str> {
+    let .Some(at) = (try text.find("\"${name}\"")).ok() else { return .None }
+    let i = at + name.len() + 2u64
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == ':' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') { i = i + 1u64 }
+    if i >= text.len() || text.byte(i) != '{' { return .None }
+    let from = i
+    while i < text.len() && text.byte(i) != '}' { i = i + 1u64 }
+    .Some(text[from..i].clone())
+}
+
+/// The part of a theme file for light or dark, or the whole file when it has no parts.
+priv fn side(text: str, dark: bool) -> Option<str> {
+    let light_part = object(text, "light")
+    let dark_part = object(text, "dark")
+    if light_part.is_none() && dark_part.is_none() { return .Some(text.clone()) }
+    if dark { dark_part } else { light_part }
+}
+
+/// The light or dark colors in a theme file; `None` when it has none for that side. Only
+/// `background` and `foreground` are required; anything missing is taken from the built-in theme.
+pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
+    let .Some(text) = side(file, want_dark) else { return .None }
     let .Some(bg) = color(text, "background") else { return .None }
     let .Some(fg) = color(text, "foreground") else { return .None }
-    let dark = luma(bg) < luma(fg)
-    let d = if dark { night() } else { paper() }
+    if (luma(bg) < luma(fg)) != want_dark { return .None }
+    let d = built_in(want_dark)
     let primary = color(text, "primary") ?? d.primary
     let raised = color(text, "surface_raised") ?? d.surface_raised
     .Some(Theme {
-        dark, background: bg, foreground: fg, primary
+        dark: want_dark, background: bg, foreground: fg, primary
         surface: color(text, "surface") ?? d.surface
         surface_raised: raised
         border: color(text, "border") ?? d.border
@@ -131,7 +137,7 @@ pub fn Theme.parse(text: str) -> Option<Theme> {
         primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
         highlight: color(text, "highlight") ?? primary
         // Without its own color the shelf is painted to match the theme.
-        shelf: color(text, "shelf") ?? mix(raised, fg, if dark { 14u32 } else { 22u32 })
+        shelf: color(text, "shelf") ?? mix(raised, fg, if want_dark { 14u32 } else { 22u32 })
     })
 }
 
@@ -143,31 +149,39 @@ pub fn file_path() -> str needs { std.sys.Env } {
     }
 }
 
-/// The colors for `choice`. Re-reads the theme file each time, so callers can poll it.
-pub fn load(choice: Choice, path: str) -> Theme needs { std.sys.Fs } {
-    match choice {
-        .Paper => paper()
-        .Sepia => sepia()
-        .Night => night()
-        .System => {
-            let text: Option<str> = try { std.sys.Fs.read_text(path)? }
-            match text {
-                .Some(t) => { Theme.parse(t) ?? paper() }
-                .None => paper()
-            }
-        }
+pub fn built_in(want_dark: bool) -> Theme { if want_dark { dark() } else { light() } }
+
+/// The colors for `choice` while the desktop is dark or not. Re-reads the theme file each time, so
+/// callers can poll it.
+pub fn load(choice: Choice, path: str, desktop_dark: bool) -> Theme needs { std.sys.Fs } {
+    let want = match choice { .System => desktop_dark, .Light => false, .Dark => true }
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    match text {
+        .Some(t) => Theme.parse(t, want) ?? built_in(want)
+        .None => built_in(want)
     }
 }
 
-test "theme file: required keys, fallbacks, dark detection" {
-    let t = Theme.parse("{\"colors\": {\"background\": \"#101010\", \"foreground\":\"#EEeeee\", \"primary\": \"#ff0000\"}}")
+test "theme file: required keys, fallbacks, one side only" {
+    let file = "{\"colors\": {\"background\": \"#101010\", \"foreground\":\"#EEeeee\", \"primary\": \"#ff0000\"}}"
+    let t = Theme.parse(file, true)
     assert t is .Some(_)
-    let v = t ?? paper()
+    let v = t ?? light()
     assert v.dark
     assert v.foreground == 0xeeeeeeu32
     assert v.highlight == 0xff0000u32
-    assert v.border == night().border
-    assert v.shelf == mix(night().surface_raised, 0xeeeeeeu32, 14u32)
+    assert v.border == dark().border
+    assert v.shelf == mix(dark().surface_raised, 0xeeeeeeu32, 14u32)
     assert mix(0x000000u32, 0xffffffu32, 50u32) == 0x7f7f7fu32
-    assert Theme.parse("{}") is .None
+    assert Theme.parse(file, false) is .None
+    assert Theme.parse("{}", true) is .None
+    assert Theme.parse("{\"kind\": \"dark\", \"background\": \"#101010\", \"foreground\": \"#eeeeee\"}", true) is .Some(_)
+}
+
+test "theme file: a light and a dark side" {
+    let file = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}, \"dark\": {\"background\": \"#101010\", \"foreground\": \"#eeeeee\"}}"
+    assert (Theme.parse(file, false) ?? dark()).background == 0xfafafau32
+    assert (Theme.parse(file, true) ?? light()).background == 0x101010u32
+    let half = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}}"
+    assert Theme.parse(half, true) is .None
 }

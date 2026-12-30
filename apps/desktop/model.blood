@@ -123,6 +123,8 @@ struct App {
     loaded_ui: str
     loaded_scale: u32
     theme: redwell.theme.Theme
+    /// The desktop's light or dark mode, for the System theme.
+    mode: redwell.theme.Mode
     theme_path: str
     /// The theme's own highlight, before the setting replaces it.
     own_highlight: u32
@@ -147,8 +149,8 @@ struct App {
 fn apply_settings(mut s: App) needs { std.sys.Fs } {
     // The window scales everything by the interface size; the book text keeps its own.
     s.font_pt = s.settings.text_size.to_f32() * 100.0 / s.settings.interface_size.to_f32()
-    s.theme = s.settings.colors(s.theme_path)
-    s.own_highlight = redwell.theme.load(s.settings.theme(), s.theme_path).highlight
+    s.theme = s.settings.colors(s.theme_path, s.mode.dark)
+    s.own_highlight = redwell.theme.load(s.settings.theme(), s.theme_path, s.mode.dark).highlight
 }
 
 priv fn change_settings(mut s: App) needs { std.sys.Fs } {
@@ -310,7 +312,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
     }
 }
 
-fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
     if !(m is .Tick || m is .Frame || m is .LoadCover) { c.focus(ui.Id.none()) }
     if m is .Open(_) || m is .Page { s.keys = false }
@@ -351,6 +353,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.audio.Au
         }
         .Quit => { close_book(mut s); c.quit(); return }
         .Tick => {
+            if s.mode.poll() { apply_settings(mut s) }
             watch_files(mut s)
             if s.book.len() > 0u64 {
                 s.book[0].tick()

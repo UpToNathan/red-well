@@ -2,8 +2,8 @@
 Package {
     name: "redwell.settings"
     src: "."
-    caps: [.Fs, .Env]
+    caps: [.Fs, .Env, .Net]
     deps: [
-        Dep { name: "redwell.theme", caps: [.Fs, .Env] }
+        Dep { name: "redwell.theme", caps: [.Fs, .Env, .Net] }
     ]
 }

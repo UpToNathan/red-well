@@ -14,9 +14,9 @@ pub const MAX_SIZE: u32 = 40u32
 pub const DEFAULT_SIZE: u32 = 14u32
 pub const DEFAULT_FONT: str = "Bellona Serif"
 /// Everything but the book text, as a percentage.
-pub const MIN_INTERFACE: u32 = 75u32
-pub const MAX_INTERFACE: u32 = 160u32
-pub const DEFAULT_INTERFACE: u32 = 85u32
+pub const MIN_INTERFACE: u32 = 80u32
+pub const MAX_INTERFACE: u32 = 200u32
+pub const DEFAULT_INTERFACE: u32 = 100u32
 /// `interface_font` until the reader names one: the desktop's own.
 pub const SYSTEM_FONT: str = "system"
 
@@ -52,7 +52,7 @@ pub fn Field.label(f: Field) -> str {
 
 pub fn Field.names(f: Field) -> Vec<str> {
     let all = match f {
-        .Theme => "System Paper Sepia Night"
+        .Theme => "System Light Dark"
         .Highlight => "Theme Yellow Green Blue Pink Purple"
         .Pages => "Auto One Two"
         .PageTurn => "Curl Slide None"
@@ -131,10 +131,10 @@ pub fn Settings.turn(s: Settings) -> Turn {
 /// two well-shaped pages.
 pub fn Settings.pages(s: Settings, w: f32, spread: f32) -> u64 {
     match s.pick(.Pages) {
-        0u64 => if w >= spread && w >= 680.0 { 2u64 } else { 1u64 }
+        0u64 => if w >= spread && w >= 544.0 { 2u64 } else { 1u64 }
         1u64 => 1u64
         // Two very thin pages would hold a word or two per line.
-        _ => if w >= 680.0 { 2u64 } else { 1u64 }
+        _ => if w >= 544.0 { 2u64 } else { 1u64 }
     }
 }
 
@@ -163,8 +163,8 @@ pub fn highlight_choice(ix: u64, own: u32) -> u32 {
 }
 
 /// The colors to draw with: the chosen theme, with the chosen highlight.
-pub fn Settings.colors(s: Settings, theme_path: str) -> redwell.theme.Theme needs { std.sys.Fs } {
-    let t = redwell.theme.load(s.theme(), theme_path)
+pub fn Settings.colors(s: Settings, theme_path: str, desktop_dark: bool) -> redwell.theme.Theme needs { std.sys.Fs } {
+    let t = redwell.theme.load(s.theme(), theme_path, desktop_dark)
     t.highlight = s.custom_highlight ?? highlight_choice(s.pick(.Highlight), t.highlight)
     t
 }

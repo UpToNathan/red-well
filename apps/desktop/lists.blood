@@ -2,7 +2,10 @@
 namespace redwell.desktop
 
 /// Height of one line in a panel.
-const ROW_H: f32 = 34.0
+const ROW_H: f32 = 27.0
+/// Between a panel's edge and its lines.
+const PANEL_PAD: f32 = 6.0
+
 fn build_list(heights: Vec<f32>, view: f32) -> ui.VList {
     let hs = Vec.new<i64>()
     let heads = Vec.new<bool>()
@@ -27,7 +30,7 @@ fn show_at(mut l: ui.VList, top: f32, h: f32, view: f32) {
 
 fn show_row(mut l: ui.VList, row: u64, h: f32, view: f32) { show_at(mut l, row.to_f32() * h, h, view) }
 
-fn panel_h(s: App) -> f32 { std.num.max<f32>(s.h - BAR_TOP - bar_bottom(s) - 36.0, 140.0) }
+fn panel_h(s: App) -> f32 { std.num.max<f32>(s.h - BAR_TOP - bar_bottom(s) - 28.0, 112.0) }
 
 /// What the settings panel shows: over the library there is no book text to size and no font to pick.
 fn panel_fields(s: App) -> Vec<redwell.settings.Field> { redwell.settings.panel_fields(s.book.len() > 0u64) }
@@ -46,7 +49,7 @@ fn tune_row(s: App, i: u64) -> TuneRow {
 }
 
 fn tune_row_h(s: App, i: u64) -> f32 {
-    match tune_row(s, i) { .Size => 46.0, .Interface => 46.0, .Field(_) => 64.0, .Font(k) => if k == 0u64 { 54.0 } else { ROW_H } }
+    match tune_row(s, i) { .Size => 34.0, .Interface => 34.0, .Field(_) => 52.0, .Font(k) => if k == 0u64 { 44.0 } else { ROW_H } }
 }
 
 fn tune_top(s: App, i: u64) -> f32 {
@@ -56,7 +59,7 @@ fn tune_top(s: App, i: u64) -> f32 {
     y
 }
 
-fn tune_h(s: App) -> f32 { std.num.max<f32>(std.num.min<f32>(s.h - BAR_TOP - 50.0, tune_top(s, tune_rows(s))), 140.0) }
+fn tune_h(s: App) -> f32 { std.num.max<f32>(std.num.min<f32>(s.h - BAR_TOP - 40.0, tune_top(s, tune_rows(s))), 112.0) }
 
 fn tune_list(s: App) -> ui.VList {
     let hs = Vec.new<f32>()

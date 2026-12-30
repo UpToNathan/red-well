@@ -11,18 +11,18 @@ const FACE_SAMPLE: u8 = 20u8
 const FACE_UI: u8 = 40u8
 const FACE_UI_MEDIUM: u8 = 41u8
 const FACE_UI_STRONG: u8 = 42u8
-const BAR_TOP: f32 = 46.0
+const BAR_TOP: f32 = 40.0
 /// Width over height of a page, like a printed novel, while the window allows it.
 const PAGE_SHAPE: f32 = 0.74
 /// The narrowest a page may get for its height, for tall windows.
 const SLIM_SHAPE: f32 = 0.66
 /// Below this width the player stacks: buttons, then the scrubber across the whole window.
-const NARROW: f32 = 760.0
+const NARROW: f32 = 610.0
 
 fn narrow(s: App) -> bool { s.w < NARROW }
 
 /// Height of the player under the pages.
-fn bar_bottom(s: App) -> f32 { if narrow(s) && s.book.len() > 0u64 && s.book[0].has_audio() { 128.0 } else { 78.0 } }
+fn bar_bottom(s: App) -> f32 { if narrow(s) && s.book.len() > 0u64 && s.book[0].has_audio() { 100.0 } else { 64.0 } }
 
 /// How tall a book face is at its current size.
 @derive(Copy)
@@ -43,20 +43,20 @@ struct Geometry {
 }
 
 fn geometry(s: App) -> Geometry {
-    let room_h = std.num.max<f32>(std.f32.floor(s.h - BAR_TOP - bar_bottom(s) - 16.0), 200.0)
+    let room_h = std.num.max<f32>(std.f32.floor(s.h - BAR_TOP - bar_bottom(s) - 10.0), 160.0)
     // A line needs about forty letters, so in a short window the page gets squarer, not narrower.
     let shaped = std.num.max<f32>(room_h * PAGE_SHAPE, s.font_pt * 21.0)
-    let step = s.settings.pages(s.w, shaped * 1.9 + 72.0)
-    let max_w = if step == 2u64 { (s.w - 72.0) * 0.5 } else { s.w - 48.0 }
+    let step = s.settings.pages(s.w, shaped * 1.9 + 58.0)
+    let max_w = if step == 2u64 { (s.w - 58.0) * 0.5 } else { s.w - 38.0 }
     let page_w = std.f32.floor(std.num.min<f32>(max_w, shaped))
-    let page_h = std.num.min<f32>(room_h, std.f32.floor(std.num.max<f32>(page_w, 260.0) / SLIM_SHAPE))
+    let page_h = std.num.min<f32>(room_h, std.f32.floor(std.num.max<f32>(page_w, 208.0) / SLIM_SHAPE))
     // The page keeps its shape however small the text; the margins grow when lines would get too long.
     let ratio = s.settings.margin_ratio()
     let longest = s.font_pt * (50.0 - ratio * 100.0)
-    let pad = std.num.max<f32>(std.num.max<f32>(page_w * ratio, 24.0), (page_w - longest) * 0.5)
+    let pad = std.num.max<f32>(std.num.max<f32>(page_w * ratio, 20.0), (page_w - longest) * 0.5)
     Geometry {
-        page_w: std.num.max<f32>(page_w, 260.0), page_h, top: BAR_TOP + std.f32.floor((room_h - page_h) * 0.5)
-        pad_x: std.f32.floor(pad), pad_top: std.f32.round(std.num.min<f32>(page_h * 0.075, 46.0)), pad_bottom: 44.0, step
+        page_w: std.num.max<f32>(page_w, 208.0), page_h, top: BAR_TOP + std.f32.floor((room_h - page_h) * 0.5)
+        pad_x: std.f32.floor(pad), pad_top: std.f32.round(std.num.min<f32>(page_h * 0.075, 40.0)), pad_bottom: 38.0, step
     }
 }
 
@@ -97,13 +97,14 @@ priv fn baseline_of(s: App, w: redwell.layout.Word) -> f32 {
     w.y + (w.h - t.natural) * 0.5 + t.ascent
 }
 
-/// Top and height of the highlight behind a word: from just over its capitals to just under its
+/// Top and height of the highlight behind a word: as far over its tall letters (b, h, l) as under its
 /// tails, whatever room the font leaves around them, and never into the next line's band.
 priv fn band_of(s: App, w: redwell.layout.Word) -> (f32, f32) {
     let t = tall_of(s, w.look & redwell.text.HEADING)
     let baseline = baseline_of(s, w)
-    let tall = std.num.min<f32>(t.cap * 1.38 + s.font_pt * 0.36, w.h - 1.0)
-    (baseline - t.cap * 0.31 - tall * 0.5, tall)
+    // In book faces tall letters rise 1.07 of a capital and tails hang 0.29.
+    let tall = std.num.min<f32>(t.cap * 1.36 + s.font_pt * 0.36, w.h - 1.0)
+    (baseline - t.cap * 0.39 - tall * 0.5, tall)
 }
 
 /// A band of color behind bytes `bs..be` of a block, in one piece on each line.
@@ -181,8 +182,8 @@ priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.P
         let _ = v.paint_text(txt[w.bs.to_u64()..w.be.to_u64()], ui.PaintText { at, color: if is_link { link } else { ink }, font })
     }
     let _ = v.paint_text("${number + 1u64}", ui.PaintText {
-        at: ui.Rect.new(dx, g.page_h - 34.0, g.page_w, 18.0), color: rgb(s.theme.foreground_muted)
-        font: ui.Font.aligned(12.0, FACE_UI, .Center)
+        at: ui.Rect.new(dx, g.page_h - 28.0, g.page_w, 15.0), color: rgb(s.theme.foreground_muted)
+        font: ui.Font.aligned(T_SMALL, FACE_UI, .Center)
     })
 }
 
@@ -215,8 +216,8 @@ priv fn shade(mut v: ui.View<Msg>, key: str, g: Geometry, x: f32, w: f32, from: 
 
 priv fn gutter(mut v: ui.View<Msg>, g: Geometry) {
     if g.step == 2u64 {
-        shade(mut v, "gl", g, g.page_w - 34.0, 34.0, 0.0, 0.11)
-        shade(mut v, "gr", g, g.page_w, 34.0, 0.11, 0.0)
+        shade(mut v, "gl", g, g.page_w - 28.0, 28.0, 0.0, 0.09)
+        shade(mut v, "gr", g, g.page_w, 28.0, 0.09, 0.0)
     }
 }
 
@@ -269,7 +270,7 @@ priv fn draw_slide(s: App, mut v: ui.View<Msg>, g: Geometry, t: Turning, spoken:
 fn draw_pages(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     let g = geometry(s)
     let w = g.page_w * g.step.to_f32()
-    let desk = v.style(ui.Style { shadow_blur: 26.0, shadow_dy: 6.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.2 }, bg: .Some(rgb(s.theme.background)) })
+    let desk = v.style(ui.Style { shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.16 }, bg: .Some(rgb(s.theme.background)) })
     v.stack("book", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h }, style: desk }) { mut v =>
         let spoken = s.book[0].spoken()
         if s.turning.len() > 0u64 {

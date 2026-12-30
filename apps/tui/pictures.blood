@@ -92,9 +92,7 @@ fn show_pictures(mut s: App, cols: u16, rows: u16, now: u64) needs { std.sys.Std
     let page = !s.help && !s.toc && s.book.len() > 0u64 && s.book[0].has_text() && s.reader.page < s.reader.pages.len()
     let want = ""
     if page {
-        for w in s.reader.pages[s.reader.page].words {
-            if w.picture { want = "${want}${s.open} ${s.reader.sec} ${w.blk} ${w.x} ${w.y} ${w.w} ${w.h} ${cols} ${rows} ${s.theme.background};" }
-        }
+        for x in shown_pictures(s) { let w = x.0; want = "${want}${s.open} ${s.reader.sec} ${w.blk} ${x.1} ${w.x} ${w.y} ${w.w} ${w.h} ${cols} ${rows} ${s.full} ${s.theme.background};" }
     }
     if want != s.kitty.want {
         s.kitty.want = want
@@ -103,8 +101,9 @@ fn show_pictures(mut s: App, cols: u16, rows: u16, now: u64) needs { std.sys.Std
         return
     }
     if want.is_empty() || s.kitty.shown == want || now <= s.kitty.since { return }
-    for w in s.reader.pages[s.reader.page].words {
-        if !w.picture { continue }
+    let place = fit_of(s, cols, rows)
+    for shown in shown_pictures(s) {
+        let w = shown.0
         let .Some(p) = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].picture else { continue }
         let png: Option<Vec<u8>> = try {
             let full = image.decode(s.book[0].text[0].image(p.path), image.Caps.default())?
@@ -117,19 +116,30 @@ fn show_pictures(mut s: App, cols: u16, rows: u16, now: u64) needs { std.sys.Std
             image.png_encode(fit)?
         }
         if png is .Some(b) {
-            // The page starts under the title, inside its margins.
-            put_picture(b, FIRST_ID + s.kitty.count, w.x.to_u64() + 1u64 + side_margin(cols).to_u64(), w.y.to_u64() + 4u64, w.w.to_u64(), w.h.to_u64())
+            let left = place.side.to_u64() + shown.1 * (place.spec.width.to_u64() + place.gap)
+            put_picture(b, FIRST_ID + s.kitty.count, w.x.to_u64() + 1u64 + left, w.y.to_u64() + place.top, w.w.to_u64(), w.h.to_u64())
             s.kitty.count = s.kitty.count + 1u32
         }
     }
     s.kitty.shown = want
 }
 
+/// The pictures on the pages showing, each with which of those pages it is on.
+priv fn shown_pictures(s: App) -> Vec<(redwell.layout.Word, u64)> {
+    let out = Vec.new<(redwell.layout.Word, u64)>()
+    let k = 0u64
+    while k < s.reader.step && s.reader.page + k < s.reader.pages.len() {
+        for w in s.reader.pages[s.reader.page + k].words { if w.picture { out.push((w, k)) } }
+        k = k + 1u64
+    }
+    out
+}
+
 /// Makes the pictures of the page ready to draw as blocks.
 fn load_pics(mut s: App) {
     if s.reader.page >= s.reader.pages.len() { return }
-    for w in s.reader.pages[s.reader.page].words {
-        if !w.picture { continue }
+    for shown in shown_pictures(s) {
+        let w = shown.0
         let .Some(p) = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].picture else { continue }
         if pic_for(s, w) is .Some(_) { continue }
         if s.pics.len() >= 12u64 { s.pics.clear() }

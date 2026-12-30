@@ -9,7 +9,7 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "redwell.audio", allow_ffi: true }
-        Dep { name: "redwell.desktop", caps: [.Fs, .Env, .Process, .Stdio], allow_ffi: true }
-        Dep { name: "redwell.tui", caps: [.Fs, .Env, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "redwell.desktop", caps: [.Fs, .Env, .Process, .Stdio, .Net], allow_ffi: true }
+        Dep { name: "redwell.tui", caps: [.Fs, .Env, .Process, .Stdio, .Net], allow_ffi: true }
     ]
 }

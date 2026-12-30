@@ -43,18 +43,21 @@ fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
 }
 
 priv fn icon_button(s: App, mut v: ui.View<Msg>, key: str, label: str, g: Glyph, size: f32, move msg: Msg) {
-    let st = v.style(ui.Style { radius: size, hover_bg: .Some(rgb(s.theme.surface_raised)), pressed_bg: .Some(rgb(s.theme.border)) })
-    v.row(key, ui.Box { w: .Fixed { pt: size + 14.0 }, h: .Fixed { pt: size + 14.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let st = v.style(ui.Style { radius: size, hover_bg: .Some(tint(s, 0.07)), pressed_bg: .Some(tint(s, 0.14)) })
+    v.row(key, ui.Box { w: .Fixed { pt: size + 12.0 }, h: .Fixed { pt: size + 12.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         icon(mut v, "i", g, size, rgb(s.theme.foreground))
     }
     v.on_click(move msg)
     v.describe_click_label(label)
 }
 
-fn text_button(s: App, mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
+fn text_button(s: App, mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) { button_in(rgb(s.theme.foreground), mut v, key, label, size, move msg) }
+
+/// A button that is only its label, in `ink`.
+fn button_in(ink: ui.Color, mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
     let st = v.style(ui.Style {
-        radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(s.theme.surface_raised)), pressed_bg: .Some(rgb(s.theme.border))
-        color: .Some(rgb(s.theme.foreground)), font: ui.Font.aligned(size, FACE_UI_MEDIUM, .Center), pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink.with_alpha(0.09)), pressed_bg: .Some(ink.with_alpha(0.16))
+        color: .Some(ink), font: ui.Font.aligned(size, FACE_UI_MEDIUM, .Center), pad: ui.Insets.xy(8.0, 5.0)
     })
     v.button_styled(key, label, st, move msg)
 }
@@ -78,7 +81,9 @@ fn fit_text(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
 
 fn cover_art(s: App, mut v: ui.View<Msg>, i: u64, box_w: f32, box_h: f32) {
     let c = s.covers[i]
-    let shadow = ui.Style { radius: 5.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.42, clip_children: true }
+    // The hairline keeps a dark cover from melting into a dark wall.
+    let edge = ui.Color.from_rgb(if s.theme.dark || wooden(s) { 0xffffffu32 } else { 0u32 }, 0.1)
+    let shadow = ui.Style { radius: 3.0, shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: 0.45, border_w: 1.0, border: .Some(edge) }
     v.col("art", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, align: .Center, justify: .End }) { mut v =>
         if !c.image.is_none() && c.w > 0.0 {
             let k = std.num.min<f32>(box_w / c.w, box_h / c.h)
@@ -86,8 +91,8 @@ fn cover_art(s: App, mut v: ui.View<Msg>, i: u64, box_w: f32, box_h: f32) {
             v.image_styled("img", ui.Size { w: std.f32.floor(c.w * k), h: std.f32.floor(c.h * k) }, c.image, st)
         } else {
             // Still loading, or no cover at all: a quiet blank with the title once we know.
-            let st = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), border_w: 1.0, border: .Some(rgb(s.theme.border)), pad: ui.Insets.all(14.0), radius: 5.0 })
-            let title = v.style(ui.Style { color: .Some(rgb(s.theme.foreground_muted)), font: ui.Font.aligned(16.0, FACE_BOOK_BOLD, .Center) })
+            let st = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), border_w: 1.0, border: .Some(rgb(s.theme.border)), pad: ui.Insets.all(11.0), radius: 3.0 })
+            let title = v.style(ui.Style { color: .Some(rgb(s.theme.foreground_muted)), font: ui.Font.aligned(T_LEAD, FACE_BOOK_BOLD, .Center) })
             v.col("blank", ui.Box { w: .Fixed { pt: std.f32.floor(box_h * 0.7) }, h: .Fill, justify: .Center, style: st }) { mut v =>
                 if c.tried { v.text("t", s.items[i].title, title) } else { v.space() }
             }
@@ -104,57 +109,60 @@ fn on_wheel(mut v: ui.View<Msg>, list: Scrolled) {
 
 priv fn draw_top(s: App, mut v: ui.View<Msg>) {
     let b = s.book[0]
-    let title_font = ui.Font.aligned(14.0, FACE_UI_MEDIUM, .Center)
-    let st = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: title_font })
-    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: BAR_TOP }, align: .Center, gap: 4.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-        icon_button(s, mut v, "back", "Back to library", .Back, 20.0, .Back)
-        icon_button(s, mut v, "toc", "Contents", .List, 20.0, .Contents)
+    let title_font = ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center)
+    let st = v.style(ui.Style { color: .Some(rgb(s.theme.foreground_muted)), font: title_font })
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: BAR_TOP }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        icon_button(s, mut v, "back", "Back to library", .Back, 16.0, .Back)
+        icon_button(s, mut v, "toc", "Contents", .List, 16.0, .Contents)
         v.space()
-        v.text("title", fit_text(mut v, b.item.title, title_font, std.num.max<f32>(s.w - 320.0, 120.0)), st)
+        v.text("title", fit_text(mut v, b.item.title, title_font, std.num.max<f32>(s.w - 250.0, 100.0)), st)
         v.space()
-        text_button(s, mut v, "keys", "?", 15.0, .Help)
-        text_button(s, mut v, "tune", "Aa", 16.0, .Settings)
+        text_button(s, mut v, "keys", "?", T_LEAD, .Help)
+        text_button(s, mut v, "tune", "Aa", T_LEAD, .Settings)
     }
 }
 
 priv fn scrubber(s: App, mut v: ui.View<Msg>, width: f32, at: f32) {
-    let track = v.style(ui.Style { bg: .Some(rgb(s.theme.border)), radius: 2.0 })
-    let fill = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 2.0 })
-    let knob = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 7.0 })
+    let track = v.style(ui.Style { bg: .Some(tint(s, 0.14)), radius: 1.5 })
+    let fill = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 1.5 })
+    let knob = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 5.0 })
     let x = std.f32.floor(width * at)
-    v.stack("scrub", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 20.0 } }) { mut v =>
-        v.col("t", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track }) }
-        v.col("f", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: std.num.max<f32>(x, 1.0) }, h: .Fixed { pt: 4.0 }, style: fill }) }
-        v.col("k", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.min<f32>(std.num.max<f32>(x - 7.0, 0.0), width - 14.0) } }) { mut v =>
-            v.rect("r", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob })
+    v.stack("scrub", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 16.0 } }) { mut v =>
+        v.col("t", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track }) }
+        v.col("f", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: std.num.max<f32>(x, 1.0) }, h: .Fixed { pt: 3.0 }, style: fill }) }
+        v.col("k", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.min<f32>(std.num.max<f32>(x - 5.0, 0.0), width - 10.0) } }) { mut v =>
+            v.rect("r", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: knob })
         }
     }
     v.describe_label("Position")
     v.on_drag({ e => .Some(Msg.ScrubTo { at: e.ratio_x(), done: e.kind is .End || e.kind is .Cancel }) })
 }
 
+/// Width of the row of playing buttons.
+const TRANSPORT_W: f32 = 160.0
+
 /// Previous, back, play, forward, next.
 priv fn draw_transport(s: App, mut v: ui.View<Msg>) {
     let b = s.book[0]
-    let play = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), hover_bg: .Some(rgb(s.theme.primary).with_alpha(0.88)), radius: 24.0 })
+    let play = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), hover_bg: .Some(rgb(s.theme.primary).with_alpha(0.88)), radius: 19.0 })
     v.row("keys", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-        icon_button(s, mut v, "prev", "Previous chapter", .Prev, 18.0, .Chapter(-1i64))
-        icon_button(s, mut v, "b15", "Back 15 seconds", .Back15, 22.0, .Skip(-15000i64))
-        v.row("play", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: play }) { mut v =>
-            icon(mut v, "i", if b.playing { .Pause } else { .Play }, 24.0, rgb(s.theme.primary_foreground))
+        icon_button(s, mut v, "prev", "Previous chapter", .Prev, 15.0, .Chapter(-1i64))
+        icon_button(s, mut v, "b15", "Back 15 seconds", .Back15, 18.0, .Skip(-15000i64))
+        v.row("play", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: play }) { mut v =>
+            icon(mut v, "i", if b.playing { .Pause } else { .Play }, 19.0, rgb(s.theme.primary_foreground))
         }
         v.on_click(.PlayPause)
         v.describe_click_label(if b.playing { "Pause" } else { "Play" })
-        icon_button(s, mut v, "f15", "Forward 15 seconds", .Forward15, 22.0, .Skip(15000i64))
-        icon_button(s, mut v, "next", "Next chapter", .Next, 18.0, .Chapter(1i64))
+        icon_button(s, mut v, "f15", "Forward 15 seconds", .Forward15, 18.0, .Skip(15000i64))
+        icon_button(s, mut v, "next", "Next chapter", .Next, 15.0, .Chapter(1i64))
     }
 }
 
 priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     let b = s.book[0]
     let total = b.duration_ms()
-    let small = muted(s, mut v, 12.0, .Left)
-    let right = muted(s, mut v, 12.0, .Right)
+    let small = muted(s, mut v, T_SMALL, .Left)
+    let right = muted(s, mut v, T_SMALL, .Right)
     if !b.has_audio() {
         v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, justify: .Center }) { mut v =>
             v.text("pct", "${(b.text_fraction() * 100.0).to_u64()}% read", small)
@@ -165,26 +173,25 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
     let at = if total == 0u64 { 0.0 } else { (pos.to_f64() / total.to_f64()).to_f32() }
     let ci = b.chapter(pos)
     let chapter = if b.audio[0].chapters.len() > 0u64 { b.audio[0].chapters[ci].title.clone() } else { "" }
-    let bg = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)) })
-    let side = 230.0f32
+    let side = 184.0f32
     let status = if !b.error.is_empty() { b.error.clone() }
         else if !b.note.is_empty() { b.note.clone() }
         else if b.needs_sync() { if b.sync_paused { "Linking paused at ${b.sync_percent()}%" } else { "Linking voice to text: ${b.sync_percent()}%" } }
         else { "" }
     let lost = !b.follow && b.playing && b.map.len() > 0u64
     if narrow(s) {
-        let width = std.num.max<f32>(s.w - 36.0, 140.0)
+        let width = std.num.max<f32>(s.w - 28.0, 112.0)
         let mid = if status.is_empty() { chapter } else { status }
-        let centre = muted(s, mut v, 12.0, .Center)
-        v.col("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.xy(18.0, 0.0), style: bg }) { mut v =>
+        let centre = muted(s, mut v, T_SMALL, .Center)
+        v.col("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
             draw_transport(s, mut v)
             v.col("line", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
                 scrubber(s, mut v, width, at)
                 v.row("times", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("pos", redwell.session.clock(pos), small)
                     v.space()
-                    if lost { text_button(s, mut v, "voice", "Back to the voice", 12.0, .Voice) }
-                    else { v.text("ch", fit_text(mut v, mid, ui.Font.sized(12.0, FACE_UI), width - 150.0), centre) }
+                    if lost { text_button(s, mut v, "voice", "Back to the voice", T_SMALL, .Voice) }
+                    else { v.text("ch", fit_text(mut v, mid, ui.Font.sized(T_SMALL, FACE_UI), width - 120.0), centre) }
                     v.space()
                     v.text("left", "−${redwell.session.clock(total - std.num.min(pos, total))}", right)
                 }
@@ -192,9 +199,9 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
         }
         return
     }
-    v.row("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, gap: 18.0, pad: ui.Insets.xy(22.0, 0.0), style: bg }) { mut v =>
+    v.row("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, gap: 16.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
         draw_transport(s, mut v)
-        let width = std.num.max<f32>(s.w - 44.0 - 226.0 - 36.0 - side, 140.0)
+        let width = std.num.max<f32>(s.w - 36.0 - TRANSPORT_W - 32.0 - side, 112.0)
         v.col("line", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
             scrubber(s, mut v, width, at)
             v.row("times", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -203,11 +210,11 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
                 v.text("left", "−${redwell.session.clock(total - std.num.min(pos, total))}", right)
             }
         }
-        v.col("side", ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 3.0 }) { mut v =>
-            let ink = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(13.0, FACE_UI_MEDIUM) })
-            v.text("ch", fit_text(mut v, chapter, ui.Font.sized(13.0, FACE_UI_MEDIUM), side), ink)
-            if lost { text_button(s, mut v, "voice", "Back to the voice", 12.0, .Voice) }
-            else if !status.is_empty() { v.text("st", fit_text(mut v, status, ui.Font.sized(12.0, FACE_UI), side), small) }
+        v.col("side", ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 2.0 }) { mut v =>
+            let ink = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_TEXT, FACE_UI_MEDIUM) })
+            v.text("ch", fit_text(mut v, chapter, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), side), ink)
+            if lost { text_button(s, mut v, "voice", "Back to the voice", T_SMALL, .Voice) }
+            else if !status.is_empty() { v.text("st", fit_text(mut v, status, ui.Font.sized(T_SMALL, FACE_UI), side), small) }
         }
     }
 }
@@ -215,24 +222,25 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
 /// Style of a line in a panel: `here` is where the book is, `on` where the keyboard is.
 priv fn line_style(s: App, mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
     v.style(ui.Style {
-        radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(rgb(s.theme.surface_raised))
-        bg: .Some(if on { rgb(s.theme.surface_raised) } else { ui.Color.clear() }), border_w: 1.5
+        radius: 5.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(tint(s, 0.05))
+        bg: .Some(if on { tint(s, 0.05) } else { ui.Color.clear() }), border_w: 1.5
         border: .Some(if on { rgb(s.theme.primary) } else { ui.Color.clear() })
     })
 }
 
 priv fn draw_contents(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     let here = s.book[0].contents_here(s.entries)
-    let panel = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), shadow_blur: 30.0, shadow_alpha: 0.3, border_w: 1.0, border: .Some(rgb(s.theme.border)), radius: 12.0, pad: ui.Insets.all(8.0), clip_children: true, overlay: true })
+    let panel = floating(s, mut v, ui.Insets.all(PANEL_PAD))
     let rows = s.toc.shown()
-    v.col("cpos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: BAR_TOP } }) { mut v =>
-        v.col("contents", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fixed { pt: panel_h(s) + 16.0 }, style: panel }) { mut v =>
+    outside(mut v, .Contents)
+    v.col("cpos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: BAR_TOP } }) { mut v =>
+        v.col("contents", ui.Box { w: .Fixed { pt: 272.0 }, h: .Fixed { pt: panel_h(s) + PANEL_PAD * 2.0 }, style: panel }) { mut v =>
             v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: panel_h(s) } }, rows) { mut v =>
                 for i in rows.first..rows.end {
                     let title = s.entries[i].title
-                    let font = ui.Font.sized(14.0, if i == here { FACE_UI_STRONG } else { FACE_UI })
+                    let font = ui.Font.sized(T_TEXT, if i == here { FACE_UI_STRONG } else { FACE_UI })
                     let ink = v.style(ui.Style { color: .Some(rgb(if i == here { s.theme.primary } else { s.theme.foreground })), font })
-                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, align: .Center, style: line_style(s, mut v, s.keys && i == s.toc_pick) }) { mut v => v.text("t", fit_text(mut v, title, font, 300.0), ink) }
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, align: .Center, style: line_style(s, mut v, s.keys && i == s.toc_pick) }) { mut v => v.text("t", fit_text(mut v, title, font, 240.0), ink) }
                     v.on_click(.Entry(i))
                     v.describe_click_label(title)
                 }
@@ -242,32 +250,37 @@ priv fn draw_contents(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSi
     }
 }
 
-const PANEL_W: f32 = 316.0
+const PANEL_W: f32 = 256.0
 
-/// One row of choices sharing the panel's width; the current one is filled in.
+/// One setting: its name, and its choices side by side in a shared groove with the current one
+/// raised out of it. Colors are dots, the current one ringed.
 priv fn choices(s: App, mut v: ui.View<Msg>, field: redwell.settings.Field) {
     let names = field.names()
     let now = s.settings.pick(field)
-    let custom = field == redwell.settings.Field.Highlight && s.settings.custom_highlight is .Some(_)
-    let caption = muted(s, mut v, 12.0, .Left)
-    v.col(field.key(), ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+    let dots = field == redwell.settings.Field.Highlight
+    let custom = dots && s.settings.custom_highlight is .Some(_)
+    let caption = muted(s, mut v, T_SMALL, .Left)
+    let room = PANEL_W - PANEL_PAD * 2.0 - 19.0
+    let groove = v.style(if dots { ui.Style {} } else { ui.Style { bg: .Some(tint(s, 0.06)), radius: 7.0, pad: ui.Insets.all(2.0) } })
+    v.col(field.key(), ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("cap", if custom { "Highlight (from the settings file)" } else { field.label() }, caption)
-        v.row("opts", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-            let each = std.f32.floor((PANEL_W - 32.0 - 5.0 * (names.len() - 1u64).to_f32()) / names.len().to_f32())
+        v.row("opts", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: if dots { 8.0 } else { 0.0 }, style: groove }) { mut v =>
+            let each = std.f32.floor((room - 4.0) / names.len().to_f32())
             let i = 0u64
             for n in names {
                 let on = i == now && !custom
-                let edge = if on { s.theme.primary } else { s.theme.border }
-                if field == redwell.settings.Field.Highlight {
-                    let c = rgb(redwell.settings.highlight_choice(i, s.own_highlight))
-                    let st = v.style(ui.Style { radius: 8.0, bg: .Some(c), border_w: if on { 3.0 } else { 1.0 }, border: .Some(rgb(if on { s.theme.foreground } else { s.theme.border })) })
-                    v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 30.0 }, style: st }) { mut v => v.space() }
+                if dots {
+                    let ring = v.style(ui.Style { radius: 12.0, border_w: 1.5, border: .Some(if on { rgb(s.theme.foreground) } else { ui.Color.clear() }) })
+                    let dot = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(redwell.settings.highlight_choice(i, s.own_highlight))) })
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: dot })
+                    }
                 } else {
-                    let st = v.style(ui.Style {
-                        radius: 8.0, border_w: 1.0, border: .Some(rgb(edge)), bg: .Some(rgb(if on { s.theme.primary } else { s.theme.surface }))
-                    })
-                    let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.primary_foreground } else { s.theme.foreground })), font: ui.Font.aligned(13.0, FACE_UI_MEDIUM, .Center) })
-                    v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v => v.text("n", n, ink) }
+                    let st = v.style(if on {
+                        ui.Style { radius: 5.0, bg: .Some(if s.theme.dark { tint(s, 0.16) } else { rgb(s.theme.surface_raised) }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }
+                    } else { ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.05)) } })
+                    let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.foreground } else { s.theme.foreground_muted })), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center) })
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v => v.text("n", n, ink) }
                 }
                 v.on_click(Msg.Choose { field, ix: i })
                 v.describe_click_label("${field.label()}: ${n}")
@@ -279,14 +292,15 @@ priv fn choices(s: App, mut v: ui.View<Msg>, field: redwell.settings.Field) {
 
 /// How reading looks. Everything here is also in the settings file.
 priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), shadow_blur: 30.0, shadow_alpha: 0.3, border_w: 1.0, border: .Some(rgb(s.theme.border)), radius: 12.0, pad: ui.Insets.all(8.0), clip_children: true, overlay: true })
-    let caption = muted(s, mut v, 12.0, .Left)
-    let ink = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.aligned(15.0, FACE_UI_MEDIUM, .Center) })
+    let panel = floating(s, mut v, ui.Insets.all(PANEL_PAD))
+    let caption = muted(s, mut v, T_SMALL, .Left)
+    let ink = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center) })
     let fields = panel_fields(s)
     let rows = s.tune.shown()
-    v.row("spos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: 14.0, top: BAR_TOP } }) { mut v =>
+    outside(mut v, .Settings)
+    v.row("spos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: 10.0, top: BAR_TOP } }) { mut v =>
         v.space()
-        v.col("settings", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fixed { pt: tune_h(s) + 16.0 }, style: panel }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fixed { pt: tune_h(s) + PANEL_PAD * 2.0 }, style: panel }) { mut v =>
             v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: tune_h(s) } }, rows) { mut v =>
                 for i in rows.first..rows.end {
                     let on = s.keys && i == s.tune_pick
@@ -296,18 +310,18 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
                             v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: tall }, align: .Center, style: line_style(s, mut v, on) }) { mut v =>
                                 v.text("cap", "Text size", caption)
                                 v.space()
-                                text_button(s, mut v, "small", "A−", 13.0, .TextSize(-1i32))
+                                text_button(s, mut v, "small", "A−", T_SMALL, .TextSize(-1i32))
                                 v.text("n", "${s.settings.text_size}", ink)
-                                text_button(s, mut v, "large", "A+", 17.0, .TextSize(1i32))
+                                text_button(s, mut v, "large", "A+", T_LEAD, .TextSize(1i32))
                             }
                         }
                         .Interface => {
                             v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: tall }, align: .Center, style: line_style(s, mut v, on) }) { mut v =>
                                 v.text("cap", "Interface size", caption)
                                 v.space()
-                                text_button(s, mut v, "smaller", "−", 15.0, .InterfaceSize(-1i32))
+                                text_button(s, mut v, "smaller", "−", T_LEAD, .InterfaceSize(-1i32))
                                 v.text("n", "${s.settings.interface_size}%", ink)
-                                text_button(s, mut v, "larger", "+", 15.0, .InterfaceSize(1i32))
+                                text_button(s, mut v, "larger", "+", T_LEAD, .InterfaceSize(1i32))
                             }
                         }
                         .Field(k) => {
@@ -315,9 +329,9 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
                         }
                         .Font(k) => {
                             let name = s.families[k]
-                            let st = v.style(ui.Style { color: .Some(rgb(if name == s.settings.font { s.theme.primary } else { s.theme.foreground })), font: ui.Font.sized(16.0, FACE_SAMPLE + k.to_u8()) })
+                            let st = v.style(ui.Style { color: .Some(rgb(if name == s.settings.font { s.theme.primary } else { s.theme.foreground })), font: ui.Font.sized(T_LEAD, FACE_SAMPLE + k.to_u8()) })
                             v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: tall }, justify: .End }) { mut v =>
-                                if k == 0u64 { v.row("cap", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("c", "Font", caption) } }
+                                if k == 0u64 { v.row("cap", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("c", "Font", caption) } }
                                 v.row("f", ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, align: .Center, style: line_style(s, mut v, on) }) { mut v => v.text("n", name, st) }
                                 v.on_click(.Family(k))
                                 v.describe_click_label("Font: ${name}")
@@ -363,15 +377,23 @@ priv fn key_list(reading: bool) -> Vec<(str, str)> {
 }
 
 priv fn draw_help(s: App, mut v: ui.View<Msg>) {
-    let card = v.style(ui.Style { bg: .Some(rgb(s.theme.surface)), shadow_blur: 30.0, shadow_alpha: 0.3, border_w: 1.0, border: .Some(rgb(s.theme.border)), radius: 12.0, pad: ui.Insets.all(20.0), overlay: true })
-    let key = v.style(ui.Style { color: .Some(rgb(s.theme.primary)), font: ui.Font.sized(14.0, FACE_UI_STRONG) })
-    let what = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(14.0, FACE_UI) })
+    let card = floating(s, mut v, ui.Insets.all(18.0))
+    let cap = v.style(ui.Style { bg: .Some(tint(s, 0.06)), border_w: 1.0, border: .Some(tint(s, 0.12)), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0) })
+    let key = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_SMALL, FACE_UI_MEDIUM) })
+    let what = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_TEXT, FACE_UI) })
+    outside(mut v, .Help)
     v.col("hpos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 24.0, 420.0) }, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 20.0, 350.0) }, h: .Hug, gap: 6.0, style: card }) { mut v =>
             let i = 0u64
             for k in key_list(s.book.len() > 0u64) {
-                v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    v.row("k", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => v.text("t", k.0, key) }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.row("k", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0 }) { mut v =>
+                        let n = 0u64
+                        for part in k.0.split(" ") {
+                            v.row_ix(n, ui.Box { w: .Hug, h: .Hug, style: cap }) { mut v => v.text("t", part.clone(), key) }
+                            n = n + 1u64
+                        }
+                    }
                     v.text("w", k.1, what)
                 }
                 i = i + 1u64
@@ -384,12 +406,12 @@ priv fn draw_help(s: App, mut v: ui.View<Msg>) {
 
 priv fn draw_listening(s: App, mut v: ui.View<Msg>) {
     let b = s.book[0]
-    let big = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.aligned(24.0, FACE_BOOK_BOLD, .Center) })
-    let by = muted(s, mut v, 15.0, .Center)
-    let size = std.num.max<f32>(std.num.min<f32>(s.h - BAR_TOP - bar_bottom(s) - 130.0, 420.0), 120.0)
-    v.col("listen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+    let big = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.aligned(T_TITLE, FACE_BOOK_BOLD, .Center) })
+    let by = muted(s, mut v, T_LEAD, .Center)
+    let size = std.num.max<f32>(std.num.min<f32>(s.h - BAR_TOP - bar_bottom(s) - 104.0, 336.0), 96.0)
+    v.col("listen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 11.0 }) { mut v =>
         cover_art(s, mut v, s.open_ix, size, size)
-        v.text("t", fit_text(mut v, b.item.title, ui.Font.sized(24.0, FACE_BOOK_BOLD), s.w - 80.0), big)
+        v.text("t", fit_text(mut v, b.item.title, ui.Font.sized(T_TITLE, FACE_BOOK_BOLD), s.w - 64.0), big)
         v.text("a", b.item.author, by)
     }
 }
@@ -398,10 +420,10 @@ priv fn draw_listening(s: App, mut v: ui.View<Msg>) {
 priv fn draw_skip(s: App, mut v: ui.View<Msg>) {
     if s.turning.len() > 0u64 || s.front.len() > 0u64 || !(s.reader.narration(s.book[0]) is .Later { .. }) { return }
     let pill = v.style(ui.Style {
-        radius: 17.0, bg: .Some(rgb(s.theme.primary)), hover_bg: .Some(rgb(s.theme.primary).with_alpha(0.88))
-        color: .Some(rgb(s.theme.primary_foreground)), font: ui.Font.aligned(13.0, FACE_UI_MEDIUM, .Center), pad: ui.Insets.xy(16.0, 8.0), overlay: true
+        radius: 14.0, bg: .Some(rgb(s.theme.primary)), hover_bg: .Some(rgb(s.theme.primary).with_alpha(0.88))
+        color: .Some(rgb(s.theme.primary_foreground)), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center), pad: ui.Insets.xy(13.0, 7.0), overlay: true
     })
-    v.col("skip", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: bar_bottom(s) + 28.0 } }) { mut v =>
+    v.col("skip", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: bar_bottom(s) + 24.0 } }) { mut v =>
         v.button_styled("go", "This page isn’t read aloud. Skip to the narration", pill, .Listen)
     }
 }
@@ -464,7 +486,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
 
 fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     bind_keys(s, mut v)
-    let root = v.style(ui.Style { bg: .Some(rgb(if s.book.len() > 0u64 { s.theme.surface } else { s.theme.background })) })
+    let root = v.style(ui.Style { bg: .Some(rgb(if s.book.len() > 0u64 { desk(s.theme) } else { s.theme.background })) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         if s.front.len() > 0u64 && s.front[0].stage == Stage.Rise {
             draw_library(s, mut v)
