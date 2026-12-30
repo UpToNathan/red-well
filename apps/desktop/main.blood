@@ -67,6 +67,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
     let _ = r.with_window(ui.app.MAIN) { mut win =>
         let reading = s.book.len() > 0u64
         if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
+        if !reading { changed = relight(mut win, mut s) || changed }
         if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
         if !reading && s.now_ns >= s.caught_ns { s.caught_ns = s.now_ns + 400000000u64; changed = catch_up(mut win, mut s) || changed }
         // One book per pass, the ones in view first.

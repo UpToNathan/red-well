@@ -16,6 +16,8 @@ pub struct Theme {
     pub highlight: u32
     /// The bookshelf in the library.
     pub shelf: u32
+    /// The light of the lamps in it.
+    pub lamp: u32
 }
 
 /// Light or dark, or whichever the desktop is in. Where the colors of each come from is up to the
@@ -29,7 +31,7 @@ pub fn light() -> Theme {
     Theme {
         dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
         border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
-        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32
+        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32, lamp: 0xffbc76u32
     }
 }
 
@@ -37,7 +39,7 @@ pub fn dark() -> Theme {
     Theme {
         dark: true, background: 0x15151au32, surface: 0x1e1e25u32, surface_raised: 0x292932u32,
         border: 0x34343fu32, foreground: 0xd3d1cbu32, foreground_muted: 0x85838au32,
-        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32
+        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32, lamp: 0xffbc76u32
     }
 }
 
@@ -99,6 +101,49 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
     out
 }
 
+/// `c` made lighter or darker until it is as bright as `bright`, 0 to 255, keeping its hue.
+pub fn as_bright(c: u32, bright: u32) -> u32 {
+    let l = std.num.max(luma(c), 1u32)
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] { out = out | (std.num.min(((c >> shift) & 255u32) * bright / l, 255u32) << shift) }
+    out
+}
+
+/// How far a color is from grey.
+priv fn vivid(c: u32) -> u32 {
+    let r = (c >> 16u32) & 255u32
+    let g = (c >> 8u32) & 255u32
+    let b = c & 255u32
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+/// `c` no farther from grey, for its brightness, than `most` percent of how far `like` is.
+priv fn calm(c: u32, like: u32, most: u32) -> u32 {
+    let l = std.num.max(luma(c), 1u32)
+    let far = vivid(c) * 1000u32 / l
+    let limit = vivid(like) * 10u32 * most / std.num.max(luma(like), 1u32)
+    if far <= limit { c } else { mix(c, l << 16u32 | l << 8u32 | l, 100u32 - 100u32 * limit / far) }
+}
+
+/// Wood stained with a color: as bright as it was, in the color's hue but muted. Its own brown does
+/// not come through: under a blue it would only turn grey.
+pub fn stained(wood: u32, stain: u32) -> u32 { as_bright(calm(stain, wood, 62u32), luma(wood)) }
+
+/// Lamplight with a little of a color in it.
+priv fn toned(lamp: u32, tone: u32) -> u32 { mix(lamp, as_bright(calm(tone, lamp, 60u32), luma(lamp)), 75u32) }
+
+test "stained wood keeps its brightness and takes the color" {
+    for w in [light().shelf, dark().shelf] {
+        for c in [0x2e7de9u32, 0x8da101u32, 0xc4a7e7u32, 0xb3261eu32, 0x808080u32] {
+            let s = stained(w, c)
+            assert luma(s) + 14u32 > luma(w) && luma(s) < luma(w) + 14u32
+            assert vivid(s) <= vivid(w) * 6u32 / 5u32
+        }
+        let blue = stained(w, 0x2e7de9u32)
+        assert (blue & 255u32) > (w & 255u32) && (blue >> 16u32) < (w >> 16u32)
+    }
+}
+
 /// The object called `name` in `text`.
 priv fn object(text: str, name: str) -> Option<str> {
     let .Some(at) = (try text.find("\"${name}\"")).ok() else { return .None }
@@ -136,8 +181,9 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
         foreground_muted: color(text, "foreground_muted") ?? d.foreground_muted
         primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
         highlight: color(text, "highlight") ?? primary
-        // Without its own color the shelf is painted to match the theme.
-        shelf: color(text, "shelf") ?? mix(raised, fg, if want_dark { 14u32 } else { 22u32 })
+        // Without a color of its own the shelf is the same wood as ever, stained with the theme's.
+        shelf: color(text, "shelf") ?? stained(d.shelf, primary)
+        lamp: color(text, "lamp") ?? toned(d.lamp, primary)
     })
 }
 
@@ -171,7 +217,7 @@ test "theme file: required keys, fallbacks, one side only" {
     assert v.foreground == 0xeeeeeeu32
     assert v.highlight == 0xff0000u32
     assert v.border == dark().border
-    assert v.shelf == mix(dark().surface_raised, 0xeeeeeeu32, 14u32)
+    assert v.shelf == stained(dark().shelf, v.primary)
     assert mix(0x000000u32, 0xffffffu32, 50u32) == 0x7f7f7fu32
     assert Theme.parse(file, false) is .None
     assert Theme.parse("{}", true) is .None

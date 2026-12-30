@@ -12,8 +12,8 @@ const SOFT: f32 = 9.0
 
 /// `dark` is what the spots leave in the dark on the wall, `glow` the warmth near them, `ledge` the
 /// same darkness along the top of the board; `cast` is one soft shadow and `edge` the shape
-/// of the pages' edge, for any book.
-struct Lamps { dark: ui.ImageId, glow: ui.ImageId, ledge: ui.ImageId, cast: ui.ImageId, edge: ui.ImageId }
+/// of the pages' edge, for any book. `lit` is the color the glow was made in.
+struct Lamps { dark: ui.ImageId, glow: ui.ImageId, ledge: ui.ImageId, cast: ui.ImageId, edge: ui.ImageId, lit: u32 }
 
 fn lamp_count(s: App) -> u64 { std.num.max(std.f32.round(s.w / LAMP_SPAN).to_u64(), 1u64) }
 fn lamp_x(s: App, i: u64) -> f32 { (i.to_f32() + 0.5) * s.w / lamp_count(s).to_f32() }
@@ -53,17 +53,29 @@ priv fn painted(w: u64, h: u64, c: (u8, u8, u8), at: |f32, f32| -> f32) -> Vec<u
     out
 }
 
+priv fn glow(c: u32) -> Vec<u8> {
+    painted(POOL_W, POOL_H, ((c >> 16u32).to_u8(), ((c >> 8u32) & 255u32).to_u8(), (c & 255u32).to_u8())) { x, y => { let c = all_cones(x, y + 6.0); 0.24 * c * c } }
+}
+
+/// The lamps burn in the theme's color: makes their glow anew after another theme. True when it did.
+fn relight(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
+    if s.lamps.len() == 0u64 || s.lamps[0].lit == s.theme.lamp { return false }
+    win.release_image(s.lamps[0].glow)
+    s.lamps[0].glow = win.upload_image(glow(s.theme.lamp), POOL_W, POOL_H)
+    s.lamps[0].lit = s.theme.lamp
+    true
+}
+
 fn load_lamps(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
     let black = (0u8, 0u8, 0u8)
     let dark = painted(POOL_W, POOL_H, black) { x, y => 0.62 * (1.0 - std.num.min<f32>(all_cones(x, y + 6.0) * 1.12, 1.0)) }
-    let glow = painted(POOL_W, POOL_H, (255u8, 188u8, 118u8)) { x, y => { let c = all_cones(x, y + 6.0); 0.24 * c * c } }
     let ledge = painted(POOL_W, 4u64, black) { x, _ => 0.42 * (1.0 - reach(x - POOL_W.to_f32() * 0.5)) }
     // Six points to a border here, stretched to SOFT when drawn.
     let cast = painted(96u64, 128u64, black) { x, y => fade(0.0, 14.0, x) * (1.0 - fade(82.0, 96.0, x)) * fade(0.0, 16.0, y) * (1.0 - fade(116.0, 128.0, y)) }
     let edge = fore_edge(COVER_H, MAX_DEEP)
     s.lamps.push(Lamps {
         dark: win.upload_image(dark, POOL_W, POOL_H)
-        glow: win.upload_image(glow, POOL_W, POOL_H)
+        glow: win.upload_image(glow(s.theme.lamp), POOL_W, POOL_H), lit: s.theme.lamp
         ledge: win.upload_image(ledge, POOL_W, 4u64)
         cast: win.upload_image(cast, 96u64, 128u64)
         edge: win.upload_image(edge.rgba, edge.w.to_u64(), edge.h.to_u64())
@@ -83,11 +95,13 @@ fn draw_light(s: App, mut v: ui.View<Msg>, wall: f32) {
         v.image_styled("l", ui.Size { w: each, h: LEDGE }, l.ledge, dim)
     } } }
     v.row("glow", ui.Box { w: .Fill, h: .Fill }) { mut v => for i in 0u64..n { v.col_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fill }) { mut v => v.image("g", ui.Size { w: each, h: wall }, l.glow) } } }
+    let brass = rgb(redwell.theme.mix(0x5a4224u32, s.theme.shelf, 40u32))
+    let bulb = rgb(redwell.theme.mix(s.theme.lamp, 0xffffffu32, 62u32))
     v.stack("spots", ui.Box { w: .Fill, h: .Fill }) { mut v => for i in 0u64..n {
         let x = std.f32.round(lamp_x(s, i))
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 13.0, -3.0, 26.0, 7.0), fill: rgb(0x5a4224u32), radius: 3.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 13.0, -3.0, 26.0, 7.0), fill: brass, radius: 3.0 })
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 13.0, 0.0, 26.0, 1.0), fill: rgb(0x2a1e10u32) })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 9.0, 3.0, 18.0, 2.0), fill: rgb(0xfff0d0u32), radius: 1.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 9.0, 3.0, 18.0, 2.0), fill: bulb, radius: 1.0 })
     } }
 }
 

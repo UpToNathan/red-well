@@ -440,7 +440,7 @@ priv fn case_colors(s: App) -> Case {
 }
 
 /// The wood before its grain, which darkens it again.
-priv fn bare(c: u32) -> u32 { redwell.theme.mix(c, 0xffd096u32, if redwell.theme.luma(c) > 118u32 { 30u32 } else { 19u32 }) }
+priv fn bare(c: u32) -> u32 { redwell.theme.mix(c, redwell.theme.as_bright(c, 212u32), if redwell.theme.luma(c) > 118u32 { 30u32 } else { 19u32 }) }
 
 priv fn on_wood(c: u32) -> u32 { if redwell.theme.luma(c) > 118u32 { 0x1c130bu32 } else { 0xf6eee2u32 } }
 
