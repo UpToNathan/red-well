@@ -52,7 +52,8 @@ let
 in
 stdenv.mkDerivation {
   pname = "red-well";
-  version = "0.1.0";
+  # Counted in one place, for npm too.
+  version = builtins.head (builtins.match ".*version: \"([^\"]+)\".*" (builtins.readFile ../apps/redwell/package.blood));
   inherit src;
 
   nativeBuildInputs = [ blood pkgs.git pkgs.makeWrapper pkgs.copyDesktopItems ];
