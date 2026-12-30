@@ -26,7 +26,12 @@ try {
   stop(`the package ${name} is missing. Install again without leaving out optional dependencies.`)
 }
 
-const child = spawn(program, process.argv.slice(2), { stdio: "inherit" })
+const env = { ...process.env }
+// glibc copies pictures into memory shared with the graphics card byte by byte, which can take a
+// second for each; this keeps it to plain loops. nix/package.nix does the same.
+if (system === "linux-x64") env.GLIBC_TUNABLES ??= "glibc.cpu.x86_rep_movsb_threshold=0x7fffffffffff:glibc.cpu.x86_rep_stosb_threshold=0x7fffffffffff"
+
+const child = spawn(program, process.argv.slice(2), { stdio: "inherit", env })
 child.on("error", (e) => stop(e.message))
 
 const signals = ["SIGINT", "SIGTERM", "SIGHUP"]

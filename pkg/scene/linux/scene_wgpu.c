@@ -2,8 +2,11 @@
 // the same library, Metal on macOS, Vulkan or else Direct3D 12 on Windows. One thread of its own does
 // all of it, so the window never waits: Blood asks for a picture, goes on, and takes it when it is ready.
 //
-// A picture is drawn in parts, each its own piece of work for the card, and a more urgent picture
-// goes in between. That keeps the window and the animation smooth while shelves are drawn.
+// A picture is drawn in slices of a few milliseconds, each its own piece of work for the card, and a
+// more urgent picture goes in between. That keeps the window and the animation smooth while shelves
+// are drawn, also on a small card that is busy with other things. Two slices are always on their
+// way, so the card never waits for this thread. On Linux a file descriptor wakes the window for each
+// picture; elsewhere the window asks.
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -33,6 +36,12 @@ static DWORD WINAPI begin(void *arg) { drawing(arg); return 0; }
 static int pthread_create(pthread_t *t, void *a, void *(*f)(void *), void *arg) { (void)a; (void)f; return (*t = CreateThread(NULL, 0, begin, arg, 0, NULL)) ? 0 : 1; }
 static void pthread_join(pthread_t t, void **r) { (void)r; WaitForSingleObject(t, INFINITE); CloseHandle(t); }
 static void rest(void) { Sleep(1); }
+static uint64_t now_ns(void) {
+    LARGE_INTEGER t, per;
+    QueryPerformanceCounter(&t); QueryPerformanceFrequency(&per);
+    uint64_t n = (uint64_t)t.QuadPart, f = (uint64_t)per.QuadPart;
+    return n / f * 1000000000u + n % f * 1000000000u / f;
+}
 #else
 #include <pthread.h>
 #include <time.h>
@@ -42,6 +51,20 @@ static void rest(void) { Sleep(1); }
 #define CARDS WGPUBackendType_Vulkan
 #endif
 static void rest(void) { nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+#endif
+
+#ifdef __linux__
+#include <errno.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+static int bell(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+static void ring(int fd) { uint64_t one = 1; if (fd >= 0) while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {} }
+static void hush(int fd) { uint64_t n; if (fd >= 0) while (read(fd, &n, sizeof n) < 0 && errno == EINTR) {} }
+#else
+static int bell(void) { return -1; }
+static void ring(int fd) { (void)fd; }
+static void hush(int fd) { (void)fd; }
 #endif
 
 static const char SHADER[] = {
@@ -49,24 +72,31 @@ static const char SHADER[] = {
     , 0
 };
 
-enum { LAYERS = 64, LARGE = 1000, COVER_W = 320, COVER_H = 480, STAMP_W = 272, STAMP_H = 968, GROUND = 140 };
+enum { LAYERS = 64, LARGE = 1000, LARGES = 3, COVER_W = 320, COVER_H = 480, STAMP_W = 272, STAMP_H = 968, GROUND = 140 };
 // A part of a picture: where it is (x, y, w, h), then the shader's `Scene`.
 enum { SCENE_FLOATS = 352, PART_FLOATS = SCENE_FLOATS + 4, STRIDE = 1536 };
 
+typedef struct Canvas { WGPUTexture tex; WGPUTextureView view; uint32_t w, h; } Canvas;
+typedef struct Tray { WGPUBuffer buf; size_t size; } Tray;
+
 typedef struct Job {
     struct Job *next;
-    uint32_t id, urgent, w, h, parts, at;
+    uint32_t id, urgent, w, h, parts, at, row;  // the next slice: which part, from which row of it
+    uint64_t layers;                            // whose pictures it shows, a bit for each
     float *scene;
     uint8_t *px;
-    int state;  // 0 waiting, 1 done, -1 failed
-    bool dropped;
-    WGPUTexture tex;
-    WGPUTextureView view;
+    int state;   // 0 waiting, 1 done, -1 failed
+    int flying;  // slices on their way
+    bool dropped, begun;
+    Canvas on;
 } Job;
+
+// A slice the card is at. The last one of a picture also brings it back.
+typedef struct Flight { WGPUSubmissionIndex ix; Job *job; Tray tray; uint64_t dots, sent; bool ok; atomic_bool mapped; } Flight;
 
 typedef struct Art {
     struct Art *next;
-    uint32_t layer, w, h;
+    uint32_t layer, w, h, after;  // the last picture asked for before it
     uint8_t *cover, *ground, *stamp;
 } Art;
 
@@ -76,10 +106,11 @@ static struct {
     pthread_t th;
     bool started, quit;
     int state;  // 0 starting, 1 ready, -1 no use
+    int fd;
     uint32_t last_id;
     Job *jobs;
     Art *art;
-} G = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+} G = { .fd = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 // Used by the drawing thread only.
 static struct {
@@ -89,11 +120,18 @@ static struct {
     WGPUQueue queue;
     WGPURenderPipeline pipe;
     WGPUBindGroupLayout scene_bgl, art_bgl;
-    WGPUBindGroup scene_bg, art_bg;
+    WGPUBindGroup scene_bg, art_bg[LARGES];
     WGPUBuffer scene;
-    WGPUTexture covers, stamps, grounds, large;
-    WGPUTextureView covers_v, stamps_v, grounds_v, large_v;
+    WGPUTexture covers, stamps, grounds, large[LARGES];
+    WGPUTextureView covers_v, stamps_v, grounds_v, large_v[LARGES];
     WGPUSampler smp;
+    // Kept for the next picture: making them anew takes longer than drawing a small one.
+    Canvas spare[4];
+    Tray trays[4];
+    Flight air[2];
+    int flying;
+    uint64_t landed;   // when the last slice came back
+    double per_ms;     // dots drawn in a millisecond
     atomic_bool broken;
 } D;
 
@@ -190,14 +228,14 @@ static uint8_t *resized(const uint8_t *px, uint32_t w, uint32_t h) {
     return out;
 }
 
-static void bind_art(void) {
-    if (D.art_bg) wgpuBindGroupRelease(D.art_bg);
+static void bind_art(int slot) {
+    if (D.art_bg[slot]) wgpuBindGroupRelease(D.art_bg[slot]);
     WGPUBindGroupEntry e[5];
     for (int i = 0; i < 5; i++) e[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT, e[i].binding = (uint32_t)i;
-    e[0].textureView = D.covers_v; e[1].textureView = D.stamps_v; e[2].textureView = D.grounds_v; e[3].textureView = D.large_v; e[4].sampler = D.smp;
+    e[0].textureView = D.covers_v; e[1].textureView = D.stamps_v; e[2].textureView = D.grounds_v; e[3].textureView = D.large_v[slot]; e[4].sampler = D.smp;
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = D.art_bgl; d.entryCount = 5; d.entries = e;
-    D.art_bg = wgpuDeviceCreateBindGroup(D.dev, &d);
+    D.art_bg[slot] = wgpuDeviceCreateBindGroup(D.dev, &d);
 }
 
 static bool start(void) {
@@ -286,20 +324,21 @@ static bool start(void) {
     D.covers = texture(COVER_W, COVER_H, LAYERS, mips_of(COVER_W, COVER_H), WGPUTextureFormat_RGBA8Unorm);
     D.stamps = texture(STAMP_W, STAMP_H, LAYERS, mips_of(STAMP_W, STAMP_H), WGPUTextureFormat_R8Unorm);
     D.grounds = texture(LAYERS, GROUND, 1, 1, WGPUTextureFormat_RGBA8Unorm);
-    D.large = texture(4, 4, 1, 1, WGPUTextureFormat_RGBA8Unorm);
-    D.covers_v = view_of(D.covers, true); D.stamps_v = view_of(D.stamps, true); D.grounds_v = view_of(D.grounds, false); D.large_v = view_of(D.large, false);
-    bind_art();
-    return D.pipe && D.art_bg && D.scene_bg && !atomic_load(&D.broken);
+    D.covers_v = view_of(D.covers, true); D.stamps_v = view_of(D.stamps, true); D.grounds_v = view_of(D.grounds, false);
+    for (int i = 0; i < LARGES; i++) { D.large[i] = texture(4, 4, 1, 1, WGPUTextureFormat_RGBA8Unorm); D.large_v[i] = view_of(D.large[i], false); bind_art(i); }
+    D.per_ms = 40000;
+    return D.pipe && D.art_bg[0] && D.scene_bg && !atomic_load(&D.broken);
 }
 
 static void take_art(Art *a) {
     if (a->layer >= LARGE) {
+        int i = (int)(a->layer / LARGE) - 1;
         WGPUTexture t = texture(a->w, a->h, 1, mips_of(a->w, a->h), WGPUTextureFormat_RGBA8Unorm);
         if (t) {
             put_all(t, 0, a->cover, a->w, a->h, 4);
-            wgpuTextureViewRelease(D.large_v); wgpuTextureRelease(D.large);
-            D.large = t; D.large_v = view_of(t, false);
-            bind_art();
+            wgpuTextureViewRelease(D.large_v[i]); wgpuTextureRelease(D.large[i]);
+            D.large[i] = t; D.large_v[i] = view_of(t, false);
+            bind_art(i);
         }
     } else {
         uint8_t *c = resized(a->cover, a->w, a->h);
@@ -310,92 +349,160 @@ static void take_art(Art *a) {
     free(a->cover); free(a->ground); free(a->stamp); free(a);
 }
 
-static void put_away(Job *j) {
-    if (j->view) wgpuTextureViewRelease(j->view);
-    if (j->tex) wgpuTextureRelease(j->tex);
-    j->view = NULL; j->tex = NULL;
+static void end_canvas(Canvas *c) {
+    if (c->view) wgpuTextureViewRelease(c->view);
+    if (c->tex) wgpuTextureRelease(c->tex);
+    *c = (Canvas){ 0 };
+}
+static Canvas canvas_for(uint32_t w, uint32_t h) {
+    w = (w + 63) & ~63u; h = (h + 63) & ~63u;
+    for (int i = 0; i < 4; i++) {
+        Canvas c = D.spare[i];
+        // Not one so large that clearing it costs more than it saves.
+        if (c.tex && c.w >= w && c.h >= h && (uint64_t)c.w * c.h <= (uint64_t)w * h * 2) { D.spare[i] = (Canvas){ 0 }; return c; }
+    }
+    WGPUTextureDescriptor t = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    t.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    t.size = (WGPUExtent3D){ w, h, 1 };
+    t.format = WGPUTextureFormat_RGBA8Unorm;
+    Canvas c = { .w = w, .h = h, .tex = wgpuDeviceCreateTexture(D.dev, &t) };
+    if (c.tex) c.view = wgpuTextureCreateView(c.tex, NULL);
+    return c;
+}
+static void keep_canvas(Canvas *c) {
+    if (!c->tex) return;
+    int at = 0;
+    for (int i = 0; i < 4; i++) { if (!D.spare[i].tex) { at = i; break; } if ((uint64_t)D.spare[i].w * D.spare[i].h < (uint64_t)D.spare[at].w * D.spare[at].h) at = i; }
+    end_canvas(&D.spare[at]);
+    D.spare[at] = *c; *c = (Canvas){ 0 };
+}
+static Tray tray_for(size_t size) {
+    size = (size + 0x3ffff) & ~(size_t)0x3ffff;
+    for (int i = 0; i < 4; i++) { Tray t = D.trays[i]; if (t.buf && t.size >= size && t.size <= size * 3) { D.trays[i] = (Tray){ 0 }; return t; } }
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead; bd.size = size;
+    return (Tray){ wgpuDeviceCreateBuffer(D.dev, &bd), size };
+}
+static void keep_tray(Tray t) {
+    if (!t.buf) return;
+    int at = 0;
+    for (int i = 0; i < 4; i++) { if (!D.trays[i].buf) { at = i; break; } if (D.trays[i].size < D.trays[at].size) at = i; }
+    if (D.trays[at].buf) wgpuBufferRelease(D.trays[at].buf);
+    D.trays[at] = t;
 }
 
-// Draws the next part and waits for the card, so there is never more than one part ahead of anything urgent.
-static void draw_part(Job *j) {
-    if (!j->tex) {
-        WGPUTextureDescriptor t = WGPU_TEXTURE_DESCRIPTOR_INIT;
-        t.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-        t.size = (WGPUExtent3D){ j->w, j->h, 1 };
-        t.format = WGPUTextureFormat_RGBA8Unorm;
-        j->tex = wgpuDeviceCreateTexture(D.dev, &t);
-        j->view = wgpuTextureCreateView(j->tex, NULL);
-    }
+static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *flight, void *u) {
+    (void)m; (void)u;
+    Flight *f = flight;
+    f->ok = st == WGPUMapAsyncStatus_Success;
+    atomic_store(&f->mapped, true);
+}
+
+enum { SLICE_MS = 3, NOW = 9 };
+
+// Sends the next slice of a picture to the card. One of a book on the move goes in one piece.
+static void send_slice(Job *j) {
+    Flight *f = &D.air[D.flying];
+    *f = (Flight){ .job = j };
+    if (!j->on.tex) j->on = canvas_for(j->w, j->h);
     const float *p = j->scene + (size_t)j->at * PART_FLOATS;
     wgpuQueueWriteBuffer(D.queue, D.scene, 0, p + 4, SCENE_FLOATS * 4);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(D.dev, NULL);
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    ca.view = j->view; ca.loadOp = j->at ? WGPULoadOp_Load : WGPULoadOp_Clear; ca.storeOp = WGPUStoreOp_Store;
+    ca.view = j->on.view; ca.loadOp = j->begun ? WGPULoadOp_Load : WGPULoadOp_Clear; ca.storeOp = WGPUStoreOp_Store;
     ca.clearValue = (WGPUColor){ 0, 0, 0, 0 };
+    j->begun = true;
     WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rd.colorAttachmentCount = 1; rd.colorAttachments = &ca;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     uint32_t x = (uint32_t)p[0], y = (uint32_t)p[1], w = (uint32_t)p[2], h = (uint32_t)p[3], zero = 0;
+    bool part_done = true;
     if (x < j->w && y < j->h && w && h) {
         if (w > j->w - x) w = j->w - x;
         if (h > j->h - y) h = j->h - y;
+        uint32_t rows = h - j->row;
+        if (j->urgent < NOW) {
+            double fit = D.per_ms * SLICE_MS / w;
+            uint32_t most = fit < 8 ? 8 : fit > 8192 ? 8192 : (uint32_t)fit;
+            if (rows > most + most / 4) rows = most;
+        }
+        // One of the large covers when the book is drawn with it: its number is in the layer's thousands.
+        int slot = (int)p[4 + 64 + 3] / LARGE - 1;
         wgpuRenderPassEncoderSetPipeline(rp, D.pipe);
         wgpuRenderPassEncoderSetBindGroup(rp, 0, D.scene_bg, 1, &zero);
-        wgpuRenderPassEncoderSetBindGroup(rp, 1, D.art_bg, 0, NULL);
-        wgpuRenderPassEncoderSetScissorRect(rp, x, y, w, h);
+        wgpuRenderPassEncoderSetBindGroup(rp, 1, D.art_bg[slot > 0 && slot < LARGES ? slot : 0], 0, NULL);
+        wgpuRenderPassEncoderSetScissorRect(rp, x, y + j->row, w, rows);
         wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+        f->dots = (uint64_t)w * rows;
+        j->row += rows;
+        part_done = j->row >= h;
     }
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
+    if (part_done) { j->at++; j->row = 0; }
+    uint32_t line = (j->w * 4 + 255) & ~255u;
+    if (j->at >= j->parts) {
+        f->tray = tray_for((size_t)line * j->h);
+        WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        from.texture = j->on.tex;
+        WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        to.buffer = f->tray.buf; to.layout.bytesPerRow = line; to.layout.rowsPerImage = j->h;
+        WGPUExtent3D e = { j->w, j->h, 1 };
+        wgpuCommandEncoderCopyTextureToBuffer(enc, &from, &to, &e);
+    }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
-    wgpuQueueSubmit(D.queue, 1, &cb);
+    f->sent = now_ns();
+    f->ix = wgpuQueueSubmitForIndex(D.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
-    wgpuDevicePoll(D.dev, true, NULL);
-    j->at++;
+    j->flying++;
+    D.flying++;
 }
 
-static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *ok, void *done) {
-    (void)m;
-    *(bool *)ok = st == WGPUMapAsyncStatus_Success;
-    atomic_store((atomic_bool *)done, true);
-}
-
-static uint8_t *read_back(Job *j) {
-    uint32_t row = (j->w * 4 + 255) & ~255u;
-    size_t size = (size_t)row * j->h;
-    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead; bd.size = size;
-    WGPUBuffer b = wgpuDeviceCreateBuffer(D.dev, &bd);
-    if (!b) return NULL;
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(D.dev, NULL);
-    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    from.texture = j->tex;
-    WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    to.buffer = b; to.layout.bytesPerRow = row; to.layout.rowsPerImage = j->h;
-    WGPUExtent3D e = { j->w, j->h, 1 };
-    wgpuCommandEncoderCopyTextureToBuffer(enc, &from, &to, &e);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
-    wgpuCommandEncoderRelease(enc);
-    wgpuQueueSubmit(D.queue, 1, &cb);
-    wgpuCommandBufferRelease(cb);
-    bool ok = false;
-    atomic_bool done = false;
-    WGPUBufferMapCallbackInfo ci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    ci.mode = WGPUCallbackMode_AllowSpontaneous; ci.callback = on_map; ci.userdata1 = &ok; ci.userdata2 = &done;
-    wgpuBufferMapAsync(b, WGPUMapMode_Read, 0, size, ci);
-    for (int i = 0; i < 1000 && !atomic_load(&done); i++) wgpuDevicePoll(D.dev, true, NULL);
-    uint8_t *out = NULL;
-    const uint8_t *in = ok ? wgpuBufferGetConstMappedRange(b, 0, size) : NULL;
-    if (in && (out = malloc((size_t)j->w * j->h * 4)))
-        for (uint32_t y = 0; y < j->h; y++) memcpy(out + (size_t)y * j->w * 4, in + (size_t)y * row, (size_t)j->w * 4);
-    if (ok) wgpuBufferUnmap(b);
-    wgpuBufferRelease(b);
-    return out;
+// Waits for the oldest slice on its way. True when its picture is whole; then it is in `px`.
+static bool land(uint8_t **px) {
+    Flight *f = &D.air[0];
+    Job *j = f->job;
+    if (f->tray.buf) {
+        WGPUBufferMapCallbackInfo ci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        ci.mode = WGPUCallbackMode_AllowSpontaneous; ci.callback = on_map; ci.userdata1 = f;
+        wgpuBufferMapAsync(f->tray.buf, WGPUMapMode_Read, 0, f->tray.size, ci);
+    }
+    wgpuDevicePoll(D.dev, true, &f->ix);
+    uint64_t now = now_ns(), from = f->sent > D.landed ? f->sent : D.landed;
+    if (f->dots > 20000 && now > from) {
+        double v = (double)f->dots * 1e6 / (double)(now - from);
+        D.per_ms = D.per_ms * 0.7 + (v < 8000 ? 8000 : v > 4e6 ? 4e6 : v) * 0.3;
+    }
+    D.landed = now;
+    bool whole = f->tray.buf != NULL;
+    *px = NULL;
+    if (whole) {
+        for (int i = 0; i < 1000 && !atomic_load(&f->mapped); i++) wgpuDevicePoll(D.dev, true, NULL);
+        uint32_t line = (j->w * 4 + 255) & ~255u;
+        const uint8_t *in = f->ok ? wgpuBufferGetConstMappedRange(f->tray.buf, 0, (size_t)line * j->h) : NULL;
+        if (in && !j->dropped && (*px = malloc((size_t)j->w * j->h * 4)))
+            for (uint32_t y = 0; y < j->h; y++) memcpy(*px + (size_t)y * j->w * 4, in + (size_t)y * line, (size_t)j->w * 4);
+        if (f->ok) wgpuBufferUnmap(f->tray.buf);
+        keep_tray(f->tray);
+        keep_canvas(&j->on);
+    }
+    j->flying--;
+    D.flying--;
+    if (D.flying) { D.air[0].job = D.air[1].job; D.air[0].tray = D.air[1].tray; D.air[0].ix = D.air[1].ix; D.air[0].dots = D.air[1].dots; D.air[0].sent = D.air[1].sent; D.air[0].ok = false; atomic_store(&D.air[0].mapped, false); }
+    return whole;
 }
 
 static void unlink_job(Job *j) { for (Job **p = &G.jobs; *p; p = &(*p)->next) if (*p == j) { *p = j->next; return; } }
 static void free_job(Job *j) { free(j->scene); free(j->px); free(j); }
+static void wake(void) { ring(G.fd); }
+
+static bool still_used(const Art *a) {
+    uint64_t bit = a->layer >= LARGE ? 0 : 1ull << a->layer;
+    for (Job *j = G.jobs; j; j = j->next)
+        if (!j->dropped && j->state == 0 && j->at < j->parts && j->id <= a->after && (bit ? (j->layers & bit) != 0 : (int)j->scene[4 + 64 + 3] / LARGE == (int)a->layer / LARGE)) return true;
+    return false;
+}
 
 static void *drawing(void *arg) {
     (void)arg;
@@ -403,10 +510,12 @@ static void *drawing(void *arg) {
     if (!ok) fprintf(stderr, "redwell: the shelves cannot be drawn on this graphics card\n");
     pthread_mutex_lock(&G.mu);
     G.state = ok ? 1 : -1;
+    wake();
     while (!G.quit) {
-        if (atomic_load(&D.broken)) G.state = -1;
+        if (atomic_load(&D.broken) && G.state > 0) { G.state = -1; wake(); }
         if (G.state < 0) { for (Job *j = G.jobs; j; j = j->next) j->state = -1; pthread_cond_wait(&G.cv, &G.mu); continue; }
-        if (G.art) {
+        // A book's pictures replace another's only when everything asked for before has been drawn.
+        if (G.art && !still_used(G.art)) {
             Art *a = G.art;
             G.art = a->next;
             pthread_mutex_unlock(&G.mu);
@@ -417,17 +526,17 @@ static void *drawing(void *arg) {
         Job *best = NULL;
         for (Job *j = G.jobs, *n; j; j = n) {
             n = j->next;
-            if (j->dropped) { unlink_job(j); put_away(j); free_job(j); continue; }
-            if (j->state == 0 && (!best || j->urgent > best->urgent)) best = j;
+            if (j->dropped && !j->flying) { unlink_job(j); keep_canvas(&j->on); free_job(j); continue; }
+            if (!j->dropped && j->state == 0 && j->at < j->parts && !(G.art && j->id > G.art->after) && (!best || j->urgent > best->urgent)) best = j;
         }
-        if (!best) { pthread_cond_wait(&G.cv, &G.mu); continue; }
+        if (!best && !D.flying) { pthread_cond_wait(&G.cv, &G.mu); continue; }
         pthread_mutex_unlock(&G.mu);
-        draw_part(best);
-        bool last = best->at >= best->parts;
-        uint8_t *px = last ? read_back(best) : NULL;
-        if (last) put_away(best);
+        if (best && D.flying < 2) { send_slice(best); pthread_mutex_lock(&G.mu); continue; }
+        Job *j = D.air[0].job;
+        uint8_t *px = NULL;
+        bool whole = land(&px);
         pthread_mutex_lock(&G.mu);
-        if (last) { best->px = px; best->state = px ? 1 : -1; }
+        if (whole) { j->px = px; j->state = px ? 1 : -1; wake(); }
     }
     pthread_mutex_unlock(&G.mu);
     return NULL;
@@ -438,17 +547,27 @@ int32_t redwell_scene_state(void) {
     pthread_mutex_lock(&G.mu);
     if (!G.started) {
         G.started = true;
+        if (G.fd < 0) G.fd = bell();
         if (pthread_create(&G.th, NULL, drawing, NULL) != 0) { G.state = -1; G.started = false; }
     }
     int32_t s = G.state;
+    hush(G.fd);
     pthread_mutex_unlock(&G.mu);
     return s;
 }
 
+// Can be read from when a picture is ready, until `redwell_scene_state` is asked for. -1 when there is none.
+int32_t redwell_scene_fd(void) {
+    pthread_mutex_lock(&G.mu);
+    int32_t fd = G.fd;
+    pthread_mutex_unlock(&G.mu);
+    return fd;
+}
+
 // The pictures of one book: its cover (RGBA), the colors down its spine and the lettering on it.
-// Layer 1000 is one large cover, for the book in hand.
+// Layers 1000, 2000 and 3000 are large covers, for books near the reader.
 void redwell_scene_book(uint32_t layer, uint32_t w, uint32_t h, const uint8_t *cover, size_t cover_n, const uint8_t *ground, size_t ground_n, const uint8_t *stamp, size_t stamp_n) {
-    bool large = layer == LARGE;
+    bool large = layer >= LARGE && layer % LARGE == 0 && layer / LARGE <= LARGES;
     if ((!large && layer >= LAYERS) || !w || !h || w > 4096 || h > 4096 || cover_n < (size_t)w * h * 4) return;
     if (!large && (ground_n < GROUND * 4 || stamp_n < STAMP_W * STAMP_H)) return;
     Art *a = calloc(1, sizeof *a);
@@ -461,6 +580,7 @@ void redwell_scene_book(uint32_t layer, uint32_t w, uint32_t h, const uint8_t *c
     memcpy(a->cover, cover, (size_t)w * h * 4);
     if (!large) { memcpy(a->ground, ground, GROUND * 4); memcpy(a->stamp, stamp, STAMP_W * STAMP_H); }
     pthread_mutex_lock(&G.mu);
+    a->after = G.last_id;
     Art **p = &G.art;
     while (*p) p = &(*p)->next;
     *p = a;
@@ -478,6 +598,10 @@ uint32_t redwell_scene_draw(uint32_t urgent, uint32_t w, uint32_t h, const float
     if (!j->scene) { free(j); return 0; }
     memcpy(j->scene, parts, (size_t)j->parts * PART_FLOATS * 4);
     j->urgent = urgent; j->w = w; j->h = h;
+    for (uint32_t i = 0; i < j->parts; i++) {
+        const float *q = j->scene + (size_t)i * PART_FLOATS + 4;
+        for (int b = 0; b < 12 && b < (int)q[15]; b++) j->layers |= 1ull << ((int)q[64 + b * 24 + 3] % LARGE & 63);
+    }
     pthread_mutex_lock(&G.mu);
     if (++G.last_id == 0) G.last_id = 1;
     j->id = G.last_id;
@@ -491,6 +615,15 @@ uint32_t redwell_scene_draw(uint32_t urgent, uint32_t w, uint32_t h, const float
     return id;
 }
 
+// 1 when a picture is ready, 0 when it is not yet, -1 when there is none.
+int32_t redwell_scene_done(uint32_t id) {
+    int32_t r = -1;
+    pthread_mutex_lock(&G.mu);
+    for (Job *j = G.jobs; j; j = j->next) if (j->id == id) r = j->state;
+    pthread_mutex_unlock(&G.mu);
+    return r;
+}
+
 // 1 when the picture was ready and is now in `out`, 0 when it is not yet, -1 when there is none.
 int32_t redwell_scene_take(uint32_t id, uint8_t *out, size_t n) {
     int32_t r = -1;
@@ -502,7 +635,7 @@ int32_t redwell_scene_take(uint32_t id, uint8_t *out, size_t n) {
         size_t size = (size_t)j->w * j->h * 4;
         if (n >= size) memcpy(out, j->px, size); else r = -1;
     }
-    if (j && r != 0) { unlink_job(j); if (!j->tex) free_job(j); }
+    if (j && r != 0) { if (j->flying || j->on.tex) j->dropped = true; else { unlink_job(j); free_job(j); } }
     pthread_mutex_unlock(&G.mu);
     return r;
 }

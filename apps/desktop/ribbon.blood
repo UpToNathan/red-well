@@ -1,0 +1,187 @@
+/// The ribbon in a book. It slides in where the voice was paused or the book was closed, its end
+/// hangs out below the pages, and it is drawn out again when the voice goes on.
+namespace redwell.desktop
+
+const RIBBON_W: f32 = 14.0
+/// How far its end hangs out of the book.
+const RIBBON_TAIL: f32 = 21.0
+
+/// The first words of the page it lies on, and how far it is in, 0 to 1. `out` while it is drawn out.
+@derive(Copy)
+struct Ribbon { sec: u64, blk: u32, bs: u32, u: f32, out: bool }
+
+priv fn first_word(leaf: Leaf) -> (u32, u32) {
+    for p in leaf.pages { for w in p.words { return (w.blk, w.bs) } }
+    (0u32, 0u32)
+}
+
+/// Whether the ribbon lies on these pages.
+fn holds_ribbon(s: App, leaf: Leaf) -> bool {
+    let .Some(r) = s.ribbon else { return false }
+    if r.sec != leaf.sec { return false }
+    let from = first_word(leaf)
+    let to = from
+    for p in leaf.pages { for w in p.words { to = (w.blk, w.bs) } }
+    (r.blk > from.0 || r.blk == from.0 && r.bs >= from.1) && (r.blk < to.0 || r.blk == to.0 && r.bs <= to.1)
+}
+
+/// Lays it on the pages that are open, `u` of the way in already.
+fn lay_ribbon(mut s: App, u: f32) {
+    let leaf = view_leaf(s)
+    if s.ribbon is .Some(r) { if holds_ribbon(s, leaf) && !r.out { return } }
+    let at = first_word(leaf)
+    s.ribbon = .Some(Ribbon { sec: leaf.sec, blk: at.0, bs: at.1, u, out: false })
+}
+
+/// Puts it in when the voice stops and draws it out when it goes on. True when something changed.
+fn tend_ribbon(mut s: App) -> bool {
+    let playing = s.book[0].playing
+    let stopped = s.heard && !playing
+    s.heard = playing
+    if playing {
+        if s.ribbon is .Some(r) { if !r.out { s.ribbon = .Some(Ribbon { sec: r.sec, blk: r.blk, bs: r.bs, u: r.u, out: true }); return true } }
+        return false
+    }
+    if s.reader.pages.len() == 0u64 { return false }
+    if stopped { lay_ribbon(mut s, 0.0); return true }
+    if s.marked { s.marked = false; lay_ribbon(mut s, 1.0); return true }
+    false
+}
+
+fn ribbon_moves(s: App) -> bool { if s.ribbon is .Some(r) { r.out || r.u < 1.0 } else { false } }
+
+fn advance_ribbon(mut s: App, time: f32) {
+    let .Some(r) = s.ribbon else { return }
+    let dt = if s.settings.turn() == redwell.settings.Turn.None { 10.0 } else { time }
+    if r.out { r.u = r.u - dt / 0.26 } else { r.u = std.num.min<f32>(r.u + dt / 0.38, 1.0) }
+    s.ribbon = if r.out && r.u <= 0.0 { .None } else { .Some(r) }
+}
+
+/// Where its middle lies at the foot of the page, from the spine.
+priv fn foot_x(g: Geometry) -> f32 { std.f32.round(std.num.max<f32>(g.pad_x * 0.46, RIBBON_W * 0.5 + 2.0)) }
+
+/// The ribbon as a picture: all of it, from the binding to its cut end.
+struct Silk { image: ui.ImageId, made_for: str, w: f32, h: f32 }
+fn Silk.none() -> Silk { Silk { image: ui.ImageId.none(), made_for: "", w: 0.0, h: 0.0 } }
+
+/// Weaves the ribbon for pages of this size, once. True when there is a new one.
+fn weave(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
+    let g = geometry(s)
+    let dots = std.num.max<f32>(s.case.dots, 1.0)
+    let want = "${g.page_h} ${foot_x(g)} ${dots} ${s.theme.primary}"
+    if s.silk.made_for == want { return false }
+    let w = foot_x(g) + RIBBON_W * 0.5 + 9.0
+    let h = g.page_h + RIBBON_TAIL
+    let wide = std.f32.ceil(w * dots).to_u64()
+    let high = std.f32.ceil(h * dots).to_u64()
+    let px = woven(wide, high, dots, foot_x(g), h, s.theme.primary)
+    if !s.silk.image.is_none() { win.release_image(s.silk.image) }
+    s.silk = Silk { image: win.upload_image(px, wide, high), made_for: want, w: wide.to_f32() / dots, h: high.to_f32() / dots }
+    true
+}
+
+priv fn clear_of(v: f32, lo: f32, hi: f32) -> f32 { std.num.min<f32>(std.num.max<f32>((v - lo) / (hi - lo), 0.0), 1.0) }
+
+/// Threads and dust: soft noise, the same every time.
+priv fn fuzz(x: f32, y: f32, seed: u32) -> f32 {
+    let i = std.f32.floor(x)
+    let j = std.f32.floor(y)
+    let a = soft(x - i)
+    let b = soft(y - j)
+    let m = i.to_i64()
+    let n = j.to_i64()
+    (speck(m, n, seed) * (1.0 - a) + speck(m + 1i64, n, seed) * a) * (1.0 - b) + (speck(m, n + 1i64, seed) * (1.0 - a) + speck(m + 1i64, n + 1i64, seed) * a) * b
+}
+
+/// How steeply it rises or falls at `y` points from the binding: silk shows its shine by that.
+priv fn rises(y: f32) -> f32 { 0.56 * std.f32.sin(y * 0.0171 + 1.5) + 0.20 * std.f32.sin(y * 0.0413 + 0.4) }
+
+/// How the ribbon lies there: its middle, and half its width.
+priv fn lies(y: f32, foot: f32, h: f32) -> (f32, f32) {
+    let t = y / h
+    let mid = 4.0 + (foot - 4.0) * soft(clear_of(t, 0.0, 0.86)) + 1.7 * std.f32.sin(y * 0.0118 + 0.9) * clear_of(t, 0.05, 0.4)
+    // Where it tilts it looks narrower.
+    (mid, RIBBON_W * 0.5 * (0.97 + 0.03 * std.f32.cos(y * 0.0171 + 0.8)))
+}
+
+/// One of a color's three parts, as strong as its light is.
+priv fn dye(color: u32, shift: u32) -> f32 { std.f32.pow(((color >> shift) & 255u32).to_f32() / 255.0, 2.2) }
+
+priv fn woven(wide: u64, high: u64, dots: f32, foot: f32, h: f32, color: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(wide * high * 4u64)
+    let red = dye(color, 16u32)
+    let green = dye(color, 8u32)
+    let blue = dye(color, 0u32)
+    let j = 0u64
+    while j < high {
+        let y = (j.to_f32() + 0.5) / dots
+        let l = lies(y, foot, h)
+        let back = lies(std.num.max<f32>(y - 2.4, 0.0), foot, h)
+        // Lying higher it throws a wider, softer shadow.
+        let up = 0.5 + 0.5 * std.f32.sin(y * 0.0171 - 0.07)
+        let reach = 1.6 + 2.6 * up
+        let bind = clear_of(y, 0.0, 26.0)
+        let i = 0u64
+        while i < wide {
+            let x = (i.to_f32() + 0.5) / dots
+            let q = (x - l.0) / l.1
+            let aq = std.f32.abs(q)
+            // Silk is bright where it turns to the light, and deep where it turns away; it never
+            // bends quite straight across.
+            let tilt = rises(y + 5.0 * q) - 0.05 * q
+            let g = (tilt - 0.40) / 0.34
+            let sheen = std.f32.exp(0.0 - g * g)
+            let base = 0.64 + 0.20 * tilt + 0.36 * sheen
+            // The end is cut like a swallow's tail; single threads stand out of the cut.
+            let cut = h - 0.6 - (1.0 - std.num.min<f32>(aq, 1.0)) * 6.2 - 1.5 * fuzz(x * 2.6, 3.0, 5u32)
+            let edge = (l.1 - std.f32.abs(x - l.0)) * dots + 0.5 + 0.28 * (fuzz(y * 1.4, q, 11u32) - 0.5)
+            let on = clear_of(edge, 0.0, 1.0) * clear_of((cut - y) * dots + 0.5, 0.0, 1.0)
+            let far = std.num.max<f32>(std.f32.abs(x - back.0 - 1.1) - back.1, 0.0) / reach
+            let dark = (0.20 + 0.14 * (1.0 - up)) * std.f32.exp(0.0 - far * far) * clear_of(cut + 2.2 - y, 0.0, 2.0)
+            // Warp threads run its length, weft across it, and both edges are woven double.
+            let warp = fuzz(x * 3.4, y * 0.09, 21u32) - 0.5
+            let weft = std.f32.sin(y * 4.19 + 0.9 * std.f32.sin(x * 2.1)) * 0.5
+            let hem = clear_of(aq, 0.78, 0.84)
+            let beads = std.f32.sin(y * 5.2 + (if q > 0.0 { 1.4 } else { 0.0 }))
+            let light = base * (1.0 + 0.07 * q - 0.10 * q * q) + 0.13 * warp + (0.045 + 0.05 * sheen) * weft
+            light = light * (1.0 - 0.10 * hem) + hem * (0.05 * beads + 0.05) - 0.20 * clear_of(aq, 0.765, 0.79) * (1.0 - clear_of(aq, 0.80, 0.83))
+            light = std.num.max<f32>(light, 0.05) * (0.42 + 0.58 * bind) * (0.55 + 0.45 * clear_of(x, -1.0, 7.0))
+            // The shine is that of the light, not of the dye.
+            let gloss = 0.10 * sheen * sheen * (0.75 + 0.5 * warp + 0.25 * weft) * (1.0 - 0.5 * q * q) * bind
+            let a = on + (1.0 - on) * dark
+            for c in [red, green, blue] {
+                let lit = std.f32.pow(std.num.min<f32>(std.num.max<f32>(c * light + gloss, 0.0), 1.0), 0.4545)
+                out.push((lit * (if a > 0.0 { on / a } else { 0.0 }) * 255.0 + 0.5).to_u8())
+            }
+            out.push((std.num.min<f32>(a, 1.0) * 255.0 + 0.5).to_u8())
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+/// The last `high` points of the ribbon, with its upper end at (x, y).
+priv fn length_of(s: App, mut v: ui.View<Msg>, key: str, x: f32, y: f32, high: f32, alpha: f32) {
+    if high <= 0.5 || alpha <= 0.0 || s.silk.image.is_none() { return }
+    v.row(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(x, 0.0), top: std.num.max<f32>(y, 0.0) } }) { mut v =>
+        v.col("part", ui.Box { w: .Fixed { pt: s.silk.w }, h: .Fixed { pt: high }, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.image_styled("silk", ui.Size { w: s.silk.w, h: s.silk.h }, s.silk.image, v.style(ui.Style { opacity: alpha }))
+        }
+    }
+}
+
+/// How far it is in, from the upper edge of the page.
+priv fn reaches(s: App, g: Geometry) -> f32 { if s.ribbon is .Some(r) { (g.page_h + RIBBON_TAIL) * soft(std.num.max<f32>(r.u, 0.0)) } else { 0.0 } }
+
+/// The part on the page, `x` its spine.
+fn draw_ribbon(s: App, mut v: ui.View<Msg>, g: Geometry, x: f32) {
+    // The page ends before the ribbon does; what is below is `draw_tail`'s.
+    length_of(s, mut v, "ribbon", x, 0.0, reaches(s, g), 1.0)
+}
+
+/// What hangs out below a book whose lower edge is at `y` and whose spine is at `x`.
+fn draw_tail(s: App, mut v: ui.View<Msg>, g: Geometry, x: f32, y: f32, alpha: f32) {
+    let long = reaches(s, g) - g.page_h
+    length_of(s, mut v, "tail", x, y, long, alpha)
+}

@@ -22,7 +22,8 @@ const NARROW: f32 = 610.0
 fn narrow(s: App) -> bool { s.w < NARROW }
 
 /// Height of the player under the pages.
-fn bar_bottom(s: App) -> f32 { if narrow(s) && reading(s) && s.book[0].has_audio() { 100.0 } else { 64.0 } }
+fn bar_bottom(s: App) -> f32 { bar_under(s, s.book.len() > 0u64 && s.book[0].has_audio()) }
+priv fn bar_under(s: App, audio: bool) -> f32 { if narrow(s) && audio { 100.0 } else { 64.0 } }
 
 /// How tall a book face is at its current size.
 @derive(Copy)
@@ -43,7 +44,18 @@ struct Geometry {
 }
 
 fn geometry(s: App) -> Geometry {
-    let room_h = std.num.max<f32>(std.f32.floor(s.h - BAR_TOP - bar_bottom(s) - 10.0), 160.0)
+    let g = geometry_for(s, s.book.len() > 0u64 && s.book[0].has_audio())
+    // On the shelf the open book lies lower, its upper edge in sight.
+    g.top = g.top + (s.h - peek_h(s) - g.top) * soft(s.sink)
+    g
+}
+
+/// How much of the open book is seen while the shelf is on screen.
+fn peek_h(s: App) -> f32 { std.f32.floor(std.num.min<f32>(std.num.max<f32>(s.h * 0.17, 84.0), 150.0)) }
+
+/// Where the pages of a book are when it is read.
+fn geometry_for(s: App, audio: bool) -> Geometry {
+    let room_h = std.num.max<f32>(std.f32.floor(s.h - BAR_TOP - bar_under(s, audio) - 10.0), 160.0)
     // A line needs about forty letters, so in a short window the page gets squarer, not narrower.
     let shaped = std.num.max<f32>(room_h * PAGE_SHAPE, s.font_pt * 21.0)
     let step = s.settings.pages(s.w, shaped * 1.9 + 58.0)
@@ -206,6 +218,7 @@ priv fn sheet(s: App, mut v: ui.View<Msg>, key: str, g: Geometry, x: f32, w: f32
                 paint_page(s, mut v, leaf.sec, leaf.pages[side], g, page_x - x, leaf.first + side, spoken)
                 draw_pictures(s, mut v, leaf.sec, leaf.pages[side], g, page_x - x)
             }
+            if !back && side + 1u64 == g.step && holds_ribbon(s, leaf) { draw_ribbon(s, mut v, g, page_x - x) }
         }
     }
 }
@@ -278,6 +291,7 @@ fn draw_pages(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     let w = g.page_w * g.step.to_f32()
     let desk = v.style(ui.Style { shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.16 }, bg: .Some(rgb(s.theme.background)) })
     v.stack("book", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h }, style: desk }) { mut v =>
+        draw_tail(s, mut v, g, w - g.page_w, g.page_h, 1.0)
         let spoken = s.book[0].spoken()
         if s.turning.len() > 0u64 {
             if s.settings.turn() == redwell.settings.Turn.Slide { draw_slide(s, mut v, g, s.turning[0], spoken) }

@@ -112,15 +112,27 @@ fn walls(o: vec3f, d: vec3f) -> Flat {
     return f;
 }
 
+// How much of a lamp is seen from a point, soft at the rim. A book only counts where the way passes
+// close enough to it to dim the light.
 fn shade(p: vec3f, n: vec3f, l: vec3f, k: f32) -> f32 {
-    var t = 0.35; var s = 1.0; let m = length(l - p); let d = (l - p) / m;
-    for (var i = 0; i < 34; i++) {
-        let q = p + n * 0.12 + d * t;
-        if (q.z < -1.0 && q.y > S.box.y * 0.2 && t > 30.0) { break; }
-        let h = books(q); s = min(s, k * h / t);
-        if (s < 0.004) { return 0.0; }
-        t += clamp(h, 0.35, 9.0);
-        if (t > m) { break; }
+    var s = 1.0; let m = length(l - p); let d = (l - p) / m; let o = p + n * 0.12;
+    let count = i32(S.wall.w);
+    for (var i = 0; i < count; i++) {
+        let lo = inside(i, o);
+        let ld = vec3f(dot(d, S.books[i].u.xyz), dot(d, S.books[i].v.xyz), dot(d, S.books[i].w.xyz));
+        let t = S.books[i].u.w; let h = S.books[i].v.w; let w = S.books[i].w.w;
+        let c = lo - vec3f(0.0, h * 0.5, w * 0.5); let b = vec3f(t, h, w) * 0.5;
+        // The rim is as wide as a k-th of the way gone, so the box grows with the farthest point of it.
+        let far = min(max(dot(-c, ld), 0.0) + length(b), m); let r = b + far / k + 0.1;
+        let q = 1.0 / select(ld, vec3f(1e-6), abs(ld) < vec3f(1e-6));
+        let a0 = (-r - c) * q; let a1 = (r - c) * q; let from3 = min(a0, a1); let to3 = max(a0, a1);
+        var g = max(max(from3.x, from3.y), max(from3.z, 0.35));
+        let end = min(min(to3.x, to3.y), min(to3.z, m));
+        for (var j = 0; j < 34 && g < end; j++) {
+            let v = near(i, lo + ld * g).x; s = min(s, k * v / g);
+            if (s < 0.004) { return 0.0; }
+            g += clamp(v, 0.35, 9.0);
+        }
     }
     return smoothstep(0.0, 1.0, clamp(s, 0.0, 1.0));
 }
@@ -172,26 +184,54 @@ fn paint(i: i32, part: f32, l: vec3f, n: vec3f) -> Paint {
     return Paint(bk.cloth.rgb, vec3f(0.0), 0.0, 1.0);
 }
 
-fn light(p: vec3f, n: vec3f, a: vec3f, shadows: bool) -> vec3f {
-    let o = corners(p, n);
+// What light reaches a surface is worked out once in a dot for each surface seen in it: the ways to
+// the lamps are what takes time, and they hardly differ from one sample to the next.
+struct Lit { id: i32, n: vec3f, o: f32, all: vec3f, shine: vec3f, lamps: array<f32, 8> }
+const KEPT = 3;
+var<private> lit: array<Lit, KEPT>;
+var<private> lit_n: i32 = 0;
+
+fn lamp_at(i: i32, j: i32) -> vec3f { return S.lamps[i].xyz + vec3f((f32(j) - 0.5) * select(20.0, 33.0, S.eye.w == 1.0), 0.0, 0.0); }
+fn from_lamp(q: vec3f, p: vec3f, n: vec3f) -> f32 {
+    var d = q - p; let m = length(d); d /= m;
+    return smoothstep(0.34, 0.96, dot(-d, CONE)) * max(dot(n, d), 0.0) / (1.0 + m * m / 12000.0);
+}
+// `flat_n` is the surface's own direction, before what is pressed or woven into it.
+fn reach(id: i32, p: vec3f, flat_n: vec3f) -> i32 {
+    for (var i = 0; i < lit_n; i++) { if (lit[i].id == id && dot(lit[i].n, flat_n) > 0.94) { return i; } }
+    let at = min(lit_n, KEPT - 1); lit_n = at + 1;
+    lit[at].id = id; lit[at].n = flat_n; lit[at].o = corners(p, flat_n);
+    for (var i = 0; i < i32(S.board.w); i++) {
+        var all = 0.0; var seen = 0.0;
+        for (var j = 0; j < 2; j++) {
+            let q = lamp_at(i, j);
+            if (abs(q.x - p.x) >= 230.0) { continue; }
+            let k = from_lamp(q, p, flat_n);
+            if (k > 0.004) { all += k; seen += k * shade(p, flat_n, q, 7.0); }
+        }
+        lit[at].lamps[i] = select(1.0, seen / max(all, 1e-9), all > 0.0);
+    }
+    lit[at].all = light_with(at, p, flat_n, true);
+    // Cloth and paper barely shine.
+    let d = normalize(p - S.eye.xyz);
+    var c = vec3f(0.95, 0.97, 1.0) * pow(max(dot(normalize(KEY - d), flat_n), 0.0), 22.0) * 0.007;
+    for (var i = 0; i < i32(S.board.w); i++) {
+        let f = S.lamps[i].xyz - p;
+        c += S.lamp.rgb * S.lamps[i].w / (1.0 + dot(f, f) / 9000.0) * pow(max(dot(normalize(normalize(f) - d), flat_n), 0.0), 18.0) * 0.008;
+    }
+    lit[at].shine = c;
+    return at;
+}
+// The light on something white there.
+fn light_with(at: i32, p: vec3f, n: vec3f, shadows: bool) -> vec3f {
+    let o = lit[at].o; let a = 1.0;
     var c = a * vec3f(0.25, 0.258, 0.285) * (0.55 + 0.45 * dot(n, SKY)) * o;
     // The room: a wide soft window behind the reader's left shoulder.
     c += a * vec3f(0.47, 0.468, 0.47) * pow(max(dot(n, KEY), 0.0), 1.2) * mix(1.0, o, 0.8) * (1.0 - smoothstep(0.0, S.box.z * 1.9, p.z));
-    let long = S.eye.w == 1.0;
-    let count = i32(S.board.w);
-    for (var i = 0; i < count; i++) {
+    for (var i = 0; i < i32(S.board.w); i++) {
         var s = 0.0;
-        for (var j = 0; j < 4; j++) {
-            let q = S.lamps[i].xyz + vec3f((f32(j) - 1.5) * select(9.0, 15.0, long), 0.0, (f32(j % 2) - 0.5) * 3.0);
-            var d = q - p; let m = length(d); d /= m;
-            let nd = max(dot(n, d), 0.0); let cone = smoothstep(0.34, 0.96, dot(-d, CONE));
-            if (nd > 0.0 && cone > 0.0 && abs(q.x - p.x) < 230.0) {
-                var k = cone * nd / (1.0 + m * m / 12000.0);
-                if (shadows) { k *= shade(p, n, q, 7.0); }
-                s += k;
-            }
-        }
-        c += a * S.lamp.rgb * s * S.lamps[i].w;
+        for (var j = 0; j < 2; j++) { let q = lamp_at(i, j); if (abs(q.x - p.x) < 230.0) { s += 2.0 * from_lamp(q, p, n); } }
+        c += a * S.lamp.rgb * s * S.lamps[i].w * select(1.0, lit[at].lamps[i], shadows);
     }
     // Light thrown back up by the board.
     if (S.eye.w != 2.0) { c += a * S.board.rgb * 0.275 * max(0.35 - n.y, 0.0) * exp(-max(p.y, 0.0) / 16.0) * o; }
@@ -255,44 +295,68 @@ fn hang_lamps(s: vec2f, under: vec3f) -> vec3f {
 fn film(v: vec3f) -> vec3f { let c = max(v - 0.003, vec3f(0.0)); let x = max(c - 0.42, vec3f(0.0)); return min(c, vec3f(0.42)) + x / (1.0 + x * 1.35); }
 fn unfilm(v: vec3f) -> vec3f { let x = max(v - 0.42, vec3f(0.0)); return min(v, vec3f(0.42)) + x / (1.0 - x * 1.35) + 0.003; }
 
-fn see_book(h: Hit, o: vec3f, d: vec3f) -> vec3f {
-    let bk = S.books[h.book]; let p = o + d * h.t; let l = inside(h.book, p); let e = 0.03;
-    let nl = vec3f(near(h.book, l + vec3f(e, 0.0, 0.0)).x - near(h.book, l - vec3f(e, 0.0, 0.0)).x,
+// Which way the surface faces. Most of a book is flat or round, and there it is known.
+fn facing(h: Hit, l: vec3f) -> vec3f {
+    let bk = S.books[h.book]; let t = bk.u.w; let y = min(l.y, bk.v.w - l.y); let b = bulge(t);
+    if (y > 0.7) {
+        if (h.part == 2.0 && l.x > t * 0.5 - 0.03 && l.z > b + 3.9 && l.z < bk.w.w - 0.7) { return bk.u.xyz; }
+        if (h.part == 1.0) {
+            let hw = t * 0.5 - 0.35; let r = (hw * hw + b * b) / (2.0 * b);
+            if (abs(l.x) < hw - 0.3 && l.z < b) { return normalize(bk.u.xyz * l.x + bk.w.xyz * (l.z - r)); }
+        }
+    }
+    let e = 0.03;
+    let n = vec3f(near(h.book, l + vec3f(e, 0.0, 0.0)).x - near(h.book, l - vec3f(e, 0.0, 0.0)).x,
         near(h.book, l + vec3f(0.0, e, 0.0)).x - near(h.book, l - vec3f(0.0, e, 0.0)).x,
         near(h.book, l + vec3f(0.0, 0.0, e)).x - near(h.book, l - vec3f(0.0, 0.0, e)).x);
-    var n = normalize(bk.u.xyz * nl.x + bk.v.xyz * nl.y + bk.w.xyz * nl.z);
-    let m = paint(h.book, h.part, l, n); n = normalize(n + m.bend);
+    return normalize(bk.u.xyz * n.x + bk.v.xyz * n.y + bk.w.xyz * n.z);
+}
+
+fn see_book(h: Hit, o: vec3f, d: vec3f) -> vec3f {
+    let bk = S.books[h.book]; let p = o + d * h.t; let l = inside(h.book, p);
+    var n = facing(h, l);
+    let at = reach(h.book * 8 + i32(h.part), p, n);
+    let m = paint(h.book, h.part, l, n);
     let tooth = (noise(l.yz * 5.0 + l.x * 5.0) + noise(vec2f(l.x * 6.0, l.y * 6.0)) - 1.0) * m.cloth;
     var a = m.c * 0.86 * (1.0 + tooth * 0.045);
     // Handled edges are a little lighter.
     a = mix(a, a * 1.06 + 0.012, m.cloth * (1.0 - smoothstep(0.0, 0.8, min(l.y, bk.v.w - l.y))));
-    var c = light(p, n, a, true);
-    // Cloth and paper barely shine; foil does.
-    let nn = normalize(n + vec3f(tooth * 0.05, tooth * 0.04, 0.0));
-    c += vec3f(0.95, 0.97, 1.0) * pow(max(dot(normalize(KEY - d), nn), 0.0), 22.0) * 0.007 * m.cloth;
-    let count = i32(S.board.w);
+    // On a cover the light is the same in all of the dot.
+    let pressed = dot(m.bend, m.bend) > 0.0;
+    if (!pressed && dot(n, lit[at].n) > 0.9999) { return a * lit[at].all + lit[at].shine * m.cloth; }
+    n = normalize(n + m.bend);
+    var c = a * light_with(at, p, n, true) + lit[at].shine * m.cloth;
     if (m.foil > 0.0) {
         let w = pow(max(dot(normalize(KEY - d), n), 0.0), 7.0);
         c = mix(c, c * mix(0.74, 1.42, w) + bk.ink.rgb * w * w * 0.10, m.foil);
-    }
-    for (var i = 0; i < count; i++) {
-        let f = S.lamps[i].xyz - p; let r = normalize(normalize(f) - d); let k = S.lamp.rgb * S.lamps[i].w / (1.0 + dot(f, f) / 9000.0);
-        c += bk.ink.rgb * k * m.foil * pow(max(dot(r, n), 0.0), 12.0) * 0.22 + k * pow(max(dot(r, nn), 0.0), 18.0) * 0.008 * m.cloth;
+        for (var i = 0; i < i32(S.board.w); i++) {
+            let f = S.lamps[i].xyz - p; let r = normalize(normalize(f) - d);
+            c += bk.ink.rgb * S.lamp.rgb * S.lamps[i].w / (1.0 + dot(f, f) / 9000.0) * m.foil * pow(max(dot(r, n), 0.0), 12.0) * 0.22;
+        }
     }
     return c;
 }
 
-// What is seen at a point of the plane; a = 0 where there is nothing.
-fn see(s: vec2f, dot0: vec2f) -> vec4f {
-    let alone = S.how.w == 1.0; let bare = S.box.w == 1.0;
-    let outside = s.y < 0.0 || (S.eye.w == 0.0 && (s.x < 0.0 || s.x > S.box.x || s.y > S.box.y));
-    if (!alone && outside) { return vec4f(select(front(s), unfilm(S.board.rgb), bare), 1.0); }
-    let o = S.eye.xyz; let d = normalize(vec3f(s, 0.0) - o);
-    var f = Flat(1e5, vec3f(0.0), 0);
-    if (!alone) { f = walls(o, d); }
-    let h = march(o, d, f.t);
-    if (h.book >= 0) { return vec4f(see_book(h, o, d), 1.0); }
-    if (alone) { return vec4f(0.0); }
+// What is met at a point of the plane: a number for the surface, below 0 for wood and walls, 0 for nothing.
+struct Met { id: i32, d: vec3f, h: Hit, f: Flat }
+fn meet(s: vec2f) -> Met {
+    let alone = S.how.w == 1.0; let o = S.eye.xyz;
+    var m = Met(0, normalize(vec3f(s, 0.0) - o), Hit(1e5, -1, 0.0), Flat(1e5, vec3f(0.0), 0));
+    if (!alone) {
+        if (s.y < 0.0 || (S.eye.w == 0.0 && (s.x < 0.0 || s.x > S.box.x || s.y > S.box.y))) { m.id = -10; return m; }
+        m.f = walls(o, m.d); m.id = -1 - m.f.side;
+    }
+    m.h = march(o, m.d, m.f.t);
+    if (m.h.book >= 0) { m.id = m.h.book * 8 + i32(m.h.part) + 1; }
+    return m;
+}
+
+// Its color; a = 0 where there is nothing.
+fn see(m: Met, s: vec2f, dot0: vec2f) -> vec4f {
+    let bare = S.box.w == 1.0; let o = S.eye.xyz; let d = m.d; let f = m.f;
+    if (m.id == 0) { return vec4f(0.0); }
+    if (m.id == -10) { return vec4f(select(front(s), unfilm(S.board.rgb), bare), 1.0); }
+    if (m.id > 0) { return vec4f(see_book(m.h, o, d), 1.0); }
     let p = o + d * f.t;
     if (bare) { return vec4f(unfilm(S.wall.rgb * mix(1.0, corners(p, f.n), 0.45 * step(0.5, f32(f.side == 1 || f.side == 2)))), 1.0); }
     let foot = 1.0 / S.how.x; let x = p.x + S.how.y; let seed = S.lamp.w; var k: vec2f; var a: vec3f;
@@ -300,7 +364,8 @@ fn see(s: vec2f, dot0: vec2f) -> vec4f {
     else if (f.side == 2) { k = plank(vec2f(x, p.y), seed + 2.0, 170.0, foot); a = stain(S.wall.rgb, k.x * 0.8); }
     else if (f.side == 3) { k = plank(vec2f(p.y + S.how.z, p.z), seed + 5.0, 90.0, foot * 2.0); a = stain(S.board.rgb * 0.8, k.x); }
     else { k = plank(vec2f(x, p.z + 20.0), seed + 7.0, 90.0, foot * 3.2); a = stain(S.board.rgb * 0.8, k.x); }
-    var c = light(p, f.n, a, true);
+    let lit_at = reach(-1 - f.side, p, f.n);
+    var c = a * lit[lit_at].all;
     if (f.side == 1) {
         // Waxed: what stands on it shows in it, faintly, and the lamp glows in the grain.
         let n = normalize(f.n + vec3f(0.0, 0.0, k.y * 0.25));
@@ -308,27 +373,48 @@ fn see(s: vec2f, dot0: vec2f) -> vec4f {
         let q = march(p + vec3f(0.0, 0.03, 0.0), r, 30.0);
         if (q.book >= 0) {
             let at = p + r * q.t; let b = paint(q.book, q.part, inside(q.book, at), vec3f(0.0, 0.0, -1.0)).c;
-            c = mix(c, light(at, vec3f(0.0, 0.0, -1.0), b, false), (0.05 + 0.6 * pow(1.0 - max(dot(-d, f.n), 0.0), 4.0)) * 0.55 * exp(-q.t * 0.10));
+            c = mix(c, b * light_with(lit_at, at, vec3f(0.0, 0.0, -1.0), false), (0.05 + 0.6 * pow(1.0 - max(dot(-d, f.n), 0.0), 4.0)) * 0.55 * exp(-q.t * 0.10));
         }
-        for (var i = 0; i < i32(S.board.w); i++) { c += S.lamp.rgb * pow(max(dot(normalize(normalize(S.lamps[i].xyz - p) - d), n), 0.0), 26.0) * 0.05 * shade(p, f.n, S.lamps[i].xyz, 12.0); }
+        for (var i = 0; i < i32(S.board.w); i++) { c += S.lamp.rgb * pow(max(dot(normalize(normalize(S.lamps[i].xyz - p) - d), n), 0.0), 26.0) * 0.05 * lit[lit_at].lamps[i]; }
     }
     return vec4f(c, 1.0);
 }
 
 @vertex fn whole(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), 0.0, 1.0); }
 
+fn sample(m: Met, s: vec2f, at: vec2f) -> vec4f {
+    var c = see(m, s, at);
+    if (c.a == 0.0) { return c; }
+    if (S.how.w != 1.0 && S.box.w != 1.0 && s.y > S.box.y - 26.0 && s.y <= S.box.y) { c = vec4f(hang_lamps(s, c.rgb), 1.0); }
+    return vec4f(pow(film(max(c.rgb, vec3f(0.0))), vec3f(1.0 / 2.2)), 1.0);
+}
+
 @fragment fn picture(@builtin(position) at: vec4f) -> @location(0) vec4f {
-    let dot0 = floor(at.xy) - S.tile.xy; let n = i32(S.glow.w); var sum = vec3f(0.0); var on = 0.0;
-    for (var j = 0; j < n; j++) { for (var i = 0; i < n; i++) {
-        let q = (dot0 + (vec2f(f32(i), f32(j)) + 0.5) / f32(n)) / S.how.x;
-        let s = vec2f(S.tile.z + q.x, S.tile.w - q.y);
-        var c = see(s, at.xy);
-        if (c.a == 0.0) { continue; }
-        if (S.how.w != 1.0 && S.box.w != 1.0 && s.y > S.box.y - 26.0 && s.y <= S.box.y) { c = vec4f(hang_lamps(s, c.rgb), 1.0); }
-        sum += pow(film(max(c.rgb, vec3f(0.0))), vec3f(1.0 / 2.2)); on += 1.0;
-    } }
-    if (on == 0.0) { return vec4f(0.0); }
+    let dot0 = floor(at.xy) - S.tile.xy; let n = i32(S.glow.w); lit_n = 0; var sum = vec4f(0.0); var same = true; var id = 0;
+    // First the samples from corner to corner. They are all it takes where there is only wood: grain
+    // changes along one way only, and each of them is in another row and column.
+    for (var i = 0; i < n; i++) {
+        let q = (dot0 + (vec2f(f32(i)) + 0.5) / f32(n)) / S.how.x; let s = vec2f(S.tile.z + q.x, S.tile.w - q.y);
+        let m = meet(s); if (i == 0) { id = m.id; } else if (m.id != id) { same = false; }
+        sum += sample(m, s, at.xy);
+    }
+    if (same && id <= 0) {
+        for (var i = 0; i < 2; i++) {
+            let e = 0.5 / f32(n); let q = (dot0 + select(vec2f(e, 1.0 - e), vec2f(1.0 - e, e), i == 0)) / S.how.x;
+            if (meet(vec2f(S.tile.z + q.x, S.tile.w - q.y)).id != id) { same = false; }
+        }
+    } else { same = false; }
+    var all = f32(n);
+    if (!same) {
+        for (var j = 0; j < n; j++) { for (var i = 0; i < n; i++) {
+            if (i == j) { continue; }
+            let q = (dot0 + (vec2f(f32(i), f32(j)) + 0.5) / f32(n)) / S.how.x; let s = vec2f(S.tile.z + q.x, S.tile.w - q.y);
+            sum += sample(meet(s), s, at.xy);
+        } }
+        all = f32(n * n);
+    }
+    if (sum.a == 0.0) { return vec4f(0.0); }
     // A little noise hides the steps between the colors a screen has.
     let grit = select((hash(at.xy) - 0.5) / 255.0, 0.0, S.box.w == 1.0);
-    return vec4f(clamp(sum / on + grit, vec3f(0.0), vec3f(1.0)), on / f32(n * n));
+    return vec4f(clamp(sum.rgb / sum.a + grit, vec3f(0.0), vec3f(1.0)), sum.a / all);
 }

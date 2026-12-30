@@ -25,6 +25,9 @@ pub struct Pose { pub at: V3, pub turn: f32, pub lean: f32, pub eye: V3, pub out
 
 pub const QUARTER: f32 = 1.5707964
 
+/// How far the round of a spine stands out; `scene.wgsl` has the same.
+pub fn bulge(thick: f32) -> f32 { std.f32.min(std.f32.max(thick * 0.17, 1.6), 4.6) }
+
 /// Where the foot of its spine is, and which way it points: across, up, and into the shelf.
 @derive(Copy)
 struct Place { at: V3, u: V3, v: V3, w: V3 }
