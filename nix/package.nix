@@ -57,7 +57,18 @@ stdenv.mkDerivation {
   version = "0.1.0";
   inherit src;
 
-  nativeBuildInputs = [ blood pkgs.git pkgs.makeWrapper ];
+  nativeBuildInputs = [ blood pkgs.git pkgs.makeWrapper pkgs.copyDesktopItems ];
+  # Named after the window's app id, so desktops match the two.
+  desktopItems = [
+    (pkgs.makeDesktopItem {
+      name = "red-well";
+      desktopName = "Red Well";
+      comment = "Read ebooks and listen to audiobooks";
+      exec = "redwell";
+      categories = [ "Office" "Viewer" ];
+      startupWMClass = "red-well";
+    })
+  ];
   env = {
     BLOOD_CC = "${cc}/bin/clang";
     LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
@@ -76,8 +87,10 @@ stdenv.mkDerivation {
   doCheck = true;
   checkPhase = "blood test pkg/epub pkg/layout pkg/library pkg/settings pkg/sync pkg/theme";
   installPhase = ''
+    runHook preInstall
     install -Dm755 -t $out/bin redwell redwell-sync
     wrapProgram $out/bin/redwell --suffix PATH : ${lib.makeBinPath [ pkgs.fontconfig pkgs.xdg-utils ]}
+    runHook postInstall
   '';
 
   meta = {
