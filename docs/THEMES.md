@@ -16,7 +16,8 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
     "primary": "#2e7de9",
     "primary_foreground": "#e1e2e7",
     "highlight": "#8c6c3e",
-    "shelf": "#b4865a"
+    "shelf": "#7c9cc4",
+    "lamp": "#c9aaf8"
   },
   "dark": {
     "background": "#1a1b26",
@@ -31,8 +32,9 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
 - `background` and `foreground` are required on each side, and must be light or dark to match it.
   Other missing keys fall back to the built-in colors.
 - `highlight` is the band behind the words being read aloud; it defaults to `primary`.
-- `shelf` is the color of the bookcase. The wood grain is drawn over it, so any color works; without
-  it the usual wood is stained with a muted `primary`.
-- `lamp` is the light of the bookcase's lamps; without it they burn in `primary`.
+- `shelf` is the color of the bookcase; the wood grain is drawn over it. `lamp` is the light of the
+  lamps in it. Red Well does not work them out from the other colors: without them the bookcase is
+  brown wood under warm lamps. Muted colors look most like wood, and a lamp shows best in a color that
+  differs from the shelf.
 - A file with one set of colors and no `light` or `dark` counts for the side its colors suit.
   Unknown keys are ignored.

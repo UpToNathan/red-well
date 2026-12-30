@@ -109,41 +109,6 @@ pub fn as_bright(c: u32, bright: u32) -> u32 {
     out
 }
 
-/// How far a color is from grey.
-priv fn vivid(c: u32) -> u32 {
-    let r = (c >> 16u32) & 255u32
-    let g = (c >> 8u32) & 255u32
-    let b = c & 255u32
-    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
-}
-
-/// `c` no farther from grey, for its brightness, than `most` percent of how far `like` is.
-priv fn calm(c: u32, like: u32, most: u32) -> u32 {
-    let l = std.num.max(luma(c), 1u32)
-    let far = vivid(c) * 1000u32 / l
-    let limit = vivid(like) * 10u32 * most / std.num.max(luma(like), 1u32)
-    if far <= limit { c } else { mix(c, l << 16u32 | l << 8u32 | l, 100u32 - 100u32 * limit / far) }
-}
-
-/// Wood stained with a color: as bright as it was, in the color's hue but muted. Its own brown does
-/// not come through: under a blue it would only turn grey.
-pub fn stained(wood: u32, stain: u32) -> u32 { as_bright(calm(stain, wood, 62u32), luma(wood)) }
-
-/// Light of a color, as bright as the lamp was.
-priv fn lit_in(lamp: u32, tone: u32) -> u32 { as_bright(calm(tone, lamp, 115u32), luma(lamp)) }
-
-test "stained wood keeps its brightness and takes the color" {
-    for w in [light().shelf, dark().shelf] {
-        for c in [0x2e7de9u32, 0x8da101u32, 0xc4a7e7u32, 0xb3261eu32, 0x808080u32] {
-            let s = stained(w, c)
-            assert luma(s) + 14u32 > luma(w) && luma(s) < luma(w) + 14u32
-            assert vivid(s) <= vivid(w) * 6u32 / 5u32
-        }
-        let blue = stained(w, 0x2e7de9u32)
-        assert (blue & 255u32) > (w & 255u32) && (blue >> 16u32) < (w >> 16u32)
-    }
-}
-
 /// The object called `name` in `text`.
 priv fn object(text: str, name: str) -> Option<str> {
     let .Some(at) = (try text.find("\"${name}\"")).ok() else { return .None }
@@ -181,9 +146,8 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
         foreground_muted: color(text, "foreground_muted") ?? d.foreground_muted
         primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
         highlight: color(text, "highlight") ?? primary
-        // Without a color of its own the shelf is the same wood as ever, stained with the theme's.
-        shelf: color(text, "shelf") ?? stained(d.shelf, primary)
-        lamp: color(text, "lamp") ?? lit_in(d.lamp, primary)
+        shelf: color(text, "shelf") ?? d.shelf
+        lamp: color(text, "lamp") ?? d.lamp
     })
 }
 
@@ -217,7 +181,8 @@ test "theme file: required keys, fallbacks, one side only" {
     assert v.foreground == 0xeeeeeeu32
     assert v.highlight == 0xff0000u32
     assert v.border == dark().border
-    assert v.shelf == stained(dark().shelf, v.primary)
+    // Nothing is guessed from the other colors: the bookcase stays wood under warm lamps.
+    assert v.shelf == dark().shelf && v.lamp == dark().lamp
     assert mix(0x000000u32, 0xffffffu32, 50u32) == 0x7f7f7fu32
     assert Theme.parse(file, false) is .None
     assert Theme.parse("{}", true) is .None
@@ -228,6 +193,9 @@ test "theme file: a light and a dark side" {
     let file = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}, \"dark\": {\"background\": \"#101010\", \"foreground\": \"#eeeeee\"}}"
     assert (Theme.parse(file, false) ?? dark()).background == 0xfafafau32
     assert (Theme.parse(file, true) ?? light()).background == 0x101010u32
+    let own = "{\"background\": \"#1a1b26\", \"foreground\": \"#c0caf5\", \"shelf\": \"#2f3b52\", \"lamp\": \"#c8b4f9\"}"
+    let mine = Theme.parse(own, true) ?? light()
+    assert mine.shelf == 0x2f3b52u32 && mine.lamp == 0xc8b4f9u32
     let half = "{\"light\": {\"background\": \"#fafafa\", \"foreground\": \"#111111\"}}"
     assert Theme.parse(half, true) is .None
 }
