@@ -74,7 +74,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         let reading = reading(s)
         if !reading && s.now_ns >= s.caught_ns { s.caught_ns = s.now_ns + 400000000u64; changed = catch_up(mut win, mut s) || changed }
         if !reading {
-            if !going(s) && s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
+            if !going(s) && !s.case.broken && s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
             changed = tend_shelves(mut win, mut s) || changed
         } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
             s.covers[s.open_ix].flat_tried = true

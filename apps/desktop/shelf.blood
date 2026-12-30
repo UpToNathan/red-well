@@ -516,14 +516,25 @@ priv fn draw_spines(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
     } }
 }
 
+/// A cover by itself, or a plate in its place.
+priv fn draw_flat(s: App, mut v: ui.View<Msg>, i: u64, c: Case) {
+    let size = front_size(s, i)
+    v.row("flat", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v =>
+        if !s.covers[i].image.is_none() { v.image("cover", size, s.covers[i].image) }
+        else { v.row("plate", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.board))) }) }) { mut v => v.space() } }
+    }
+}
+
 /// What can be clicked on a shelf of covers, and the titles on it.
 priv fn draw_covers(s: App, mut v: ui.View<Msg>, row: u64, high: f32, c: Case) {
     let r = s.rows[row]
-    v.stack("names", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_labels(mut v, s.case.labels, c, row_top(s, row), high) }
+    // Without boards, titles are on the wall.
+    let on = if s.case.broken { Case { wall: c.wall, board: c.board, ink: c.name, soft: c.name, name: c.name } } else { c }
+    v.stack("names", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_labels(mut v, s.case.labels, on, row_top(s, row), high) }
     v.row("books", ui.Box { w: .Fill, h: .Fill, gap: col_gap(s), align: .End, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
         for k in r.first..r.end {
             let i = s.order[k]
-            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 } }) { mut v => v.space() }
+            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 } }) { mut v => if s.case.broken { draw_flat(s, mut v, i, c) } else { v.space() } }
             v.on_click(.TakeUp(i))
             v.describe_click_label("Take ${s.items[i].title} from the shelf")
         }

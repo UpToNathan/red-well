@@ -263,6 +263,14 @@ static bool start(void) {
         if (!wait_for(&done)) return false;
     }
     if (!D.adapter) return false;
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(D.adapter, &info) == WGPUStatus_Success) {
+        D.soft = info.adapterType == WGPUAdapterType_CPU;
+        // What Direct3D has in place of a card takes minutes for the shelves, and at times gives up.
+        bool hopeless = D.soft && info.backendType == WGPUBackendType_D3D12;
+        wgpuAdapterInfoFreeMembers(info);
+        if (hopeless) return false;
+    }
     done = false;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -328,8 +336,6 @@ static bool start(void) {
     D.grounds = texture(LAYERS, GROUND, 1, 1, WGPUTextureFormat_RGBA8Unorm);
     D.covers_v = view_of(D.covers, true); D.stamps_v = view_of(D.stamps, true); D.grounds_v = view_of(D.grounds, false);
     for (int i = 0; i < LARGES; i++) { D.large[i] = texture(4, 4, 1, 1, WGPUTextureFormat_RGBA8Unorm); D.large_v[i] = view_of(D.large[i], false); bind_art(i); }
-    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-    if (wgpuAdapterGetInfo(D.adapter, &info) == WGPUStatus_Success) { D.soft = info.adapterType == WGPUAdapterType_CPU; wgpuAdapterInfoFreeMembers(info); }
     D.per_ms = D.soft ? 20 : 40000;
     return D.pipe && D.art_bg[0] && D.scene_bg && !atomic_load(&D.broken);
 }
@@ -405,7 +411,7 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *flight, void *
 enum { SLICE_MS = 3, SOFT_MS = 100, NOW = 9 };
 
 // Sends the next slice of a picture to the card. One of a book on the move goes in one piece, but
-// not without a card: Windows gives up on a piece of work that takes two seconds.
+// not without a card: a system may give up on a piece of work that takes seconds.
 static void send_slice(Job *j) {
     Flight *f = &D.air[D.flying];
     *f = (Flight){ .job = j };

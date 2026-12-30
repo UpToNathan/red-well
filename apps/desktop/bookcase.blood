@@ -111,7 +111,7 @@ fn Bookcase.forget(mut b: Bookcase) {
 }
 
 /// Whether the shelves show spines, not covers.
-fn spines(s: App) -> bool { s.settings.pick(.View) == 1u64 }
+fn spines(s: App) -> bool { s.settings.pick(.View) == 1u64 && !s.case.broken }
 
 fn letters_of(s: App, i: u64) -> f32 { s.covers[i].pages * LETTERS_PER_PAGE }
 
@@ -349,11 +349,29 @@ fn measure(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
+/// Where shelves cannot be drawn: the covers by themselves, one at a time, near what is in view.
+priv fn show_flat(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let shown = s.shelf.shown()
+    for row in 0u64..s.rows.len() {
+        let near = row + 2u64 >= shown.first && row < shown.end + 2u64
+        for n in s.rows[row].first..s.rows[row].end {
+            let i = s.order[n]
+            if !near && !s.covers[i].image.is_none() { win.release_image(s.covers[i].image); s.covers[i].image = ui.ImageId.none(); s.covers[i].flat_tried = false }
+            if !near || s.covers[i].flat_tried { continue }
+            s.covers[i].flat_tried = true
+            s.waiting = true
+            if load_thumb(s.items[i]) is .Some(t) { s.covers[i].image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64()) }
+            return true
+        }
+    }
+    false
+}
+
 /// Takes up finished pictures and asks for the ones that are missing. True when the window looks
 /// different now; `s.waiting` says whether there is more to do right away.
 fn tend_case(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let ready: redwell.scene.Ready = redwell.scene.Easel.ready()
-    if ready == redwell.scene.Ready.Never { s.case.broken = true; s.case.whole = true; s.case.busy = false; return false }
+    if ready == redwell.scene.Ready.Never { s.case.broken = true; s.case.whole = true; s.case.busy = false; return show_flat(mut win, mut s) }
     for id in s.case.orphans { redwell.scene.Easel.drop(id) }
     s.case.orphans.clear()
     let changed = false

@@ -48,7 +48,8 @@ function report(what: string, good: boolean, more = "") {
 
 async function run(env: Record<string, string>, args: string[], ms = 60000) {
   const p = Bun.spawn([...program, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
-  const late = setTimeout(() => p.kill("SIGKILL"), ms)
+  // On Windows only the wrapper would end, and what it started would keep this waiting.
+  const late = setTimeout(() => { if (windows) Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(p.pid)]); else p.kill("SIGKILL") }, ms)
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
   clearTimeout(late)
   return { stdout, stderr, code }
@@ -96,8 +97,10 @@ for (let i = 0; i < SHOTS.length; i += together) {
     const settings = path.join(top, `${name}.txt`)
     await Bun.write(settings, "theme = light\n")
     const got = await run({ ...here, REDWELL_SETTINGS: settings }, ["--shot", file, "900x640@2", ...steps], 240000)
-    // Wood and books make a large file; without them it is only the window's own things.
-    const least = name === "covers" || name === "spines" ? 1000000 : 100000
+    // Wood and books make a large file; without them it is only the window's own things. Windows
+    // machines without a card show the covers flat.
+    const flat = windows && got.stderr.includes("cannot be drawn")
+    const least = (name === "covers" || name === "spines") && !flat ? 1000000 : 100000
     report(`picture of ${name}`, got.code === 0 && existsSync(file) && Bun.file(file).size > least, `${((Date.now() - began) / 1000).toFixed(1)} s ${got.stderr || `code ${got.code}`}`)
   }))
 }
