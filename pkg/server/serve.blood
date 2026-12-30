@@ -33,9 +33,15 @@ priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
 }
 
 /// Tailscale's address on this computer. Its addresses are all in 100.64.0.0/10, but so are some
-/// mobile networks', so its network device has to be there too.
+/// mobile networks', so its network device has to be there too, or its
+/// program where that device has no fixed name.
 priv fn tailscale_addr() -> Option<u32> needs { std.sys.Fs, std.sys.Net } {
-    if !(std.sys.Fs.exists("/sys/class/net/tailscale0") ?? false) { return .None }
+    let signs: Vec<str> = match std.os.target() {
+        .MacOs => ["/Applications/Tailscale.app", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+        .Windows => ["C:\\Program Files\\Tailscale\\tailscale.exe"]
+        _ => ["/sys/class/net/tailscale0"]
+    }
+    if !signs.any({ p => std.sys.Fs.exists(p) ?? false }) { return .None }
     let all = try { std.sys.Net.local_addrs()? } catch { _ => return .None }
     for a in all { if shared_range(a.bits()) { return .Some(a.bits()) } }
     .None
@@ -220,8 +226,8 @@ priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwe
 }
 
 /// What this computer calls itself.
-pub fn own_name() -> str needs { std.sys.Fs } {
-    plain_name((try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "" }).trim())
+pub fn own_name() -> str needs { std.sys.Fs, std.sys.Env } {
+    plain_name((try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => std.sys.Env.hostname() ?? "" }).trim())
 }
 
 layer Door(state: std.sync.Shared<std.sync.Mutex<PairDoor>>): http.App, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net } {

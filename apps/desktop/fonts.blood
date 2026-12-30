@@ -1,0 +1,144 @@
+/// Installed typefaces where there is no fontconfig to ask (macOS and Windows): the font files
+/// themselves say what they are.
+namespace redwell.desktop
+
+@derive(Eq)
+struct Typeface {
+    family: str
+    /// The name of this very face, which macOS knows it by.
+    exact: str
+    weight: u32
+    italic: bool
+    path: str
+    index: u32
+}
+
+priv fn font_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        out.push("${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\Fonts")
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(d) { out.push("${d}\\Microsoft\\Windows\\Fonts") }
+    } else {
+        for d in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"] { out.push(d.clone()) }
+        if std.sys.Env.var("HOME") is .Some(d) { out.push("${d}/Library/Fonts") }
+    }
+    out
+}
+
+fn typefaces() -> Vec<Typeface> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Typeface> = []
+    for dir in font_dirs() {
+        for e in (try { std.sys.Fs.list(dir)? } catch { _ => continue }) {
+            let end = e.name.lower()
+            if end.ends_with(".ttf") || end.ends_with(".otf") || end.ends_with(".ttc") || end.ends_with(".otc") { read_faces(std.path.join(dir, e.name), mut out) }
+        }
+    }
+    out
+}
+
+priv fn two(b: [u8], at: u64) -> u64 { if at + 2u64 > b.len() { 0u64 } else { b[at].to_u64() * 256u64 + b[at + 1u64].to_u64() } }
+priv fn four(b: [u8], at: u64) -> u64 { two(b, at) * 65536u64 + two(b, at + 2u64) }
+
+/// Adds the faces in one file. Reads its tables of contents, names and weights, not the letters.
+priv fn read_faces(path: str, mut out: Vec<Typeface>) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return }
+    let _ = try {
+        let head = std.sys.Fs.read_exact_at(fd, 0u64, 12u64)?
+        let starts: Vec<u64> = []
+        if four(head, 0u64) == 0x74746366u64 {
+            let n = std.num.min(four(head, 8u64), 64u64)
+            let at = std.sys.Fs.read_exact_at(fd, 12u64, n * 4u64)?
+            for i in 0..n { starts.push(four(at, i * 4u64)) }
+        } else { starts.push(0u64) }
+        for i in 0..starts.len() {
+            let n = two(std.sys.Fs.read_exact_at(fd, starts[i] + 4u64, 2u64)?, 0u64)
+            let tables = std.sys.Fs.read_exact_at(fd, starts[i] + 12u64, n * 16u64)?
+            let name = Vec.new<u8>()
+            let look = Vec.new<u8>()
+            for k in 0..n {
+                let tag = four(tables, k * 16u64)
+                let size = four(tables, k * 16u64 + 12u64)
+                if size > 4_000_000u64 { continue }
+                if tag == 0x6e616d65u64 { name = std.sys.Fs.read_exact_at(fd, four(tables, k * 16u64 + 8u64), size)? }
+                if tag == 0x4f532f32u64 { look = std.sys.Fs.read_exact_at(fd, four(tables, k * 16u64 + 8u64), size)? }
+            }
+            let family = name_of(name, 16u64)
+            if family.is_empty() { family = name_of(name, 1u64) }
+            if family.is_empty() { continue }
+            // Bit 0 of the selection flags is italic, bit 9 slanted.
+            let flags = two(look, 62u64)
+            out.push(Typeface { family, exact: name_of(name, 6u64), weight: if look.len() > 6u64 { two(look, 4u64).to_u32() } else { 400u32 }, italic: flags % 2u64 == 1u64 || flags / 512u64 % 2u64 == 1u64, path: path.clone(), index: i.to_u32() })
+        }
+        true
+    } catch { _ => false }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+}
+
+/// One entry of a name table, in English where there is a choice; empty when it is not there.
+priv fn name_of(t: [u8], id: u64) -> str {
+    let best = ""
+    for i in 0..two(t, 2u64) {
+        let r = 6u64 + i * 12u64
+        if two(t, r + 6u64) != id { continue }
+        let system = two(t, r)
+        let language = two(t, r + 4u64)
+        let from = two(t, 4u64) + two(t, r + 10u64)
+        let size = two(t, r + 8u64)
+        if from + size > t.len() { continue }
+        let s = ""
+        if system == 1u64 {
+            for k in 0..size { let c = t[from + k]; s.push(if c < 128u8 { std.text.from_scalar(c.to_u32()) } else { "?" }) }
+        } else {
+            for k in 0..size / 2u64 { let c = two(t, from + k * 2u64).to_u32(); s.push(if c >= 0xd800u32 && c < 0xe000u32 { "?" } else { std.text.from_scalar(c) }) }
+        }
+        if best.is_empty() || system == 3u64 && language == 0x409u64 { best = s }
+    }
+    best
+}
+
+/// The face of a family nearest to a weight, upright or italic.
+fn nearest(all: Vec<Typeface>, family: str, weight: u32, italic: bool) -> Option<Typeface> {
+    let best: Option<u64> = .None
+    let off = 0u32
+    for i in 0..all.len() {
+        if all[i].family != family || all[i].italic != italic { continue }
+        let d = if all[i].weight > weight { all[i].weight - weight } else { weight - all[i].weight }
+        if best is .None || d < off { best = .Some(i); off = d }
+    }
+    match best { .Some(i) => .Some(all[i].clone()), .None => .None }
+}
+
+/// The first of some families that is installed, as its file's bytes and the face in it.
+fn first_file(names: [str], weight: u32, letter: Option<str>) -> (Vec<u8>, u32) needs { std.sys.Fs, std.sys.Env } {
+    let all = typefaces()
+    for n in names {
+        let .Some(f) = nearest(all, n, weight, false) else { continue }
+        let bytes = std.sys.Fs.read(f.path) ?? Vec.new<u8>()
+        if letter is .Some(l) { if !redwell.scene.covers(bytes, f.index, l) { continue } }
+        if bytes.len() > 0u64 { return (bytes, f.index) }
+    }
+    (Vec.new<u8>(), 0u32)
+}
+
+/// A face with a letter most do not have.
+fn with_letter(c: u32) -> (Vec<u8>, u32) needs { std.sys.Fs, std.sys.Env } {
+    first_file(["Hiragino Sans GB", "Apple SD Gothic Neo", "Arial Unicode MS", "Yu Gothic", "Microsoft YaHei", "Malgun Gothic", "Segoe UI", "Leelawadee UI", "Nirmala UI"], 600u32, .Some(std.text.from_scalar(c)))
+}
+
+test "the names in a font" {
+    let t: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0u8, 30u8]
+    // Macintosh, then Windows in English: "Ab" and "Cd".
+    for b in [0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 0u8] { t.push(b) }
+    for b in [0u8, 3u8, 0u8, 1u8, 4u8, 9u8, 0u8, 1u8, 0u8, 4u8, 0u8, 2u8] { t.push(b) }
+    for b in [65u8, 98u8, 0u8, 67u8, 0u8, 100u8] { t.push(b) }
+    assert name_of(t, 1u64) == "Cd"
+    assert name_of(t, 16u64) == ""
+}
+
+test "the face nearest to a weight" {
+    let face = Typeface { family: "Serif", exact: "Serif-Regular", weight: 400u32, italic: false, path: "a", index: 0u32 }
+    let all = [face.clone(), Typeface { weight: 700u32, path: "b", ..face.clone() }, Typeface { weight: 400u32, italic: true, path: "c", ..face.clone() }].to_vec()
+    assert nearest(all, "Serif", 600u32, false) == .Some(all[1].clone())
+    assert nearest(all, "Serif", 700u32, true) == .Some(all[2].clone())
+    assert nearest(all, "Sans", 400u32, false) is .None
+}

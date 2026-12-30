@@ -18,7 +18,7 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.desk.socket() is .Some(fd) { sh.fd(fd, .Desk) }
     if s.hidden {
         // Nothing to draw: often enough to keep the voice going.
-        sh.every("tick", std.time.millis(if s.book.len() > 0u64 && s.book[0].playing { 100i64 } else { 500i64 }), .Tick)
+        sh.every("tick", std.time.millis(if s.book.len() > 0u64 && s.book[0].playing || redwell.system.native() { 100i64 } else { 500i64 }), .Tick)
         if s.again { sh.frame() }
         return
     }
@@ -29,7 +29,7 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
 /// covers. Runs after every pass, so `update` and `draw` stay simple.
-priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.sys.Clock, ui.WindowHost, redwell.audio.AudioSink, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwell.system.Native, std.sys.Clock, ui.WindowHost, redwell.audio.AudioSink, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
     s.now_ns = if s.film_ns > 0u64 { s.film_ns } else { r.now_ns() }
     if s.turning.len() == 0u64 && !moving(s) && !stirring(s) { s.last_ns = s.now_ns }
     if r.window(ui.app.MAIN) is .Some(info) {
@@ -189,8 +189,9 @@ priv fn said(name: str, args: str) -> str needs { std.sys.Process } {
     try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
 }
 
-priv fn every_family() -> Map<str, bool> needs { std.sys.Process } {
+priv fn every_family() -> Map<str, bool> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let have = Map.new<str, bool>()
+    if redwell.system.native() { for f in typefaces() { have.insert(f.family.clone(), true) }; return have }
     for line in said("fc-list", ": family").lines() { have.insert(line[0..(line.find(",") ?? line.len())].trim(), true) }
     have
 }
@@ -198,8 +199,10 @@ priv fn every_family() -> Map<str, bool> needs { std.sys.Process } {
 /// The family for everything but the book. `system` is the font the desktop is set to; when that
 /// one is not installed, a face made for small sizes, because the plain default is often DejaVu
 /// Sans, which is very wide.
-priv fn interface_family(name: str) -> str needs { std.sys.Process } {
+priv fn interface_family(name: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if name != redwell.settings.SYSTEM_FONT { return name.clone() }
+    if std.os.target() is .MacOs { return ".AppleSystemUIFont" }
+    if std.os.target() is .Windows { return "Segoe UI" }
     let have = every_family()
     // Prints 'Family Name 11', quotes included.
     let set = said("gsettings", "get org.gnome.desktop.interface font-name").trim().replace("'", "")
@@ -215,7 +218,12 @@ priv fn interface_family(name: str) -> str needs { std.sys.Process } {
 }
 
 /// The file of a family's italic, or the family itself when it has none.
-priv fn slanted(family: str, style: str) -> str needs { std.sys.Process } {
+priv fn slanted(family: str, style: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if redwell.system.native() {
+        let .Some(f) = nearest(typefaces(), family, if style == "italic" { 400u32 } else { 700u32 }, true) else { return family.clone() }
+        // On macOS a face can be named itself, which also finds those that share a file.
+        return if std.os.target() is .MacOs && !f.exact.is_empty() { f.exact } else { f.path }
+    }
     let cmd = std.sys.command("fc-match")
     for a in ["-f", "%{family}|%{file}", "${family}:${style}"] { cmd.args.push(a.clone()) }
     let out = try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
@@ -224,15 +232,17 @@ priv fn slanted(family: str, style: str) -> str needs { std.sys.Process } {
 }
 
 /// The family to set the book in: the chosen one, or the first one offered when it is missing.
-priv fn book_family(name: str, offered: Vec<str>) -> str needs { std.sys.Process } {
+priv fn book_family(name: str, offered: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if every_family().lookup(name) is .None && offered.len() > 0u64 { offered[0].clone() } else { name.clone() }
 }
 
 /// Typefaces that suit long reading; the installed ones are offered in the settings panel. Any
 /// other installed family works too when named in the settings file.
-priv fn installed_families(current: str) -> Vec<str> needs { std.sys.Process } {
+priv fn installed_families(current: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let have = every_family()
     let known = "Bellona Serif|TeX Gyre Pagella|TeX Gyre Schola|TeX Gyre Bonum|TeX Gyre Termes|Literata|Bookerly|EB Garamond|Libertinus Serif|Source Serif 4|Crimson Pro|Merriweather|Charter|Georgia|Noto Serif|DejaVu Serif|Liberation Serif|Bellona Sans|Inter|Noto Sans|DejaVu Sans|Atkinson Hyperlegible|OpenDyslexic"
+    // What macOS and Windows come with.
+    if redwell.system.native() { known = "Bellona Serif|Literata|Iowan Old Style|Palatino|Palatino Linotype|Charter|New York|Athelas|Hoefler Text|Baskerville|Constantia|Cambria|Sitka Text|${known}" }
     let out = Vec.new<str>()
     if have.lookup(current) is .Some(_) && !"|${known}|".contains("|${current}|") { out.push(current.clone()) }
     for name in known.split("|") {
@@ -249,7 +259,7 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
     }
 }
 
-priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
     if more { settle(mut r, mut s) }
     more
@@ -258,7 +268,7 @@ priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs {
 priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
 
 /// Runs passes for `ms` of real time.
-priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let end = r.now_ns() + ms * 1000000u64
     let n = 0u64
     while (r.now_ns() < end || n < 6u64) && n < 100000u64 {
@@ -271,7 +281,7 @@ priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) nee
 struct Tape { dir: str, frames: u64, voice: Option<u64> }
 
 /// Records `ms` of the app at exactly 60 frames a second, however long each frame takes to draw.
-priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let left = ms * 60u64 / 1000u64
     while left > 0u64 {
         s.film_ns = s.film_ns + 16666667u64
@@ -289,7 +299,7 @@ priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape,
     }
 }
 
-priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let double = args[2].ends_with("@2")
     if double { s.sharp = 2.0 }
     let size = args[2].replace("@2", "").split("x")
@@ -384,7 +394,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
     if ok { 0u8 } else { std.sys.Stdio.eprintln("redwell: could not capture"); 1u8 }
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink } {
+pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink } {
     let shot = args.len() >= 3u64 && args[0] == "--shot"
     let desk = if shot { redwell.remote.Remote.none() } else { redwell.remote.Remote.open(true) }
     if desk.taken && args.len() == 0u64 {

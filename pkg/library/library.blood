@@ -89,8 +89,7 @@ priv fn safe_key(name: str) -> str {
 }
 
 priv fn stem(path: str) -> str {
-    let slash = (try path.rfind("/")).ok()
-    let name = match slash { .Some(i) => path[i + 1u64..path.len()].clone(), .None => path.clone() }
+    let name = std.path.file_name(path) ?? path
     let dot = name.rfind(".") ?? name.len()
     name[0..dot].clone()
 }
@@ -257,7 +256,11 @@ pub struct Progress {
 }
 
 pub fn state_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.state_dir() ?? ".", "redwell") }
-pub fn cache_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.cache_dir() ?? ".", "redwell") }
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let dir = std.path.join(std.sys.cache_dir() ?? ".", "redwell")
+    // Windows has one folder for both, and some names are the same.
+    if std.os.target() is .Windows { std.path.join(dir, "cache") } else { dir }
+}
 priv fn config_file(name: str) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(std.sys.config_dir() ?? ".", "redwell"), name)
 }

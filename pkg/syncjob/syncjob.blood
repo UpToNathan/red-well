@@ -51,8 +51,14 @@ pub fn start_linker() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if redwell.library.held("${redwell.library.maps_dir()}/linker.lock") { return }
     let me: Option<str> = try { std.sys.Process.self_path()? }
     let .Some(exe) = me else { return }
-    let worker = std.path.join(std.path.parent(exe) ?? ".", "redwell-sync")
+    let worker = std.path.join(std.path.parent(exe) ?? ".", if std.os.target() is .Windows { "redwell-sync.exe" } else { "redwell-sync" })
     if !(std.sys.Fs.exists(worker) ?? false) { return }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command(worker)
+        cmd.args.push("--serve")
+        let _ = run_alone(cmd)
+        return
+    }
     let cmd = std.sys.command("nice")
     for a in ["-n", "15", worker, "--serve"] { cmd.args.push(a.clone()) }
     let _ = run_alone(cmd)
@@ -61,6 +67,16 @@ pub fn start_linker() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
 /// Starts a program that keeps running by itself. False when it could not be started. A shell in
 /// between hands it over to the system, so that nobody here has to wait for its end.
 pub fn run_alone(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        // Nobody has to wait for a program there.
+        return try {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true })?
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => true
+                .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child); false }
+            }
+        } catch { _ => false }
+    }
     let sh = std.sys.command("sh")
     for a in ["-c", "command -v \"$0\" >/dev/null || exit 1; \"$0\" \"$@\" </dev/null >/dev/null 2>&1 &", cmd.program.clone()] { sh.args.push(a.clone()) }
     for a in cmd.args { sh.args.push(a.clone()) }

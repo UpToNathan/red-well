@@ -257,7 +257,8 @@ fn Session.listen_at(mut s: Session, i: u64) needs { redwell.audio.AudioSink } {
 pub fn Session.follow_link(mut s: Session, href: str) needs { std.sys.Process } {
     if href.starts_with("http:") || href.starts_with("https:") || href.starts_with("mailto:") {
         if s.trial { return }
-        let cmd = std.sys.command("xdg-open")
+        let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else if std.os.target() is .Windows { "rundll32.exe" } else { "xdg-open" })
+        if std.os.target() is .Windows { cmd.args.push("url.dll,FileProtocolHandler") }
         cmd.args.push(href.clone())
         s.note = if redwell.syncjob.run_alone(cmd) { "Opened in the browser." } else { "The link could not be opened: ${href}" }
         return

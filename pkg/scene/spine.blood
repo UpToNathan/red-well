@@ -458,7 +458,7 @@ impl text.font.OutlineSink for Sheet {
 }
 
 /// Whether a face has every letter of `t`.
-priv fn covers(bytes: [u8], index: u32, t: str) -> bool {
+pub fn covers(bytes: [u8], index: u32, t: str) -> bool {
     if bytes.len() == 0u64 { return false }
     let ok: Option<bool> = try {
         let f = text.font.Face.from_bytes(bytes, index)?

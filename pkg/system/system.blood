@@ -1,0 +1,70 @@
+/// Every function here does nothing on Linux, so callers need not ask where they are.
+namespace redwell.system
+
+/// Native calls, in `mac/` and `win/`. All of them belong on the main thread.
+extern service Native {
+    fn dark() -> u32 = "redwell_system_dark"
+    fn begin() -> u32 = "redwell_system_begin"
+    fn icon(png: [u8]) = "redwell_system_icon"
+    fn tell(flags: u32, title: [u8], author: [u8], book: [u8], art: [u8], at_ms: u64, length_ms: u64, speed: u32) = "redwell_system_tell"
+    fn ask(mut value: i64) -> u32 = "redwell_system_ask"
+    fn end() = "redwell_system_end"
+}
+
+/// Whether this system is asked here at all.
+pub fn native() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Whether the system is in dark mode.
+pub fn dark() -> bool needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows { Native.dark() == 1u32 } else { false }
+}
+
+/// Makes this program known. False when another Red Well is open; that one now comes up.
+pub fn begin() -> bool needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows { Native.begin() == 1u32 } else { true }
+}
+
+/// The picture for the menu bar or the tray, as a PNG file.
+pub fn icon(png: [u8]) needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows { Native.icon(png) }
+}
+
+/// Bits of `Playing.flags`.
+pub const OPEN: u32 = 1u32
+pub const PLAYING: u32 = 2u32
+/// The window is there; the icon should be.
+pub const SHOWN: u32 = 4u32
+pub const TRAY: u32 = 8u32
+
+/// What is playing, for the system to show.
+pub struct Playing {
+    pub flags: u32
+    pub title: str
+    pub author: str
+    pub book: str
+    /// The cover, as a file.
+    pub art: str
+    pub at_ms: u64
+    pub length_ms: u64
+    pub speed: u32
+}
+
+pub fn tell(p: Playing) needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
+        Native.tell(p.flags, std.bytes.of_str(p.title), std.bytes.of_str(p.author), std.bytes.of_str(p.book), std.bytes.of_str(p.art), p.at_ms, p.length_ms, p.speed)
+    }
+}
+
+/// The next thing the system asks for, as one of the numbers in `ask.h` and what goes with it.
+pub fn ask() -> Option<(u32, i64)> needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
+        let value = 0i64
+        let what = Native.ask(mut value)
+        if what > 0u32 { return .Some((what, value)) }
+    }
+    .None
+}
+
+pub fn end() needs { Native } {
+    if std.os.target() is .MacOs || std.os.target() is .Windows { Native.end() }
+}

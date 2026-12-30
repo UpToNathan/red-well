@@ -1,12 +1,16 @@
 // Red Well audio output, Windows backend: WASAPI in shared mode. Windows converts to whatever the
 // device wants. One thread feeds it, and moves over when the user picks another device.
 
-#define INITGUID
 #include "../queue.h"
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
-#include <ksmedia.h>
+
+static const CLSID ALL_DEVICES = { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
+static const IID ID_DEVICES = { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
+static const IID ID_CLIENT = { 0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+static const IID ID_RENDER = { 0xf294acfc, 0x3146, 0x4483, { 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+static const GUID FLOATS = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 
 #define LET_GO(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
@@ -42,18 +46,18 @@ static bool dial(IMMDeviceEnumerator *all, Line *l) {
     f.Format.nAvgBytesPerSec = Q.rate * Q.frame_bytes;
     f.Format.cbSize = sizeof f - sizeof f.Format;
     f.Samples.wValidBitsPerSample = 32;
-    f.dwChannelMask = Q.ch == 1 ? KSAUDIO_SPEAKER_MONO : Q.ch == 2 ? KSAUDIO_SPEAKER_STEREO : 0;
-    f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    f.dwChannelMask = Q.ch == 1 ? SPEAKER_FRONT_CENTER : Q.ch == 2 ? SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT : 0;
+    f.SubFormat = FLOATS;
     REFERENCE_TIME late = 0;
     if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eRender, eConsole, &l->dev))
         || FAILED(IMMDevice_GetId(l->dev, &l->id))
-        || FAILED(IMMDevice_Activate(l->dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&l->client))
+        || FAILED(IMMDevice_Activate(l->dev, &ID_CLIENT, CLSCTX_ALL, NULL, (void **)&l->client))
         || FAILED(IAudioClient_Initialize(l->client, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             (REFERENCE_TIME)wanted_ms * 10000, 0, &f.Format, NULL))
         || FAILED(IAudioClient_SetEventHandle(l->client, tick))
         || FAILED(IAudioClient_GetBufferSize(l->client, &l->size))
-        || FAILED(IAudioClient_GetService(l->client, &IID_IAudioRenderClient, (void **)&l->out))) { hang_up(l); return false; }
+        || FAILED(IAudioClient_GetService(l->client, &ID_RENDER, (void **)&l->out))) { hang_up(l); return false; }
     if (SUCCEEDED(IAudioClient_GetStreamLatency(l->client, &late))) l->behind = (uint64_t)late * 100u;
     return true;
 }
@@ -107,7 +111,7 @@ static DWORD WINAPI feeding(void *arg) {
     IMMDeviceEnumerator *all = NULL;
     Line l = { 0 };
     bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
-    bool ok = SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&all)) && dial(all, &l);
+    bool ok = SUCCEEDED(CoCreateInstance(&ALL_DEVICES, NULL, CLSCTX_ALL, &ID_DEVICES, (void **)&all)) && dial(all, &l);
     lock(&Q.mu);
     opened = ok ? 1 : -1;
     ring(&Q.space);

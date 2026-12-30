@@ -162,8 +162,8 @@ pub fn meet(m: Meeting) -> Option<redwell.library.Link> needs { http.Client, std
     }
 }
 
-priv fn introduce(m: Meeting) -> redwell.library.Link needs { http.Client, std.sys.Fs } fails { Trouble } {
-    let name = (try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "another computer" }).trim().clone()
+priv fn introduce(m: Meeting) -> redwell.library.Link needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let name = (try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => std.sys.Env.hostname() ?? "another computer" }).trim().clone()
     let ask = redwell.wire.PairAsk { code: m.code.clone(), device: name }
     let r = answer(http.ClientRequest.post(url(m.port + 1u16, "/v1/pair")).with_json<redwell.wire.PairAsk>(ask))?
     let a = r.json<redwell.wire.PairAnswer>() catch { _ => fail .Odd }

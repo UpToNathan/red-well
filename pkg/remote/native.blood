@@ -1,0 +1,60 @@
+/// macOS and Windows: the same requests and the same news, by function calls (`redwell.system`).
+namespace redwell.remote
+
+fn Remote.begin_native(mut r: Remote) needs { redwell.system.Native } {
+    // The terminal app has no window for the system to hang its controls on.
+    if !r.desktop { return }
+    r.native = true
+    r.taken = !redwell.system.begin()
+    if r.taken { return }
+    redwell.system.icon(unhex(WELL_48))
+    r.in_tray = true
+}
+
+fn Remote.turn_native(mut r: Remote, now: Now, ns: u64) -> Vec<Ask> needs { redwell.system.Native } {
+    let was = r.now.clone()
+    let news = jumped(was, now, r.now_ns, ns) || now != (Now { at_ms: now.at_ms, line: now.line.clone(), volume: now.volume, ..was })
+    r.now = now.clone()
+    r.now_ns = ns
+    if news {
+        let flags = 0u32
+        for f in [(now.open, redwell.system.OPEN), (now.playing, redwell.system.PLAYING), (now.shown, redwell.system.SHOWN), (now.tray, redwell.system.TRAY)] { if f.0 { flags = flags + f.1 } }
+        redwell.system.tell(redwell.system.Playing { flags, title: headline(now), author: now.author.clone(), book: now.title.clone(), art: r.art_path.clone(), at_ms: now.at_ms, length_ms: now.length_ms, speed: now.speed })
+    }
+    let asks: Vec<Ask> = []
+    while redwell.system.ask() is .Some(a) { if read_ask(a.0, a.1, now) is .Some(x) { asks.push(x) } }
+    asks
+}
+
+/// The numbers are those of pkg/system/ask.h.
+priv fn read_ask(what: u32, value: i64, now: Now) -> Option<Ask> {
+    match what {
+        9u32 => return .Some(Ask.Show)
+        10u32 => return .Some(Ask.Toggle)
+        11u32 => return .Some(Ask.Quit)
+        _ => {}
+    }
+    if !now.open { return .None }
+    match what {
+        1u32 => .Some(Ask.Play)
+        2u32 => .Some(Ask.Pause)
+        3u32 => .Some(Ask.PlayPause)
+        4u32 => .Some(Ask.Next)
+        5u32 => .Some(Ask.Previous)
+        6u32 => .Some(Ask.Skip { ms: value })
+        7u32 => if value < 0i64 || value.to_u64() > now.length_ms { .None } else { .Some(Ask.GoTo { ms: value.to_u64() }) }
+        8u32 => if value <= 0i64 { .Some(Ask.Pause) } else { .Some(Ask.Speed { percent: std.num.min(value, 1000i64).to_u32() }) }
+        _ => .None
+    }
+}
+
+test "what macOS and Windows ask for" {
+    let now = Now { open: true, length_ms: 5000u64 }
+    assert read_ask(4u32, 0i64, now) == .Some(Ask.Next)
+    assert read_ask(7u32, 4000i64, now) == .Some(Ask.GoTo { ms: 4000u64 })
+    assert read_ask(7u32, 6000i64, now) is .None
+    assert read_ask(8u32, 0i64, now) == .Some(Ask.Pause)
+    // Without a book only the window can be asked for.
+    assert read_ask(4u32, 0i64, Now {}) is .None
+    assert read_ask(10u32, 0i64, Now {}) == .Some(Ask.Toggle)
+}

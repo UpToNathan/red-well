@@ -68,6 +68,8 @@ fn on_battery() -> bool needs { std.sys.Fs } {
 
 /// Whether Hex is installed: it does the listening.
 pub fn hex_here() -> bool needs { std.sys.Fs, std.sys.Env } {
+    // It is spoken to over a Unix socket, which Blood does not have there.
+    if std.os.target() is .Windows { return false }
     for d in (std.sys.Env.var("PATH") ?? "").split(":") { if !d.is_empty() && (std.sys.Fs.exists("${d}/hex") ?? false) { return true } }
     false
 }

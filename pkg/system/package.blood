@@ -1,0 +1,21 @@
+/// Red Well system: what macOS and Windows are asked for by function calls, where a Linux desktop is
+/// asked over its session bus (see `redwell.bus`): light or dark, media keys and the player on the
+/// lock screen, the icon in the menu bar or the tray, and whether another Red Well is open.
+Package {
+    name: "redwell.system"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["redwell_system_*"]
+        macos: Link {
+            c_sources: ["mac/system_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "MediaPlayer"]
+        }
+        windows: Link {
+            c_sources: ["win/system_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["user32", "shell32", "advapi32", "ole32", "shcore", "runtimeobject"]
+        }
+    } }
+}

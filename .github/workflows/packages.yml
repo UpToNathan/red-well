@@ -62,6 +62,15 @@ jobs:
         if: always()
         run: blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/server pkg/settings pkg/sync pkg/theme pkg/wire
 
+      - name: Identities (once)
+        if: runner.os == 'Windows'
+        run: |
+          inc="/c/Program Files (x86)/Windows Kits/10/Include"; ls "$inc"
+          cd "$inc"/$(ls "$inc" | tail -1)
+          for g in 99fa3ff4 ea98d2f6 ddb0472d 5125316a 00368462 905a0fe1 857309dc 0557e996 44e34f15; do
+            echo "== $g"; grep -rhi -A1 "$g" winrt/windows.media.h winrt/windows.storage.streams.h um/SystemMediaTransportControlsInterop.h winrt/systemmediatransportcontrolsinterop.h 2>/dev/null | head -4
+          done
+
       - name: Look
         if: always()
         run: |
