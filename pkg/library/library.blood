@@ -156,10 +156,14 @@ pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
     Start { items: move items, open, unknown: move unknown }
 }
 
-/// Whether `path` leads to `file`, which has no links in it. A folder in library.txt may have some.
-priv fn same_file(path: str, file: str) -> bool needs { std.sys.Fs } {
-    path == file || (std.path.file_name(path) ?? "") == (std.path.file_name(file) ?? "") && (try { std.path.resolve(path)? } catch { _ => path.clone() }) == file
+/// Whether both lead to the same file. A folder in library.txt may be a link, or on Windows be
+/// written with other slashes.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    if (std.path.file_name(a) ?? "") != (std.path.file_name(b) ?? "") { return false }
+    plain(a) == plain(b)
 }
+priv fn plain(path: str) -> str needs { std.sys.Fs } { std.path.normalize(try { std.path.resolve(path)? } catch { _ => path.clone() }) }
 
 /// Finds every book under `folders` (files are accepted too), pairing audio with text: first the two
 /// that share a folder of their own, then those whose titles and authors agree.
@@ -371,6 +375,19 @@ pub fn set_last_read(key: str, at_ns: i64) needs { std.sys.Fs, std.sys.Env } {
 
 pub fn save_progress(key: str, p: Progress) needs { std.sys.Fs, std.sys.Env } {
     let _ = write_file(progress_path(key), "${p.audio_ms} ${p.sec} ${p.blk} ${p.off}\n")
+}
+
+test "a file is known by any way to it" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "redwell-same-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "A Book.epub"), "x")?
+        let there = std.path.resolve(std.path.join(dir, "A Book.epub"))?
+        assert same_file("${dir}/A Book.epub", there)
+        assert same_file(std.path.join(dir, "A Book.epub"), there)
+        assert !same_file(dir, there)
+        std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 test "pairs editions but not sequels" {

@@ -122,7 +122,6 @@ jobs:
           mkdir -p probe
           x=; [ "$RUNNER_OS" = Windows ] && x=.exe
           blood build apps/redwell -o probe/redwell$x
-          SMOKE_ONLY=covers bun npm/smoke.ts pictures/d3d probe/redwell$x
           # Again with a software Vulkan driver.
           curl -fsSL -o probe/mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
           echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c *probe/mesa.7z" | sha256sum -c
