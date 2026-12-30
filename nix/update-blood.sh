@@ -11,12 +11,12 @@ new=${1:-$(curl -fsSLI -m 30 -o /dev/null -w '%{url_effective}' "$repo/releases/
 [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Could not find Blood's newest release (got \"$new\")." >&2; exit 1; }
 if [ "$new" = "$now" ]; then echo "Blood $now is the newest."; exit 0; fi
 if [ "$check" ]; then echo "Blood $new is out; Red Well uses $now."; exit 0; fi
-[ -z "$(git status --porcelain -- apps pkg nix package.lock)" ] || { echo "There are uncommitted changes; commit them first." >&2; exit 1; }
+[ -z "$(git status --porcelain -- apps pkg nix package.lock workspace.blood)" ] || { echo "There are uncommitted changes; commit them first." >&2; exit 1; }
 
 work=$(mktemp -d)
 log=$work/log
 undo() {
-  git checkout -q -- apps pkg nix package.lock
+  git checkout -q -- apps pkg nix package.lock workspace.blood
   echo "Red Well stays on Blood $now: $1. The last of it:" >&2
   tail -n 25 "$log" >&2
   rm -rf "$work"

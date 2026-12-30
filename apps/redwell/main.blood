@@ -1,5 +1,6 @@
 /// `redwell [folder or file ...]`: the desktop app, or the terminal app where there is no
-/// display. `redwell --tui [...]` is always the terminal app.
+/// display. `redwell --tui [...]` is always the terminal app. `redwell serve`, `pair`, `devices` and
+/// `forget` share the library with other computers; `connect` and `disconnect` use one that is shared.
 namespace redwell
 
 /// The arguments after `--tui`, or nothing when the desktop app should open.
@@ -13,13 +14,49 @@ priv fn for_terminal(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env } {
     .Some(rest)
 }
 
+/// What follows the command; nothing when the first argument is not one of the commands. A folder
+/// with a command's name can still be opened as `./serve`.
+priv fn command(args: Vec<str>) -> Option<(str, Vec<str>)> {
+    let known = Vec.new<str>()
+    for k in ["serve", "pair", "devices", "forget", "connect", "disconnect", "--helper"] { known.push(k.clone()) }
+    if args.len() == 0u64 || !known.contains(args[0]) { return .None }
+    .Some((args[0].clone(), args.slice(1u64, args.len())))
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32) } {
+    provide { std.sys.Host } {
         let args = std.os.args()
-        if for_terminal(args) is .Some(rest) {
-            provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
-        } else {
-            provide { ui.WindowHost } { redwell.desktop.run(args) }
+        if command(args) is .Some(c) {
+            match c.0 {
+                "serve" => { return redwell.server.serve(c.1) }
+                "pair" => { return redwell.server.pair() }
+                "devices" => { return redwell.server.list_devices() }
+                "forget" => { return redwell.server.forget(c.1) }
+                "disconnect" => { return redwell.link.disconnect() }
+                "connect" => {
+                    let .Some(m) = redwell.link.read_connect(c.1) else { return 2u8 }
+                    let met = provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(m.ca.clone()) } { provide { redwell.link.At(m.host.clone()) } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                        redwell.link.meet(m)
+                    } } }
+                    let .Some(l) = met else { return 1u8 }
+                    return provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(l.ca.clone()) } { provide { redwell.link.At(l.host.clone()) } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                        redwell.link.greet(l)
+                    } } }
+                }
+                _ => {
+                    let .Some(l) = redwell.link.load_link() else { return 1u8 }
+                    return provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(l.ca.clone()) } { provide { redwell.link.At(l.host.clone()) } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                        redwell.link.run_helper(l)
+                    } } }
+                }
+            }
+        }
+        provide { redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32) } {
+            if for_terminal(args) is .Some(rest) {
+                provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
+            } else {
+                provide { ui.WindowHost } { redwell.desktop.run(args) }
+            }
         }
     }
 }

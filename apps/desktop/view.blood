@@ -178,10 +178,11 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
     let chapter = if b.audio[0].chapters.len() > 0u64 { b.audio[0].chapters[ci].title.clone() } else { "" }
     let side = if s.w < 760.0 { 120.0f32 } else { 160.0 }
     let status = if !b.error.is_empty() { b.error.clone() }
+        else if !b.hold.is_empty() { b.hold.clone() }
         else if !b.note.is_empty() { b.note.clone() }
         else if !(b.sleep is .Off) { "Sleep: ${b.sleep_text()}" }
         else if b.needs_sync() { if b.sync_paused { "Linking paused at ${b.sync_percent()}%" } else { "Linking voice to text: ${b.sync_percent()}%" } }
-        else { "" }
+        else { b.keep_text() }
     let lost = !b.follow && b.playing && b.map.len() > 0u64
     if narrow(s) {
         let width = std.num.max<f32>(s.w - 28.0, 112.0)
@@ -374,7 +375,7 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Every key, for the `?` card.
-priv fn key_list(reading: bool, skip: i64, tray: bool) -> Vec<(str, str)> {
+priv fn key_list(reading: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, str)> {
     let k = Vec.new<(str, str)>()
     if reading {
         k.push(("Space", "Play or pause"))
@@ -390,6 +391,7 @@ priv fn key_list(reading: bool, skip: i64, tray: bool) -> Vec<(str, str)> {
         k.push(("P", "Speed, volume, skip and sleep timer"))
         k.push(("V", "Back to where the voice is"))
         k.push(("C", "Contents"))
+        if away { k.push(("D", "Keep this book on this computer, or remove it")) }
         k.push(("Tab", "Next link on the page; Enter follows it"))
         k.push(("Backspace", "Back from a link"))
         k.push(("Esc", "Close a panel, or back to the library"))
@@ -400,6 +402,7 @@ priv fn key_list(reading: bool, skip: i64, tray: bool) -> Vec<(str, str)> {
         k.push(("PgUp PgDn", "Three shelves at a time"))
         k.push(("S", "Sort another way"))
         k.push(("G", "Group another way"))
+        if away { k.push(("D", "Keep a server's book on this computer, or remove it")) }
     }
     k.push(("A", "Settings (arrows choose and change)"))
     k.push(("T", "Next theme"))
@@ -420,7 +423,7 @@ priv fn draw_help(s: App, mut v: ui.View<Msg>) {
     v.col("hpos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("help", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 20.0, 350.0) }, h: .Hug, gap: 6.0, style: card }) { mut v =>
             let i = 0u64
-            for k in key_list(s.book.len() > 0u64, s.settings.skip(), s.desk.in_tray) {
+            for k in key_list(s.book.len() > 0u64, s.settings.skip(), s.desk.in_tray, if s.book.len() > 0u64 { s.book[0].item.away } else { redwell.library.any_away(s.items) }) {
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.row("k", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0 }) { mut v =>
                         let n = 0u64
@@ -506,6 +509,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 's' }, none, .Cycle(.Sort))
         v.key(.Char { ch: 'g' }, none, .Cycle(.Group))
     }
+    v.key(.Char { ch: 'd' }, none, .Keep)
     if reading {
         v.key(.Space, none, .PlayPause)
         for m in [ui.Mods {}, ui.Mods { shift: true }] {

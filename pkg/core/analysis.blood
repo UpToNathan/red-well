@@ -25,8 +25,9 @@ pub fn Audiobook.decode_range(mut b: Audiobook, start_ms: u64, end_ms: u64) -> V
     while got < want_frames {
         let p = next_packet(mut b)?
         match p {
-            .None => { break }
-            .Some(pkt) => {
+            // Only whole files are analysed, so nothing is waited for.
+            .End | .Wait => { break }
+            .Packet(pkt) => {
                 if pkt.stream_index == b.stream {
                     if first {
                         let pts = match pkt.timing.pts { .Some(v) => v, .None => 0i64 }

@@ -20,6 +20,8 @@ fn page_count(item: redwell.library.Item) -> f32 needs { std.sys.Fs, std.sys.Env
     let path = "${redwell.library.cache_dir()}/covers/${item.key}.pages"
     let known: Option<u64> = try { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())? }
     if known is .Some(n) { return n.to_f32() }
+    // Before a server's book is here, its playing time has to do.
+    if !item.ready() { return if item.playing_ms > 0u64 { item.playing_ms.to_f32() / 3600000.0 * PAGES_PER_HOUR } else { 300.0 } }
     let n = if item.text.is_empty() { redwell.core.playing_ms(item.audio).to_f32() / 3600000.0 * PAGES_PER_HOUR }
         else { redwell.epub.letters(item.text).to_f32() / LETTERS_PER_PAGE }
     let _ = redwell.library.write_file(path, "${n.to_u64()}")

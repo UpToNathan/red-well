@@ -1,0 +1,28 @@
+namespace redwell.server
+
+test "a device is known by its token until it is forgotten" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/redwell-test-${std.sys.Clock.now()}"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_STATE_HOME", dir)
+            ensure_keys()?
+            let key = std.sys.Fs.read("${server_dir()}/key.pem")?
+            ensure_keys()?
+            assert std.sys.Fs.read("${server_dir()}/key.pem")? == key
+            assert (std.sys.Fs.stat("${server_dir()}/key.pem")?.mode & 0o777u16) == 0o600u16
+            let a = add_device("laptop")?
+            let b = add_device("\x1b[31mphone\n")?
+            assert a != b
+            assert known_token(a) && known_token(b)
+            assert !known_token("")
+            assert !known_token("${a[0..63]}x")
+            assert !known_token(redwell.pairing.token_name(a))
+            assert devices().len() == 2u64
+            assert devices()[1].1.name == "[31mphone"
+            assert forget_device("laptop") == 1u64
+            assert !known_token(a) && known_token(b)
+            assert forget_device("laptop") == 0u64
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

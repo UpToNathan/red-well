@@ -1,0 +1,186 @@
+/// The server's answers. Everything needs the token of a paired device, checked before a request's
+/// body is even read. Books are named by their key and looked up in the library: no path ever comes
+/// from outside, and the only thing a device can change is where a book was left.
+namespace redwell.server
+
+priv const LIBRARY: u32 = 1u32
+priv const FILE: u32 = 2u32
+priv const PLACE: u32 = 3u32
+
+/// How long the library is remembered before the folders are read again.
+priv const SCAN_NS: u64 = 30000000000u64
+
+priv struct Shelf {
+    folders: Vec<str>
+    items: Vec<redwell.library.Item>
+    /// How long each of them plays.
+    playing: Vec<u64>
+    read_ns: Option<u64>
+}
+
+priv fn Shelf.refresh(mut s: Shelf) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.read_ns is .Some(t) && now < t.saturating_add(SCAN_NS) { return }
+    s.read_ns = .Some(now)
+    s.items = redwell.library.scan(if s.folders.len() > 0u64 { s.folders.clone() } else { redwell.library.load_folders() })
+    s.playing.clear()
+    for it in s.items { s.playing.push(if it.audio.is_empty() { 0u64 } else { redwell.core.playing_ms(it.audio) }) }
+}
+
+priv fn Shelf.find(s: Shelf, key: str) -> Option<redwell.library.Item> {
+    for it in s.items { if it.key == key { return .Some(it.clone()) } }
+    .None
+}
+
+/// Length and stamp of a file; zeros without one.
+priv fn measure(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    if path.is_empty() { return (0u64, 0i64) }
+    try { let s = std.sys.Fs.stat(path)?; (s.len, s.modified.ns) } catch { _ => (0u64, 0i64) }
+}
+
+priv fn place_of(key: str) -> redwell.wire.Place needs { std.sys.Fs, std.sys.Env } {
+    let p = redwell.library.load_progress(key)
+    redwell.wire.Place { audio_ms: p.audio_ms, sec: p.sec, blk: p.blk, off: p.off, at_ns: redwell.library.last_read(key) }
+}
+
+priv fn listing(s: Shelf) -> redwell.wire.Listing needs { std.sys.Fs, std.sys.Env } {
+    let out = redwell.wire.Listing { books: Vec.new<redwell.wire.Book>() }
+    for i in 0u64..s.items.len() {
+        let it = s.items[i]
+        if !redwell.wire.good_key(it.key) { continue }
+        let a = measure(it.audio)
+        let t = measure(it.text)
+        out.books.push(redwell.wire.Book {
+            key: it.key.clone(), title: it.title.clone(), author: it.author.clone(), series: it.series.clone(), part: it.part, added_ns: it.added_ns
+            playing_ms: s.playing[i], audio_len: a.0, audio_stamp: a.1, text_len: t.0, text_stamp: t.1
+            map_stamp: measure(redwell.syncjob.files(it.key).map).1, place: place_of(it.key)
+        })
+    }
+    out
+}
+
+/// The bytes a request asks for, `from..to`, at most one block of them. `.None` when they are not
+/// there, or the header is something else than one plain range.
+fn wanted(range: str, total: u64) -> Option<(u64, u64)> {
+    if !range.starts_with("bytes=") { return .None }
+    let ends = range[6..range.len()].clone().split("-")
+    if ends.len() != 2u64 { return .None }
+    let from: Option<u64> = try { std.num.parse_u64(ends[0])? }
+    let .Some(a) = from else { return .None }
+    if a >= total { return .None }
+    let last = total - 1u64
+    if !ends[1].is_empty() {
+        let to: Option<u64> = try { std.num.parse_u64(ends[1])? }
+        let .Some(b) = to else { return .None }
+        if b < a { return .None }
+        last = std.num.min(last, b)
+    }
+    .Some((a, a + std.num.min(last - a + 1u64, redwell.wire.BLOCK)))
+}
+
+/// Answers with part of something `total` long, or all of it when that was asked and is small.
+priv fn portion(req: http.Request, total: u64, kind: str, read: |u64, u64| -> Option<Vec<u8>>) -> http.Response {
+    let whole = req.header("range") is .None
+    if whole && total > redwell.wire.BLOCK { return http.Response.text(400u16, "Ask for a range.") }
+    let span = if whole { (0u64, total) } else {
+        let .Some(r) = wanted(req.header("range") ?? "", total) else {
+            return http.Response.status(416u16).with_header("content-range", "bytes */${total}")
+        }
+        r
+    }
+    let .Some(body) = read(span.0, span.1) else { return http.Response.status(500u16) }
+    if whole { return http.Response.bytes(200u16, move body).with_content_type(kind) }
+    http.Response.bytes(206u16, move body).with_content_type(kind).with_header("content-range", "bytes ${span.0}-${span.1 - 1u64}/${total}")
+}
+
+priv fn file_portion(req: http.Request, path: str, kind: str) -> http.Response needs { std.sys.Fs } {
+    let total = measure(path).0
+    if total == 0u64 { return http.Response.status(404u16) }
+    portion(req, total, kind, { from, to =>
+        let out: Option<Vec<u8>> = try { let fd = std.sys.Fs.open(path, .Read)?; defer std.sys.Fs.close_quiet(move fd); std.sys.Fs.read_exact_at(fd, from, to - from)? }
+        out
+    })
+}
+
+priv fn bytes_portion(req: http.Request, all: Vec<u8>, kind: str) -> http.Response {
+    if all.len() == 0u64 { return http.Response.status(404u16) }
+    portion(req, all.len(), kind, { from, to => .Some(all.slice(from, to)) })
+}
+
+priv fn file(req: http.Request, it: redwell.library.Item, part: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    match part {
+        "audio" => file_portion(req, it.audio, "audio/mp4")
+        "text" => file_portion(req, it.text, "application/epub+zip")
+        "map" => file_portion(req, redwell.syncjob.files(it.key).map, "application/json")
+        "cover" => {
+            let art = if it.text.is_empty() { Vec.new<u8>() } else { redwell.epub.cover_bytes(it.text) }
+            if art.len() == 0u64 && !it.audio.is_empty() { art = redwell.core.read_tags(it.audio, true).cover }
+            bytes_portion(req, art, "application/octet-stream")
+        }
+        "chapters" => {
+            if it.audio.is_empty() { return http.Response.status(404u16) }
+            let raw = Vec.new<u8>()
+            raw.push_bytes(std.json.encode(redwell.core.read_chapters(it.audio)))
+            bytes_portion(req, raw, "application/json")
+        }
+        _ => http.Response.status(404u16)
+    }
+}
+
+/// Longer than any book, in milliseconds.
+priv const TOO_FAR: u64 = 1_000_000_000_000u64
+
+/// Takes over where a device left a book. Its clock may be wrong, so never later than now.
+priv fn take_place(key: str, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let sent: Option<redwell.wire.Place> = try { std.json.decode_bytes<redwell.wire.Place>(body)? }
+    let .Some(p) = sent else { return http.Response.status(400u16) }
+    if p.audio_ms > TOO_FAR { return http.Response.status(400u16) }
+    redwell.library.save_progress(key, redwell.library.Progress { audio_ms: p.audio_ms, sec: p.sec, blk: p.blk, off: p.off })
+    redwell.library.set_last_read(key, std.num.max(0i64, std.num.min(p.at_ns, std.sys.Clock.wall().ns)))
+    http.Response.no_content()
+}
+
+priv fn empty_shelf(folders: Vec<str>) -> std.sync.Mutex<Shelf> {
+    std.sync.Mutex.new<Shelf>(Shelf { folders: folders.clone(), items: Vec.new<redwell.library.Item>(), playing: Vec.new<u64>(), read_ns: .None })
+}
+
+/// The library in `folders`, or in library.txt when there are none.
+pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let shelf: std.sync.Mutex<Shelf> = empty_shelf(folders)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/library", LIBRARY)?
+        b.add(.Get, "/v1/book/{key}/{part}", FILE)?
+        b.add(.Put, "/v1/place/{key}", PLACE, http.RoutePolicy { max_body: .Some(4096u64) })?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if req.bearer() is .Some(t) && known_token(t) { return http.HeadVerdict.for_head(req.head()) }
+        .Reply(http.Response.status(401u16))
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = req.route_id()
+        if id == 0u32 { return http.unmatched_response(req) ?? http.Response.status(404u16) }
+        std.sync.Mutex.with<Shelf, http.Response>(shelf, { mut s =>
+            s.refresh()
+            if id == LIBRARY { return http.Response.json<redwell.wire.Listing>(200u16, listing(s)) }
+            let .Some(it) = s.find(req.param(0u64) ?? "") else { return http.Response.status(404u16) }
+            if id == PLACE { return take_place(it.key, req.body_bytes()) }
+            file(req, it, req.param(1u64) ?? "")
+        })
+    }
+}
+
+test "ranges" {
+    let mb = redwell.wire.BLOCK
+    assert wanted("bytes=0-", 10u64) == .Some((0u64, 10u64))
+    assert wanted("bytes=3-5", 10u64) == .Some((3u64, 6u64))
+    assert wanted("bytes=9-9", 10u64) == .Some((9u64, 10u64))
+    assert wanted("bytes=3-500", 10u64) == .Some((3u64, 10u64))
+    assert wanted("bytes=5-", 5u64 * mb) == .Some((5u64, 5u64 + mb))
+    assert wanted("bytes=0-18446744073709551615", 5u64 * mb) == .Some((0u64, mb))
+    for bad in ["bytes=10-", "bytes=5-3", "bytes=-5", "bytes=", "bytes=0-1,3-4", "bytes=a-b", "bytes=99999999999999999999-", "items=0-1", ""] {
+        assert wanted(bad, 10u64) is .None
+    }
+}

@@ -1,0 +1,94 @@
+/// The one-time code that introduces an app to a server, and what both sides make of it.
+namespace redwell.pairing
+
+/// No I, L, O or U: nothing in a code can be misread.
+priv const LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+priv const CODE_LEN: u64 = 16u64
+
+/// A fresh code: 80 random bits as four groups of four.
+pub fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(CODE_LEN)?
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < CODE_LEN {
+        if i > 0u64 && i % 4u64 == 0u64 { out.push_byte('-') }
+        out.push_byte(LETTERS.byte((raw[i] & 31u8).to_u64()))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// The code as `new_code` made it, however it was typed; `.None` when it cannot be one.
+pub fn clean_code(typed: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let n = 0u64
+    let i = 0u64
+    while i < typed.len() {
+        let c = typed.byte(i)
+        i = i + 1u64
+        if c == '-' || c == ' ' { continue }
+        if c >= 'a' && c <= 'z' { c = c - 32u8 }
+        if c == 'O' { c = '0' }
+        if c == 'I' || c == 'L' { c = '1' }
+        let known = false
+        let k = 0u64
+        while k < LETTERS.len() { if LETTERS.byte(k) == c { known = true }; k = k + 1u64 }
+        if !known || n == CODE_LEN { return .None }
+        if n > 0u64 && n % 4u64 == 0u64 { out.push_byte('-') }
+        out.push_byte(c)
+        n = n + 1u64
+    }
+    if n != CODE_LEN { return .None }
+    (try out.to_str()).ok()
+}
+
+/// The key of the certificate authority that exists only while pairing. Both sides make it from
+/// the code, so each proves to the other that it knows the code before anything is said.
+pub fn pair_key(code: str) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract("red well pairing 1", code)
+    let key: [u8; 32] = [0u8; 32]
+    let round = 0u8
+    loop {
+        let info: [u8; 1] = [round]
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut key) ?? ()
+        // All but one in 2^32 candidates are good keys.
+        if tls.p256_scalar_valid(key) || round == 255u8 { return key }
+        round = round + 1u8
+    }
+}
+
+/// That authority's certificate. The dates are fixed so that both sides make the same one.
+pub fn pair_authority(code: str) -> Vec<u8> fails { tls.CertWriteError } {
+    let serial: [u8; 16] = [7u8; 16]
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Red Well pairing", key: pair_key(code), serial, validity: always() })?
+}
+
+/// From 2020 to 2100: pairing again replaces a certificate, not a date.
+pub fn always() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1577836800i64 * 1000000000i64 }
+        not_after: std.time.Timestamp { ns: 4102444800i64 * 1000000000i64 }
+    }
+}
+
+/// How a server keeps a token: it can check one, but not give one away.
+pub fn token_name(token: str) -> str { std.enc.hex_32(std.crypto.sha256(token)) }
+
+test "codes" {
+    provide { std.sys.Random.Live } {
+        let c = new_code()?
+        assert c.len() == 19u64
+        assert clean_code(c) == .Some(c.clone())
+        assert clean_code(c.lower().replace("-", "")) == .Some(c.clone())
+        assert new_code()? != c
+    }
+    assert clean_code("0000-0000-0000-000o") == .Some("0000-0000-0000-0000")
+    assert clean_code("0000-0000-0000-000") is .None
+    assert clean_code("0000-0000-0000-00000") is .None
+    assert clean_code("0000-0000-0000-000!") is .None
+}
+
+test "each code has its own key" {
+    assert pair_key("AAAA-AAAA-AAAA-AAAA") == pair_key("AAAA-AAAA-AAAA-AAAA")
+    assert pair_key("AAAA-AAAA-AAAA-AAAA") != pair_key("AAAA-AAAA-AAAA-AAAB")
+}

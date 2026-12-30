@@ -1,0 +1,9 @@
+/// Red Well pairing: the one-time code and the certificates made from it.
+Package {
+    name: "redwell.pairing"
+    src: "."
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

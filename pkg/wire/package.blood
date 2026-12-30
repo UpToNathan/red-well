@@ -1,0 +1,6 @@
+/// Red Well wire: what a server and the apps say to each other.
+Package {
+    name: "redwell.wire"
+    src: "."
+    caps: []
+}

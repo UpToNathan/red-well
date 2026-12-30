@@ -40,6 +40,14 @@ pub struct Session {
     /// The user has paused linking voice to text.
     pub sync_paused: bool = false
     pub error: str
+    /// What playback waits for, when the book is on a server; empty when it does not.
+    pub hold: str = ""
+    /// How much of a book that is to stay on this computer is here, in percent.
+    pub keeping: Option<u64> = .None
+    /// The byte of the sound asked for last.
+    priv asked: u64 = 0u64
+    /// Where the book was left, as last read or written: only a change is written again.
+    priv saved: redwell.library.Progress
     /// Percent of the narrator's own speed, and loudness from 0 to 100. Set through `play_as`.
     pub speed: u32 = 100u32
     pub volume: u32 = 100u32
@@ -66,7 +74,8 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
         map: redwell.sync.SyncMap.new(), playing: false
         place: Place { sec: p.sec, blk: p.blk, off: p.off }, follow: true, error: "", back: Vec.new<Place>()
         device_open: false, resume_ms: p.audio_ms, ticks: 0u64
-        map_path: redwell.syncjob.files(item.key).map, map_stamp: 0i64
+        map_path: if item.away { redwell.library.away_file(item.key, "map.json") } else { redwell.syncjob.files(item.key).map }, map_stamp: 0i64
+        saved: p
     }
     if !item.audio.is_empty() {
         let r = try { redwell.core.Audiobook.open(item.audio)? }
@@ -82,7 +91,8 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
             .Err(_) => { s.error = "This EPUB could not be opened." }
         }
     }
-    if s.text.len() > 0u64 && s.place.sec.to_u64() >= s.text[0].sections.len() { s.place = Place {} }
+    if !s.exists(s.place) { s.place = Place {} }
+    if s.has_audio() { s.resume_ms = std.num.min(s.resume_ms, s.duration_ms()) }
     // A book that was never read starts at its first page of text, not at a picture of the cover.
     if s.text.len() > 0u64 && s.place == (Place {}) {
         let n = 0u64
@@ -90,22 +100,32 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
         s.place = Place { sec: n.to_u32() }
         s.fresh = true
     }
-    s.sync_paused = redwell.syncjob.paused()
+    s.sync_paused = !item.away && redwell.syncjob.paused()
+    if item.away && redwell.library.kept(item.key) { s.keeping = .Some(redwell.library.here_percent(item.key)) }
     s.reload_map()
     s
+}
+
+/// Whether the text has such a place: a saved one may be from another edition, or another computer.
+priv fn Session.exists(s: Session, p: Place) -> bool {
+    if s.text.len() == 0u64 { return true }
+    if p.sec.to_u64() >= s.text[0].sections.len() { return false }
+    let blocks = s.text[0].sections[p.sec.to_u64()].blocks
+    p.blk == 0u32 && p.off == 0u32 || p.blk.to_u64() < blocks.len() && p.off.to_u64() <= blocks[p.blk.to_u64()].text.len()
 }
 
 pub fn Session.has_audio(s: Session) -> bool { s.audio.len() > 0u64 }
 pub fn Session.has_text(s: Session) -> bool { s.text.len() > 0u64 }
 
-/// Whether narration and text can be linked but are not fully linked yet.
+/// Whether narration and text can be linked but are not fully linked yet. A server does its own
+/// linking, if it wants to; until it has begun there is nothing to say about it.
 pub fn Session.needs_sync(s: Session) -> bool {
-    s.has_audio() && s.has_text() && (s.map.total_ms == 0u64 || s.map.upto_ms < s.map.total_ms)
+    !(s.item.away && s.map.total_ms == 0u64) && s.has_audio() && s.has_text() && (s.map.total_ms == 0u64 || s.map.upto_ms < s.map.total_ms)
 }
 
 /// Starts the background sync if this book needs it. Reading and listening never wait for it.
 pub fn Session.start_sync(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if s.needs_sync() { redwell.syncjob.start_worker(s.item) } else { false }
+    if !s.item.away && s.needs_sync() { redwell.syncjob.start_worker(s.item) } else { false }
 }
 
 /// 0..100, how much of the narration is linked to the text.
@@ -294,26 +314,75 @@ pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs,
         s.keep_up()
         s.pass_time()
     }
+    if s.item.away { s.fetch() }
+    if s.ticks % (if s.item.away { 33u64 } else { 160u64 }) == 0u64 { s.take_over() }
     if s.ticks % 160u64 == 0u64 { s.save() }
-    if s.ticks % 100u64 == 0u64 && s.needs_sync() {
+    if s.ticks % 100u64 == 0u64 && (s.item.away || s.needs_sync()) {
         s.reload_map()
-        if s.error.is_empty() {
+        if s.error.is_empty() && !s.item.away {
             let why: Option<str> = try { std.sys.Fs.read_text(redwell.syncjob.files(s.item.key).problem)? }
             if why is .Some(w) { s.error = w.trim().clone() }
         }
     }
 }
 
-pub fn Session.save(s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
-    if s.trial { return }
-    redwell.library.save_progress(s.item.key, redwell.library.Progress {
-        audio_ms: s.position_ms(), sec: s.place.sec, blk: s.place.blk, off: s.place.off
-    })
+/// Asks the server for the sound from here on, about once a second and when playback has to wait.
+priv fn Session.fetch(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    let now = s.ticks % 33u64 == 1u64
+    let waits = s.has_audio() && !(s.audio[0].missing is .None)
+    let at = if s.has_audio() { s.audio[0].reading_at() } else { 0u64 }
+    if now || (waits && at != s.asked) { s.asked = at; redwell.library.ask_for(s.item.key, at) }
+    if !waits { s.hold = "" }
+    else if now && s.playing && redwell.audio.AudioSink.queued_bytes() == 0u64 {
+        let why = redwell.library.away_trouble()
+        s.hold = if why.is_empty() { "Fetching the next part…" } else { why }
+    }
+    if s.ticks % 100u64 == 0u64 && s.keeping is .Some(_) { s.keeping = .Some(redwell.library.here_percent(s.item.key)) }
+}
+
+/// Keeps the whole of a server's book on this computer, for when the server is out of reach; or
+/// removes it from here again. Books that are this computer's own stay as they are.
+pub fn Session.toggle_keep(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    if !s.item.away { s.note = "This book is this computer's own already."; return }
+    let on = s.keeping is .None
+    redwell.library.keep(s.item.key, on)
+    s.keeping = if on { .Some(redwell.library.here_percent(s.item.key)) } else { .None }
+    s.note = if on { "" } else { "Removed from this computer once you close it. It stays on the server." }
+}
+
+/// How far keeping the book has come; empty when it is done or was not asked for.
+pub fn Session.keep_text(s: Session) -> str {
+    if s.keeping is .Some(n) && n < 100u64 { "Keeping it here: ${n}%" } else { "" }
+}
+
+priv fn Session.progress(s: Session) -> redwell.library.Progress needs { redwell.audio.AudioSink } {
+    redwell.library.Progress { audio_ms: s.position_ms(), sec: s.place.sec, blk: s.place.blk, off: s.place.off }
+}
+
+/// Goes on from where the book was read meanwhile, on another computer or in the other app, unless
+/// it was moved here too.
+priv fn Session.take_over(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if s.trial || s.playing || s.progress() != s.saved { return }
+    let p = redwell.library.load_progress(s.item.key)
+    if p == s.saved { return }
+    s.seek_ms(p.audio_ms)
+    let to = Place { sec: p.sec, blk: p.blk, off: p.off }
+    if s.exists(to) { s.place = to }
+    s.saved = s.progress()
+}
+
+pub fn Session.save(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    let p = s.progress()
+    if s.trial || p == s.saved { return }
+    s.saved = p
+    redwell.library.save_progress(s.item.key, p)
 }
 
 /// Stops playback and saves; the device is reused by the next book.
 pub fn Session.close(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
     s.save()
+    // Also when nothing moved: this is now the book opened last.
+    if !s.trial { redwell.library.save_progress(s.item.key, redwell.library.load_progress(s.item.key)) }
     if s.playing { s.set_playing(false) }
     if s.device_open { redwell.audio.AudioSink.flush() }
 }

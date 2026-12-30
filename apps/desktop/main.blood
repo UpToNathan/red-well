@@ -68,6 +68,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
         let reading = s.book.len() > 0u64
         if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
         if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
+        if !reading && s.now_ns >= s.caught_ns { s.caught_ns = s.now_ns + 400000000u64; changed = catch_up(mut win, mut s) || changed }
         // One book per pass, the ones in view first.
         if !reading {
             if s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
@@ -377,10 +378,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let settings_path = std.sys.Env.var("REDWELL_SETTINGS") ?? redwell.settings.file_path()
     let settings_text = redwell.settings.read_file(settings_path)
     let items = begin.items.clone()
-    let covers = Vec.new<Cover>()
-    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false, flat_tried: false }) }
+    let covers = blank_covers(items.len())
     let s = App {
-        desk: move desk, hidden: false, again: false, focused: true, items, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
+        desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
         reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None

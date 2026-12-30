@@ -1,0 +1,14 @@
+/// Red Well link: the app's side of a server. Pairs with one, and keeps what the open book needs
+/// in the cache folder. The only package of the apps that uses the network.
+Package {
+    name: "redwell.link"
+    src: "."
+    caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "redwell.wire", caps: [] }
+        Dep { name: "redwell.pairing", caps: [.Fs, .Random] }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+    ]
+}

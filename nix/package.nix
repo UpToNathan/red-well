@@ -84,7 +84,7 @@ stdenv.mkDerivation {
     blood build apps/sync -o redwell-sync
   '';
   doCheck = true;
-  checkPhase = "blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/remote pkg/settings pkg/sync pkg/theme";
+  checkPhase = "blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/server pkg/settings pkg/sync pkg/theme pkg/wire";
   installPhase = ''
     runHook preInstall
     install -Dm755 -t $out/bin redwell redwell-sync

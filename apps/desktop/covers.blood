@@ -34,13 +34,21 @@ priv fn write_thumb(path: str, t: Thumb) needs { std.sys.Fs } {
     } catch { _ => {} }
 }
 
+/// The cover of a server's book, once it has arrived.
+priv fn away_cover(item: redwell.library.Item) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.read(redwell.library.away_file(item.key, "cover"))? } catch { _ => Vec.new<u8>() }
+}
+fn cover_due(item: redwell.library.Item) -> bool needs { std.sys.Fs, std.sys.Env } {
+    item.away && !(std.sys.Fs.exists(redwell.library.away_file(item.key, "cover")) ?? false)
+}
+
 /// The thumbnail for a book, or `.None` when it has no usable cover.
 fn load_thumb(item: redwell.library.Item) -> Option<Thumb> needs { std.sys.Fs, std.sys.Env } {
     let path = "${redwell.library.cache_dir()}/covers/${item.key}.rgba"
     if read_thumb(path) is .Some(t) { return .Some(t) }
     // A book's own cover is upright like the book; audiobook art is square.
-    let raw = if item.text.is_empty() { Vec.new<u8>() } else { redwell.epub.cover_bytes(item.text) }
-    if raw.len() == 0u64 && !item.audio.is_empty() { raw = redwell.core.read_tags(item.audio, true).cover }
+    let raw = if item.away { away_cover(item) } else if item.text.is_empty() { Vec.new<u8>() } else { redwell.epub.cover_bytes(item.text) }
+    if !item.away && raw.len() == 0u64 && !item.audio.is_empty() { raw = redwell.core.read_tags(item.audio, true).cover }
     if raw.len() == 0u64 { return .None }
     let made: Option<Thumb> = try {
         let full = image.decode(raw, image.Caps.default())?

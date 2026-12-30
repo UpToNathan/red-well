@@ -1,0 +1,16 @@
+/// Red Well server: hands out the library to paired apps on other computers. `redwell serve`.
+Package {
+    name: "redwell.server"
+    src: "."
+    caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "redwell.wire", caps: [] }
+        Dep { name: "redwell.pairing", caps: [.Fs, .Random] }
+        Dep { name: "redwell.core", caps: [.Fs], allow_ffi: true }
+        Dep { name: "redwell.epub", caps: [.Fs] }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env], allow_ffi: true }
+    ]
+}

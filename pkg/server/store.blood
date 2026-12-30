@@ -1,0 +1,150 @@
+/// What the server keeps in `<state dir>/redwell/server`, readable by its owner only: its
+/// certificate and key, where it listens, and the devices that were paired with it.
+namespace redwell.server
+
+pub fn server_dir() -> str needs { std.sys.Env } { "${redwell.library.state_dir()}/server" }
+priv fn devices_dir() -> str needs { std.sys.Env } { "${server_dir()}/devices" }
+
+pub enum KeyError { Io, Random, Certificate }
+
+priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { KeyError } {
+    loop {
+        let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .Random }
+        let key: [u8; 32] = [0u8; 32]
+        let i = 0u64
+        while i < 32u64 { key[i] = raw[i]; i = i + 1u64 }
+        if tls.p256_scalar_valid(key) { return key }
+    }
+}
+
+priv fn random_serial() -> [u8; 16] needs { std.sys.Random } fails { KeyError } {
+    let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => fail .Random }
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 { out[i] = raw[i]; i = i + 1u64 }
+    // Certificates want a positive number.
+    out[0u64] = (out[0u64] & 63u8) | 64u8
+    out
+}
+
+/// The certificate for the server's one name under this authority: chain and key, as PEM.
+priv fn issue(ca: Vec<u8>, ca_key: [u8; 32]) -> (Vec<u8>, Vec<u8>) needs { std.sys.Random } fails { KeyError } {
+    let key = random_key()?
+    let serial = random_serial()?
+    try {
+        let leaf = tls.cert_leaf_p256(redwell.wire.HOST, redwell.pairing.always(), ca, ca_key, key, serial)?
+        (tls.cert_pem(leaf), tls.p256_pkcs8_pem(key)?)
+    } catch { _ => fail .Certificate }
+}
+
+/// Makes the server's own certificate authority and certificate, the first time. The authority's
+/// key is forgotten at once, so it can never vouch for another server.
+pub fn ensure_keys() needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { KeyError } {
+    let dir = server_dir()
+    try { redwell.library.private_dir(dir)?; redwell.library.private_dir(devices_dir())? } catch { _ => fail .Io }
+    if std.sys.Fs.exists("${dir}/key.pem") ?? false { return }
+    let ca_key = random_key()?
+    let serial = random_serial()?
+    let ca = try {
+        tls.cert_ca_p256(tls.CertAuthority { common_name: "Red Well", key: ca_key, serial, validity: redwell.pairing.always() })?
+    } catch { _ => fail .Certificate }
+    let made = issue(ca, ca_key)?
+    std.crypto.Wipe.wipe_in_place(mut ca_key)
+    try {
+        redwell.library.write_private("${dir}/ca.pem", tls.cert_pem(ca))?
+        redwell.library.write_private("${dir}/chain.pem", made.0)?
+        redwell.library.write_private("${dir}/key.pem", made.1)?
+    } catch { _ => fail .Io }
+}
+
+/// What `run_tls` presents: this certificate, for the one name there is.
+fn identity(chain: Vec<u8>, key: Vec<u8>) -> tls.ServerConfig fails { KeyError } {
+    let id = try { tls.ServerIdentity.from_pem(chain, key, [redwell.wire.HOST])? } catch { _ => fail .Certificate }
+    tls.ServerConfig { identities: [move id], alpn: ["http/1.1"] }
+}
+
+fn own_identity() -> tls.ServerConfig needs { std.sys.Fs, std.sys.Env } fails { KeyError } {
+    let dir = server_dir()
+    let chain = try { std.sys.Fs.read("${dir}/chain.pem")? } catch { _ => fail .Io }
+    let key = try { std.sys.Fs.read("${dir}/key.pem")? } catch { _ => fail .Io }
+    identity(chain, key)?
+}
+
+/// The identity that only someone with the pairing code accepts, and can be sure of.
+fn pair_identity(code: str) -> tls.ServerConfig needs { std.sys.Random } fails { KeyError } {
+    let ca = try { redwell.pairing.pair_authority(code)? } catch { _ => fail .Certificate }
+    let made = issue(ca, redwell.pairing.pair_key(code))?
+    identity(made.0, made.1)?
+}
+
+/// A paired device. Its file is named by the SHA-256 of its token.
+@derive(std.Json, Eq, Show)
+pub struct Device { pub name: str, pub paired_ns: i64 }
+
+/// Lets a device in from now on, and returns the token it has to show.
+pub fn add_device(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { KeyError } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .Random }
+    let token = std.enc.hex_str(raw)
+    let d = Device { name: plain_name(name), paired_ns: std.sys.Clock.wall().ns }
+    try {
+        redwell.library.private_dir(server_dir())?
+        redwell.library.private_dir(devices_dir())?
+        redwell.library.write_private("${devices_dir()}/${redwell.pairing.token_name(token)}.json", std.json.encode(d))?
+    } catch { _ => fail .Io }
+    token
+}
+
+/// Whether a device with this token is paired. Looks at the disk each time, so `forget` works at
+/// once. Only the token's hash is compared, so how long that takes says nothing about the token.
+pub fn known_token(token: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if token.len() != 64u64 { return false }
+    std.sys.Fs.exists("${devices_dir()}/${redwell.pairing.token_name(token)}.json") ?? false
+}
+
+/// Every paired device with the name of its file.
+pub fn devices() -> Vec<(str, Device)> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<(str, Device)>()
+    let listed = try { std.sys.Fs.list(devices_dir())? } catch { _ => return out }
+    for e in listed {
+        if !e.name.ends_with(".json") { continue }
+        let d: Option<Device> = try { std.json.decode<Device>(std.sys.Fs.read_text("${devices_dir()}/${e.name}")?)? }
+        if d is .Some(x) { out.push((e.name.clone(), x)) }
+    }
+    out.sort_by_key({ d => d.1.paired_ns })
+    out
+}
+
+/// Shuts out every device with this name; how many there were.
+pub fn forget_device(name: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let n = 0u64
+    for d in devices() {
+        if d.1.name != name { continue }
+        let gone = try { std.sys.Fs.remove("${devices_dir()}/${d.0}")?; true } catch { _ => false }
+        if gone { n = n + 1u64 }
+    }
+    n
+}
+
+/// A device's name as it is shown in a terminal: short, and nothing but visible characters.
+fn plain_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < name.len() && out.len() < 40u64 {
+        let c = name.byte(i)
+        if c >= 32u8 && c < 127u8 { out.push_byte(c) }
+        i = i + 1u64
+    }
+    let s = (out.to_str() ?? "").trim().clone()
+    if s.is_empty() { "unnamed" } else { s }
+}
+
+/// Where the running server listens, for `redwell pair`.
+@derive(std.Json, Eq, Show)
+pub struct Listening { pub addr: u32, pub port: u16 }
+
+fn save_listening(l: Listening) needs { std.sys.Fs, std.sys.Env } {
+    redwell.library.write_private("${server_dir()}/listening.json", std.json.encode(l)) ?? ()
+}
+fn load_listening() -> Option<Listening> needs { std.sys.Fs, std.sys.Env } {
+    try { std.json.decode<Listening>(std.sys.Fs.read_text("${server_dir()}/listening.json")?)? }
+}

@@ -9,6 +9,8 @@ struct App {
     /// Media keys.
     desk: redwell.remote.Remote
     items: Vec<redwell.library.Item>
+    /// The server's part of the library.
+    far: redwell.session.Far
     /// The books sorted and grouped; `pick` counts through all of them.
     shelves: Vec<redwell.library.Section>
     pick: u64
@@ -73,6 +75,7 @@ fn fit_of(s: App, cols: u16, rows: u16) -> Fit {
 
 priv fn open_book(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, redwell.audio.AudioSink } {
     if i >= s.items.len() { return }
+    if !s.far.here(s.items[i]) { return }
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
     let _ = b.start_sync()
@@ -87,6 +90,24 @@ priv fn close_book(mut s: App) needs { std.sys.Fs, std.sys.Env, redwell.audio.Au
         s.book[0].close()
         s.book.clear()
         s.pics.clear()
+    }
+}
+
+/// Shows another list when the server has one, and opens the book the reader waits for.
+priv fn watch_server(mut s: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, redwell.audio.AudioSink } {
+    let here = s.far.poll(std.sys.Clock.now())
+    if s.book.len() > 0u64 { return }
+    if s.far.changed {
+        s.far.changed = false
+        let on = if picked(s) is .Some(i) { s.items[i].key.clone() } else { "" }
+        s.items = redwell.library.with_away(s.items)
+        s.shelves.clear()
+        arrange(mut s)
+        let k = 0u64
+        for x in s.shelves { for i in x.items { if s.items[i].key == on { s.pick = k }; k = k + 1u64 } }
+    }
+    if here is .Some(key) {
+        for i in 0u64..s.items.len() { if s.items[i].key == key { open_book(mut s, i); return } }
     }
 }
 
@@ -123,9 +144,9 @@ priv fn library_lines(s: App) -> Vec<Line> {
 
 priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
     v.text("Red Well", .{ bold: true, foreground: ink(s.theme.primary) })
-    v.text("")
+    v.text_untrusted(s.far.line(s.items), .{ width: .Fill, foreground: ink(s.theme.foreground_muted) })
     if s.items.len() == 0u64 {
-        v.text("No books yet. Run `redwell <folder with M4B or EPUB files>` once; the folder is remembered.", .{ wrap: true, width: .Fill })
+        v.text("No books yet. Run `redwell <folder with M4B or EPUB files>` once; the folder is remembered. To read from a server instead, run `redwell pair` there.", .{ wrap: true, width: .Fill })
     }
     let room = if rows > 8u16 { (rows - 7u16).to_u64() } else { 3u64 }
     let lines = library_lines(s)
@@ -256,6 +277,8 @@ priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward ${s.settings.skip()} seconds|x          skip further or less: next choice|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
     for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
+    if s.book.len() == 0u64 && redwell.library.any_away(s.items) { v.text("d          keep a server's book on this computer, or remove it") }
+    if s.book.len() > 0u64 && s.book[0].item.away { v.text("d          keep this book on this computer, or remove it") }
     v.text("t          next theme")
     v.text("h          next highlight color")
     v.text("q          quit")
@@ -314,8 +337,10 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
     }
     let status = ""
     if !s.book[0].error.is_empty() { status = "${s.book[0].error}  " }
+    else if !s.book[0].hold.is_empty() { status = "${s.book[0].hold}  " }
     else if !s.book[0].note.is_empty() { status = "${s.book[0].note}  " }
     else if s.book[0].needs_sync() { status = "Linking narration to text: ${s.book[0].sync_percent()}%  " }
+    else if !s.book[0].keep_text().is_empty() { status = "${s.book[0].keep_text()}  " }
     if s.reader.narration(s.book[0]) is .Later { .. } { status = "${status}not narrated, enter skips ahead  " }
     if !s.book[0].follow && s.book[0].playing { status = "${status}v: back to the narration  " }
     if s.full { v.text(status, .{ foreground: muted }); return }
@@ -342,7 +367,7 @@ priv fn heed(mut s: App) needs { std.sys.Net, std.sys.Clock, redwell.audio.Audio
     }
 }
 
-priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     s.frame = s.frame + 1u64
     if s.frame % 60u64 == 0u64 { 
         s.settings = redwell.settings.Settings.parse(redwell.settings.read_file(s.settings_path))
@@ -351,6 +376,7 @@ priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Ne
     if s.mode.poll() { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
     if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick() }
     heed(mut s)
+    watch_server(mut s)
     let cols = v.width()
     let rows = v.height()
     s.rows = rows.to_u64()
@@ -400,6 +426,8 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if s.book.len() == 0u64 {
         if list_move(ev, page_rows(s)) is .Some(by) { s.pick = step(s.pick, by, s.items.len()); return .Redraw }
         if hit(ev, terminal.KEY_ENTER) { if picked(s) is .Some(i) { open_book(mut s, i) }; return .Redraw }
+        if hit(ev, terminal.KEY_ESCAPE) { s.far.opening = ""; s.far.note = ""; return .Redraw }
+        if hit(ev, 'd') { if picked(s) is .Some(i) { s.far.toggle_keep(s.items[i]) }; return .Redraw }
         if hit(ev, 's') || hit(ev, 'g') {
             s.settings.cycle(if hit(ev, 's') { redwell.settings.Field.Sort } else { .Group })
             let _ = s.settings.save(s.settings_path)
@@ -450,6 +478,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, 'z') { s.book[0].cycle_sleep(); return .Redraw }
     if hit(ev, '[') { s.book[0].skip_chapter(-1i64); return .Redraw }
     if hit(ev, ']') { s.book[0].skip_chapter(1i64); return .Redraw }
+    if hit(ev, 'd') { s.book[0].toggle_keep(); return .Redraw }
     if hit(ev, 'v') { s.book[0].return_to_voice(); return .Redraw }
     .None
 }
@@ -464,7 +493,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let mode = redwell.theme.Mode.open()
     let theme = settings.colors(theme_path, mode.dark)
     let state = App {
-        desk: redwell.remote.Remote.open(false), items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
+        desk: redwell.remote.Remote.open(false), items: begin.items.clone(), far: redwell.session.Far.new(false), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
         reader: redwell.session.Reader.new(), settings, settings_path, theme, mode, theme_path, frame: 0u64
         help: false, toc: false, full: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
     }

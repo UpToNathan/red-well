@@ -4,4 +4,8 @@
 /// `pkg/core`: audiobook engine. `apps/*`: binaries.
 Workspace {
     members: ["pkg/**", "apps/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

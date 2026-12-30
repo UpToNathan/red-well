@@ -3,6 +3,7 @@
 namespace redwell.core
 
 /// One chapter of an audiobook, in milliseconds from the start of the book.
+@derive(std.Json)
 pub struct Chapter {
     pub title: str
     pub start_ms: u64
@@ -36,6 +37,11 @@ pub struct Audiobook {
     priv dm: media.container.Mp4Demuxer
     priv win: std.bytes.Bytes
     priv win_at: u64
+    /// Which parts of a file that is still arriving are here; empty for a whole file.
+    priv have: str
+    /// The byte playback waits for, and the sample it belongs to.
+    pub missing: Option<u64>
+    priv held: Option<media.container.Mp4SampleRef>
     priv dec: media.audio.aac.Decoder
     priv asc: Vec<u8>
     priv stream: u32
@@ -122,19 +128,56 @@ priv fn index_file(path: str) -> media.container.Mp4Demuxer needs { std.sys.Fs }
     }
 }
 
+/// The chapters alone; none when the file cannot be read.
+pub fn read_chapters(path: str) -> Vec<Chapter> needs { std.sys.Fs } {
+    try { read_meta(index_file(path)?)?.chapters } catch { _ => Vec.new<Chapter>() }
+}
+
 /// How much of the file is read at a time: about half a minute of a typical audiobook.
 priv const WINDOW: u64 = 262_144
 
-/// The next packet of the audio track, or `.None` at the end of the book.
-priv fn next_packet(mut b: Audiobook) -> Option<media.core.Packet> needs { std.sys.Fs } fails { media.core.Error } {
+/// A file whose bytes are still arriving has another one beside it, named FILE.have: a byte for each
+/// block of `HAVE_BLOCK` bytes, 1 once that block is there. How much there is to read from `at`.
+priv const HAVE_BLOCK: u64 = 1_048_576
+priv fn arrived(have: str, at: u64, want: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = at / HAVE_BLOCK
+    let map = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(have, .Read)?
+    let got = try { std.sys.Fs.read_at(fd, first, (at + want - 1u64) / HAVE_BLOCK - first + 1u64, mut map)? }
+    std.sys.Fs.close(move fd)?
+    match got { .Ok(_) => {}, .Err(e) => fail e }
+    let n = 0u64
+    while n < map.len() && map.view_of()[n] == 1u8 { n = n + 1u64 }
+    if n == 0u64 { 0u64 } else { std.num.min(want, (first + n) * HAVE_BLOCK - at) }
+}
+
+enum Next {
+    Packet(media.core.Packet)
+    /// The end of the book.
+    End
+    /// Not here yet: see `missing`.
+    Wait
+}
+
+/// The next packet of the audio track.
+fn next_packet(mut b: Audiobook) -> Next needs { std.sys.Fs } fails { media.core.Error } {
     loop {
-        let .Some(s) = b.dm.next_sample()? else { return .None }
+        let s = if b.held is .Some(h) { h } else {
+            let .Some(n) = b.dm.next_sample()? else { return .End }
+            n
+        }
+        b.held = .None
         if s.stream_index != b.stream { continue }
         let have = b.win_at + b.win.len()
         if s.offset < b.win_at || s.offset + s.size > have {
+            let want = if s.size > WINDOW { s.size } else { WINDOW }
+            if !b.have.is_empty() && s.size > 0u64 {
+                want = arrived(b.have, s.offset, want) catch { _ => fail .Io }
+                if want < s.size { b.held = .Some(s); b.missing = .Some(s.offset); return .Wait }
+                b.missing = .None
+            }
             b.win.clear()
             b.win_at = s.offset
-            let want = if s.size > WINDOW { s.size } else { WINDOW }
             try {
                 let fd = std.sys.Fs.open(b.path, .Read)?
                 let got = try { std.sys.Fs.read_at(fd, s.offset, want, mut b.win)? }
@@ -146,7 +189,7 @@ priv fn next_packet(mut b: Audiobook) -> Option<media.core.Packet> needs { std.s
         let at = s.offset - b.win_at
         let payload = Vec.with_capacity_u8(s.size)
         payload.push_bytes(b.win.view_of()[at..at + s.size])
-        return .Some(media.core.Packet {
+        return .Packet(media.core.Packet {
             stream_index: s.stream_index
             timing: media.core.Timestamp { pts: .Some(s.pts), dts: .Some(s.pts), duration: .None, time_base: b.tb }
             pos: .Some(s.offset)
@@ -157,6 +200,9 @@ priv fn next_packet(mut b: Audiobook) -> Option<media.core.Packet> needs { std.s
     }
 }
 
+/// Where in the file the sound comes from now: the part that is waited for, or the last one read.
+pub fn Audiobook.reading_at(b: Audiobook) -> u64 { b.missing ?? b.win_at }
+
 /// Opens an M4B/M4A. Fails if the file has no decodable AAC audio stream.
 pub fn Audiobook.open(path: str) -> Audiobook needs { std.sys.Fs } fails { media.core.Error } {
     let dm = index_file(path)?
@@ -164,10 +210,16 @@ pub fn Audiobook.open(path: str) -> Audiobook needs { std.sys.Fs } fails { media
     if !m.found { fail .Unsupported }
     let dec = media.audio.aac.Decoder.from_asc_bytes(m.asc, media.audio.aac.DecodeOptions { initial_padding: m.pre })?
     let rate = dec.output_sample_rate()
+    let have = "${path}.have"
+    if std.sys.Fs.exists(have) ?? false {
+        // Their titles may lie among the sound.
+        let kept: Option<Vec<Chapter>> = try { std.json.decode<Vec<Chapter>>(std.sys.Fs.read_text("${path}.chapters")?)? }
+        if kept is .Some(c) { m.chapters = c }
+    } else { have = "" }
     if m.duration_ms == 0 && m.chapters.len() > 0 { m.duration_ms = m.chapters[m.chapters.len() - 1].end_ms }
     Audiobook {
         title: m.title, author: m.author, duration_ms: m.duration_ms, chapters: m.chapters,
-        rate, channels: m.channels, path: path.clone(), dm, win: std.bytes.Bytes.new(), win_at: 0u64, dec, asc: m.asc, stream: m.stream, tb: m.tb,
+        rate, channels: m.channels, path: path.clone(), dm, win: std.bytes.Bytes.new(), win_at: 0u64, have, missing: .None, held: .None, dec, asc: m.asc, stream: m.stream, tb: m.tb,
         pre: m.pre, post: m.post, tail: Vec.new<u8>(), eof: false, skip: 0u64,
         want_start: .None, base_frames: 0u64, sink_base: 0u64, speed: 100u32, stretch: Stretch.new(1.0, rate, m.channels)
     }
@@ -259,16 +311,17 @@ priv fn feed(mut b: Audiobook, pkt: media.core.Packet) needs { redwell.audio.Aud
 }
 
 /// Decodes and queues audio until about `target_ms` of it is buffered. Never blocks on the
-/// device. Returns `false` once the whole book has been queued.
+/// device. Returns `false` once the whole book has been queued. Queues less when `missing`.
 pub fn Audiobook.pump(mut b: Audiobook, target_ms: u32) -> bool needs { redwell.audio.AudioSink, std.sys.Fs } fails { media.core.Error } {
     let want = b.rate.to_u64() * b.channels.to_u64() * 4u64 * target_ms.to_u64() / 1000u64
     while !b.eof && redwell.audio.AudioSink.queued_bytes() < want {
         match next_packet(mut b)? {
-            .None => {
+            .Wait => { return true }
+            .End => {
                 b.eof = true
                 if b.speed != 100u32 { let _ = redwell.audio.AudioSink.write(b.stretch.finish()) }
             }
-            .Some(pkt) => { feed(mut b, pkt)? }
+            .Packet(pkt) => { feed(mut b, pkt)? }
         }
     }
     !b.eof
@@ -295,6 +348,8 @@ pub fn Audiobook.seek_ms(mut b: Audiobook, ms: u64) needs { redwell.audio.AudioS
     let preroll = 4096u64
     let from = if target > preroll { target - preroll } else { 0u64 }
     let ts = media.core.rescale_ts(from.to_i64(), media.core.Rational { num: 1, den: b.rate.to_i64() }, b.tb, .NearHalfUp)?
+    b.held = .None
+    b.missing = .None
     b.dm.seek(.Some(b.stream), ts, media.container.SeekFlags { backward: true })?
     // From the very start the decoder should honor the encoder's initial padding again.
     let pad = if from == 0 { b.pre } else { 0u32 }

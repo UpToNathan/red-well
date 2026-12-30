@@ -141,6 +141,7 @@ fn trim(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
 fn stand(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     s.covers[i].tried = true
     s.loaded = s.loaded + 1u64
+    s.covers[i].due = cover_due(s.items[i])
     let art = load_thumb(s.items[i])
     if art is .Some(t) { s.covers[i].w = t.w.to_f32(); s.covers[i].h = t.h.to_f32() }
     let deep = depth_of(page_count(s.items[i]))
@@ -150,6 +151,45 @@ fn stand(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, std.sys.
         s.covers[i].deep = deep
         s.covers[i].front_w = size.w
     }
+}
+
+/// Takes up what came from the server: another list of books, and covers that were not there yet.
+/// True when something looks different now.
+fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    if s.far.changed {
+        s.far.changed = false
+        let on = if s.pick < s.order.len() { s.items[s.order[s.pick]].key.clone() } else { "" }
+        for c in s.covers {
+            if !c.solid.is_none() { win.release_image(c.solid) }
+            if !c.image.is_none() { win.release_image(c.image) }
+        }
+        s.items = redwell.library.with_away(s.items)
+        s.covers = blank_covers(s.items.len())
+        s.open_ix = 0u64
+        s.order.clear()
+        s.pick = 0u64
+        s.arranged = s.arranged + 1u64
+        arrange(mut s)
+        for i in 0u64..s.items.len() { if s.items[i].key == on { s.pick = place_of(s, i) } }
+        return true
+    }
+    let any = false
+    for i in 0u64..s.covers.len() {
+        if !s.covers[i].due || cover_due(s.items[i]) { continue }
+        if !s.covers[i].solid.is_none() { win.release_image(s.covers[i].solid) }
+        s.covers[i].solid = ui.ImageId.none()
+        s.covers[i].tried = false
+        s.covers[i].due = false
+        s.waiting = true
+        any = true
+    }
+    any
+}
+
+fn blank_covers(n: u64) -> Vec<Cover> {
+    let out = Vec.new<Cover>()
+    for _ in 0u64..n { out.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false, flat_tried: false }) }
+    out
 }
 
 /// Height of the tallest cover on a shelf, so shelves of square covers are lower than others.
@@ -412,7 +452,9 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
             if s.wood.len() > 0u64 { v.row("grain", ui.Box { w: .Fill, h: .Fill }) { mut v => v.image("g", ui.Size { w: std.num.max<f32>(s.w, GRAIN_W.to_f32()), h: LIBRARY_HEAD }, s.wood[s.wood.len() - 1u64].board) } }
         }
         v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + 8.0, right: SIDE - 2.0, bottom: if wooden(s) { 2.0 } else { 0.0 } } }) { mut v =>
-            v.text("n", if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }, v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_TEXT, FACE_UI) }))
+            let far = s.far.line(s.items)
+            let count = if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }
+            v.text("n", if far.is_empty() { count } else { "${count}  ·  ${far}" }, v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_TEXT, FACE_UI) }))
             v.space()
             // In a narrow window both are still in the settings panel and on the keyboard.
             if s.w > 460.0 {
@@ -543,7 +585,7 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
         draw_head(s, mut v, c)
         if s.items.len() == 0u64 {
             let sub = muted(s, mut v, T_TEXT, .Left)
-            v.col("none", ui.Box { pad: ui.Insets.xy(SIDE + 8.0, 16.0) }) { mut v => v.text("t", "No books yet. Start Red Well with your book folders, for example: redwell ~/Audiobooks ~/Books", sub) }
+            v.col("none", ui.Box { pad: ui.Insets.xy(SIDE + 8.0, 16.0) }) { mut v => v.text("t", "No books yet. Start Red Well with your book folders, for example: redwell ~/Audiobooks ~/Books. To read from a server instead, run redwell pair there.", sub) }
             return
         }
         let rows = s.shelf.shown()

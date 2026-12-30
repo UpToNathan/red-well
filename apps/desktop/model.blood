@@ -41,6 +41,8 @@ enum Msg {
     Help
     ScrubTo { at: f32, done: bool }
     Voice
+    /// Keep a server's book on this computer, or remove it.
+    Keep
     /// The window's close button; put the window away; the desktop has something to say.
     Close
     Hide
@@ -69,6 +71,8 @@ struct Cover {
     front_w: f32
     tried: bool
     flat_tried: bool
+    /// Stands there in plain cloth until its cover arrives from the server.
+    due: bool = false
 }
 
 /// What was on screen when a page turn began.
@@ -98,6 +102,10 @@ struct App {
     again: bool
     focused: bool
     items: Vec<redwell.library.Item>
+    /// The server's part of the library.
+    far: redwell.session.Far
+    /// When to look for more of it.
+    caught_ns: u64
     covers: Vec<Cover>
     /// Counts books made ready for the shelf; `waiting` while some near the view are not.
     loaded: u64
@@ -221,6 +229,7 @@ fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.E
 
 fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if i >= s.items.len() { return }
+    if !s.far.here(s.items[i]) { return }
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
     b.trial = s.trial
@@ -230,6 +239,13 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
     s.open_ix = i
     s.pick = place_of(s, i)
     s.book.push(move b)
+}
+
+/// Opens the book the reader is waiting for once it is here.
+priv fn watch_server(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(key) = s.far.poll(s.now_ns) else { return }
+    if s.book.len() > 0u64 { return }
+    for i in 0u64..s.items.len() { if s.items[i].key == key { open_book(mut s, i); return } }
 }
 
 /// Turn speed: a full turn takes about half a second, slowing toward the end.
@@ -391,10 +407,16 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
         .Quit => { close_book(mut s); c.quit(); return }
         .Close => { close_window(mut s, mut c); return }
         .Hide => { hide(mut s); return }
+        .Keep => {
+            if s.book.len() > 0u64 { s.book[0].toggle_keep() }
+            else if s.pick < s.order.len() { s.keys = true; s.far.toggle_keep(s.items[s.order[s.pick]]) }
+            return
+        }
         .Desk => { heed(mut s, mut c); return }
         .Tick => {
             if s.mode.poll() { apply_settings(mut s) }
             watch_files(mut s)
+            watch_server(mut s)
             if s.book.len() > 0u64 {
                 s.book[0].play_as(s.settings.speed, s.settings.volume)
                 s.book[0].tick()
@@ -411,6 +433,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
     if m is .Back && s.tuning { s.tuning = false; return }
     if m is .Back && s.playback { s.playback = false; return }
     if m is .Enter && s.book.len() == 0u64 { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
+    if m is .Back { s.far.opening = "" }
     if s.book.len() == 0u64 { return }
     match m {
         .Back => { if s.contents { s.contents = false } else { close_book(mut s) } }
@@ -464,6 +487,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
                 s.scrub = .None
             } else { s.scrub = .Some(at) }
         }
+        .Keep => {}
         .Voice => { s.book[0].return_to_voice() }
         .Link(d) => { if s.book[0].has_text() && s.front.len() == 0u64 { s.reader.step_link(mut s.book[0], d) } }
         .GoBack => { let _ = s.book[0].go_back() }

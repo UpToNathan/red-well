@@ -17,6 +17,9 @@ on Linux, plus libpulse.
 | `sync`, `syncjob` | aligner and map; the background job that builds it |
 | `bus` | a small D-Bus client: calls, answers, signals and names |
 | `remote` | media keys and player controls (MPRIS), and the tray icon with its menu |
+| `wire`, `pairing` | what server and apps say to each other; the one-time code and the certificates made from it |
+| `server` | `redwell serve` and `pair`: keys, paired devices, and the answers |
+| `link` | the other side: `connect`, and the helper process that fetches a server's books into the cache |
 | `session` | one open book: playback, place, following the voice, contents |
 
 Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwell-sync`, started by it),
@@ -34,6 +37,11 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   fails the job stops and says so; there is no fallback to anything else. Hex gives no timestamps, so
   word times inside a window are estimated and corrected by the alignment.
 - **One window**: starting the desktop app while it is open, or only in the tray, brings that one up.
+- **Server** ([SERVER.md](SERVER.md)): ordinary HTTPS, so other kinds of clients can follow. The apps never
+  touch the network: a helper process does (`redwell --helper`, started by them, gone a minute after them),
+  and they read what it puts in the cache folder. A slow or broken network cannot stall or crash reading.
+  `library/away.blood` describes that folder. A half-fetched M4B has its full length from the start and a
+  list of the blocks that are there, so the same code opens it; playback waits at a missing block.
 - **Blood** moves with `nix/update-blood.sh`: `nix/blood.json` has the version, and everything that
   builds Red Well reads it there.
 - **Audio** is gapless: encoder padding is trimmed.
@@ -54,6 +62,6 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - `blood lint` reports style warnings (mostly caught errors that are dropped on purpose).
 
 ## Checking
-- Tests: `blood test pkg/{bus,epub,layout,library,remote,settings,sync,theme}`
+- Tests: `blood test pkg/{bus,epub,layout,library,link,pairing,remote,server,settings,sync,theme,wire}`
 - `redwell --shot out.png 1180x820 "open=TITLE" next half` draws off-screen; it saves nothing and
   starts no jobs. `REDWELL_SETTINGS` and `REDWELL_THEME` point it at other files.

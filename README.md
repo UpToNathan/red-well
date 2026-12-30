@@ -5,10 +5,21 @@ and turns the pages for you. Written in Blood.
 
     redwell            desktop app, or the terminal app where there is no display
     redwell --tui      terminal app
+    redwell serve      share this computer's library with your other computers
 
 Give it a folder to add it to the library, or a book to open it. Press `?` for the keys.
 Settings and file locations: [docs/SETTINGS.md](docs/SETTINGS.md). Themes: [docs/THEMES.md](docs/THEMES.md).
 How it is built: [docs/DESIGN.md](docs/DESIGN.md).
+
+## Reading on another computer
+The computer with the books runs `redwell serve`. Then, once for each other computer:
+
+    redwell pair                    # on the server: shows a code, good once and for ten minutes
+    redwell connect HOST CODE       # on the other computer
+
+From then on Red Well there shows the server's books beside its own. Sound plays where you are and is
+fetched as you listen; `D` keeps a whole book for when the server is out of reach. Your place in a
+book goes both ways. All of it is in [docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
 
 ## Status
 Early, and Linux only for now. Reading, listening, the shelf, themes and both apps work. Linking voice

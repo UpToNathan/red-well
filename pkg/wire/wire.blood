@@ -1,0 +1,68 @@
+/// What travels between `redwell serve` and an app on another computer: JSON over HTTPS.
+namespace redwell.wire
+
+pub const PORT: u16 = 7390u16
+/// The name in every Red Well server's certificate. It exists nowhere else: an app checks it
+/// against the one certificate authority it was given while pairing, whatever address it dials.
+pub const HOST: str = "server.redwell.internal"
+/// Most bytes in one answer. Files are fetched a block at a time.
+pub const BLOCK: u64 = 1048576u64
+
+/// Where a book was left.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Place {
+    pub audio_ms: u64 = 0u64
+    pub sec: u32 = 0u32
+    pub blk: u32 = 0u32
+    pub off: u32 = 0u32
+    /// When, in nanoseconds since 1970; 0 for never read.
+    pub at_ns: i64 = 0i64
+}
+
+/// One book on the server. A length of 0 means it has no such file; a stamp changes whenever the
+/// file does.
+@derive(std.Json, Eq, Show)
+pub struct Book {
+    pub key: str
+    pub title: str
+    pub author: str
+    pub series: str
+    pub part: u32
+    pub added_ns: i64
+    pub playing_ms: u64
+    pub audio_len: u64
+    pub audio_stamp: i64
+    pub text_len: u64
+    pub text_stamp: i64
+    pub map_stamp: i64
+    pub place: Place
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Listing { pub books: Vec<Book> }
+
+/// Sent once to `redwell pair`, and its answer.
+@derive(std.Json)
+pub struct PairAsk { pub code: str, pub device: str }
+@derive(std.Json)
+pub struct PairAnswer { pub server: str, pub port: u16, pub ca: str, pub token: str }
+
+/// Whether `key` can name a book, and so a file in the cache.
+pub fn good_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 160u64 { return false }
+    let i = 0u64
+    while i < key.len() {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+test "keys that could leave their folder are refused" {
+    assert good_key("The-Glass-Harbor-2")
+    assert !good_key("")
+    assert !good_key("../ca")
+    assert !good_key("a/b")
+    assert !good_key("a.pem")
+}

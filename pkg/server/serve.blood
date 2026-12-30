@@ -1,0 +1,232 @@
+/// `redwell serve`, `redwell pair`, `redwell devices` and `redwell forget`.
+namespace redwell.server
+
+priv const HELP: str = "redwell serve [--lan | --tailscale | --local] [--port N] [folder ...]"
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
+
+/// Where to listen, from the narrowest place to the widest.
+@derive(Copy, Eq)
+enum Reach { Auto, Local, Tailscale, Lan }
+
+priv struct Wish { reach: Reach, port: u16, folders: Vec<str>, bad: bool }
+
+priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
+    let w = Wish { reach: .Auto, port: redwell.wire.PORT, folders: Vec.new<str>(), bad: false }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1u64
+        if a == "--lan" { w.reach = .Lan }
+        else if a == "--tailscale" { w.reach = .Tailscale }
+        else if a == "--local" { w.reach = .Local }
+        else if a == "--port" {
+            let n: Option<u64> = if i < args.len() { try { std.num.parse_u64(args[i])? } } else { .None }
+            i = i + 1u64
+            // The next port up is for pairing.
+            if n is .Some(p) && p > 0u64 && p < 65535u64 { w.port = p.to_u16() } else { w.bad = true }
+        }
+        else if a.starts_with("-") { w.bad = true }
+        else { w.folders.push(try { std.path.resolve(a)? } catch { _ => a.clone() }) }
+    }
+    w
+}
+
+/// Tailscale's address on this computer. Its addresses are all in 100.64.0.0/10, but so are some
+/// mobile networks', so its network device has to be there too.
+priv fn tailscale_addr() -> Option<u32> needs { std.sys.Fs, std.sys.Net } {
+    if !(std.sys.Fs.exists("/sys/class/net/tailscale0") ?? false) { return .None }
+    let all = try { std.sys.Net.local_addrs()? } catch { _ => return .None }
+    for a in all {
+        let n = a.bits()
+        if n >> 22u32 == 0x6440_0000u32 >> 22u32 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn dotted(a: u32) -> str { std.sys.Ipv4Addr.from_bits(a).text() }
+
+/// Small limits: a device sends a few short lines at a time.
+priv fn limits(addr: u32, port: u16) -> http.ServerConfig {
+    http.ServerConfig {
+        addr, port, max_conns: 64u64, drain_ms: 2000u64, handshake_timeout_ms: 5000u64
+        config: http.Config { max_body: 8192u64, max_head: 8192u64, max_headers: 32u64, idle_ms: 30000u64, read_progress_ms: 10000u64 }
+    }
+}
+
+/// Runs until it is told to stop.
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let w = read_wish(args)
+    if w.bad { std.sys.Stdio.eprintln("usage: ${HELP}"); return 2u8 }
+    let ready = try { ensure_keys()?; true } catch { _ => false }
+    if !ready { std.sys.Stdio.eprintln("redwell: could not make this server's keys in ${server_dir()}"); return 1u8 }
+    let addr = http.LOOPBACK
+    if w.reach == Reach.Lan { addr = http.ANY_ADDR } else if w.reach != Reach.Local {
+        let found = tailscale_addr()
+        if found is .None && w.reach == Reach.Tailscale { say("Waiting for Tailscale.") }
+        while found is .None && w.reach == Reach.Tailscale { std.sys.Clock.sleep(std.time.seconds(3)); found = tailscale_addr() }
+        if found is .Some(a) { addr = a }
+    }
+    say(if addr == http.ANY_ADDR { "Red Well serves your library on port ${w.port} to every network this computer is on." }
+        else if addr == http.LOOPBACK { "Red Well serves your library on port ${w.port} of this computer only. With --lan, other computers on your network can reach it." }
+        else { "Red Well serves your library on port ${w.port} over Tailscale (${dotted(addr)})." })
+    say("Only paired devices get in: `redwell pair` lets one in.")
+    save_listening(Listening { addr, port: w.port })
+    let ran = try { run_library(limits(addr, w.port), w.folders)? }
+    match ran {
+        .Ok(_) => 0u8
+        .Err(e) => { std.sys.Stdio.eprintln(why(e, w.port)); 1u8 }
+    }
+}
+
+priv enum ServeError { Keys, Bind, Run }
+
+priv fn why(e: ServeError, port: u16) -> str {
+    match e {
+        .Keys => "redwell: this server's certificate cannot be used"
+        .Bind => "redwell: port ${port} cannot be used; is another server running?"
+        .Run => "redwell: the server stopped unexpectedly"
+    }
+}
+
+priv fn run_library(move limits: http.ServerConfig, folders: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { ServeError } {
+    let id = try { own_identity()? } catch { _ => fail .Keys }
+    provide { tls.Unaudited, Shelves(folders.clone()), http.Exchange.FromAppGated, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        run_tls(move limits, move id)?
+    }
+}
+
+priv fn run_tls(move limits: http.ServerConfig, move id: tls.ServerConfig)
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { ServeError } {
+    let secure = try { tls.Tls.open_server(move id)? } catch { _ => fail .Keys }
+    let bound = try { http.BoundServer.bind(move limits)? }
+    match move bound {
+        .Err(_) => { tls.Tls.close_server(move secure); fail .Bind }
+        .Ok(b) => {
+            let (srv, handle) = move b
+            defer handle.release()
+            let signals = try { std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])? }
+            let done = match move signals {
+                .Ok(sig) => {
+                    let r: Option<()> = try srv.run_tls_on_signals(move secure, sig)
+                    std.sys.Signals.close(move sig) ?? ()
+                    r is .Some(_)
+                }
+                .Err(_) => { let r: Option<()> = try srv.run_tls(move secure); r is .Some(_) }
+            }
+            if !done { fail .Run }
+        }
+    }
+}
+
+/// How long a code can be used, and how many wrong ones end it early.
+priv const PAIR_NS: u64 = 600000000000u64
+priv const PAIR_TRIES: u32 = 5u32
+
+@derive(Copy, Eq)
+enum PairEnd { Waiting, Paired, Late, Guessed, Broken }
+
+struct PairDoor {
+    code: str
+    port: u16
+    until: u64
+    wrong: u32
+    end: PairEnd
+    device: str
+}
+
+/// One question and its answer. `.None` refuses.
+priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwell.wire.PairAnswer> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if d.end != PairEnd.Waiting { return .None }
+    if std.sys.Clock.now() >= d.until { d.end = .Late; return .None }
+    if !std.crypto.ct_eq(ask.code, d.code) {
+        d.wrong = d.wrong + 1u32
+        if d.wrong >= PAIR_TRIES { d.end = .Guessed }
+        return .None
+    }
+    let ca: Option<str> = try { std.sys.Fs.read_text("${server_dir()}/ca.pem")? }
+    let .Some(authority) = ca else { d.end = .Broken; return .None }
+    let made: Option<str> = try { add_device(ask.device)? }
+    let .Some(token) = made else { d.end = .Broken; return .None }
+    // The code is spent now, even if the answer gets lost on its way.
+    d.end = .Paired
+    d.device = plain_name(ask.device)
+    .Some(redwell.wire.PairAnswer { server: own_name(), port: d.port, ca: authority, token })
+}
+
+/// What this computer calls itself.
+pub fn own_name() -> str needs { std.sys.Fs } {
+    plain_name((try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "" }).trim())
+}
+
+layer Door(state: std.sync.Shared<std.sync.Mutex<PairDoor>>): http.App, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/v1/pair", 1u32)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() != 1u32 { return http.unmatched_response(req) ?? http.Response.status(404u16) }
+        let sent: Option<redwell.wire.PairAsk> = try { std.json.decode_bytes<redwell.wire.PairAsk>(req.body_bytes())? }
+        let .Some(ask) = sent else { return http.Response.status(400u16) }
+        std.sync.Shared.with_mutex<PairDoor, http.Response>(state, { mut d =>
+            let .Some(a) = d.ask(ask) else { return http.Response.status(403u16) }
+            http.Response.json<redwell.wire.PairAnswer>(200u16, a)
+        })
+    }
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        std.sync.Shared.with_mutex<PairDoor, http.TickAction>(state, { mut d =>
+            if d.end == PairEnd.Waiting && std.sys.Clock.now() >= d.until { d.end = .Late }
+            if d.end == PairEnd.Waiting { .Continue } else { .Stop }
+        })
+    }
+}
+
+/// Lets one device in: shows a code, and waits on the next port up for the device that knows it.
+pub fn pair() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let .Some(at) = load_listening() else { std.sys.Stdio.eprintln("redwell: start `redwell serve` first"); return 1u8 }
+    let made: Option<str> = try { redwell.pairing.new_code()? }
+    let .Some(code) = made else { std.sys.Stdio.eprintln("redwell: no random numbers here"); return 1u8 }
+    let state = std.sync.Shared.new_mutex<PairDoor>(PairDoor { code: code.clone(), port: at.port, until: std.sys.Clock.now() + PAIR_NS, wrong: 0u32, end: .Waiting, device: "" })
+    defer std.sync.Shared.release_mutex<PairDoor>(move state)
+    let port = if at.port == redwell.wire.PORT { "" } else { ":${at.port}" }
+    let host = if at.addr == http.LOOPBACK { "localhost" } else if at.addr == http.ANY_ADDR { own_name() } else { dotted(at.addr) }
+    say("On the other computer, within ten minutes:\n\n    redwell connect ${host}${port} ${code}\n")
+    let ran = try { run_door(at, code, state)? }
+    let end = std.sync.Shared.with_mutex<PairDoor, (PairEnd, str)>(state, { mut d => (d.end, d.device.clone()) })
+    if ran is .Err(e) && end.0 != PairEnd.Paired { std.sys.Stdio.eprintln(why(e, at.port + 1u16)); return 1u8 }
+    match end.0 {
+        .Paired => { say("Paired with ${end.1}."); 0u8 }
+        .Late => { std.sys.Stdio.eprintln("redwell: the code was not used in time"); 1u8 }
+        .Guessed => { std.sys.Stdio.eprintln("redwell: too many wrong codes, so this one is void"); 1u8 }
+        .Broken => { std.sys.Stdio.eprintln("redwell: could not write to ${server_dir()}"); 1u8 }
+        .Waiting => 1u8
+    }
+}
+
+priv fn run_door(at: Listening, code: str, state: std.sync.Shared<std.sync.Mutex<PairDoor>>) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { ServeError } {
+    let id = try { pair_identity(code)? } catch { _ => fail .Keys }
+    let few = limits(at.addr, at.port + 1u16)
+    few.max_conns = 8u64
+    few.tick_ms = .Some(200u64)
+    provide { tls.Unaudited, Door(state), http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        run_tls(move few, move id)?
+    }
+}
+
+/// `redwell devices`
+pub fn list_devices() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let all = devices()
+    if all.len() == 0u64 { say("No device is paired. `redwell pair` lets one in.") }
+    for d in all {
+        let since = std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: d.1.paired_ns }, 0i64), "%Y-%m-%d")
+        say("${d.1.name}  (since ${since})")
+    }
+    0u8
+}
+
+/// `redwell forget NAME`
+pub fn forget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() != 1u64 { std.sys.Stdio.eprintln("usage: redwell forget NAME"); return 2u8 }
+    if forget_device(args[0]) == 0u64 { std.sys.Stdio.eprintln("redwell: no device is called ${args[0]}; see `redwell devices`"); return 1u8 }
+    say("${args[0]} can no longer reach this library.")
+    0u8
+}
