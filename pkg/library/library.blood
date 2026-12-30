@@ -119,6 +119,23 @@ priv fn split_name(name: str) -> (str, str) {
     }
 }
 
+/// Title and author of an EPUB without an audiobook. Its file name is used where that says the same as
+/// the book does, for it is often tidier; otherwise the book knows best.
+priv fn named(file: str, title: str, author: str) -> (str, str) {
+    let parts = split_name(file)
+    if title.trim().is_empty() || (!parts.1.is_empty() && same_book(parts.0, "", title, "")) { return parts }
+    (title.trim().clone(), author.trim().clone())
+}
+
+test "a book is called what it says, whatever its file is called" {
+    assert named("b0004", "The Lamp", "Ann Reed") == ("The Lamp", "Ann Reed")
+    assert named("Ann Reed - The Lamp", "The Lamp", "Ann Reed") == ("The Lamp", "Ann Reed")
+    assert named("The Lamp - Ann Reed", "The Lamp (Keeper Series Book 1)", "Reed, Ann") == ("The Lamp", "Ann Reed")
+    assert named("The Lamp - Ann Reed", "The Lamp: A Novel", "Cole, Ben") == ("The Lamp", "Ann Reed")
+    assert named("The Lamp - Ann Reed", "", "") == ("The Lamp", "Ann Reed")
+    assert named("The Lamp", "", "") == ("The Lamp", "")
+}
+
 /// What an app starts with.
 pub struct Start {
     pub items: Vec<Item>
@@ -226,7 +243,8 @@ pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Env } {
             items[i].was.push(key.clone())
             items[i].was.push(old.clone())
         } else {
-            let it = Item { key, title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone(), text_print: k.print.clone() }
+            let called = named(name, k.title, k.author)
+            let it = Item { key, title: called.0.clone(), author: called.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone(), text_print: k.print.clone() }
             if it.key != old { it.was.push(old.clone()) }
             items.push(it)
         }

@@ -1,0 +1,98 @@
+/// Pictures of flat things seen at an angle. The window only draws upright rectangles, so a picture is
+/// shown in narrow upright slices, each a little higher than the one before it. A slice is the whole
+/// picture behind a slot: it is kept once, in full quality, however the thing turns.
+namespace redwell.desktop
+
+/// A flat side as it is seen: its left and its right edge, both upright, with their place across the
+/// window, the height of their middle and how high they are.
+@derive(Copy)
+struct Facet { x0: f32, y0: f32, h0: f32, x1: f32, y1: f32, h1: f32 }
+
+/// How much the edge may jump from one slice to the next, in points, and the most slices there are.
+const JUMP: f32 = 0.3
+const SLICES: f32 = 96.0
+
+/// Place, middle and height at `d` of the way from the left edge to the right, on the thing itself.
+priv fn Facet.at(f: Facet, d: f32) -> (f32, f32, f32) {
+    let z0 = 1.0 / std.num.max<f32>(f.h0, 0.5)
+    let z1 = 1.0 / std.num.max<f32>(f.h1, 0.5)
+    let z = std.num.max<f32>(z0 + (z1 - z0) * d, std.num.min<f32>(z0, z1) * 0.5)
+    let t = d * z1 / z
+    (f.x0 + (f.x1 - f.x0) * t, f.y0 + (f.y1 - f.y0) * t, 1.0 / z)
+}
+
+/// Part of a picture: `whole` is where all of it would be, and it is seen inside `slot`.
+priv fn draw_slot(mut v: ui.View<Msg>, id: u64, image: ui.ImageId, whole: ui.Rect, slot: ui.Rect, look: ui.StyleId, clip: ui.StyleId) {
+    let x = std.num.max<f32>(slot.x, 0.0)
+    let y = std.num.max<f32>(slot.y, 0.0)
+    let w = slot.x + slot.w - x
+    let h = slot.y + slot.h - y
+    if w <= 0.0 || h <= 0.0 { return }
+    v.row_ix(id, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.stack("slot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: clip }) { mut v =>
+            v.col("in", ui.Box { w: .Fixed { pt: std.num.max<f32>(whole.x + whole.w - x, 0.01) }, h: .Fixed { pt: std.num.max<f32>(whole.y + whole.h - y, 0.01) }, align: .End, justify: .End }) { mut v =>
+                v.image_styled("i", ui.Size { w: whole.w, h: whole.h }, image, look)
+            }
+        }
+    }
+}
+
+/// Shows a side of a book on `f`. `dark` is how much light is missing, and `shade` a black picture for
+/// that. `leans` is how far the book leans here, which moves its top aside.
+fn draw_facet(mut v: ui.View<Msg>, id: u64, shot: Shot, f: Facet, leans: f32, dark: f32, shade: ui.ImageId, alpha: f32) {
+    let image = shot.image
+    let at = shot.at
+    let face = shot.face
+    if image.is_none() || f.x1 - f.x0 < 0.25 || alpha <= 0.0 { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    let look = v.style(ui.Style { opacity: alpha })
+    let dim = v.style(ui.Style { opacity: std.num.min<f32>(dark, 1.0) * alpha })
+    let shaded = dark > 0.004 && !shade.is_none()
+    let left = if shot.cut { 0.0 } else { (at.x - face.x) / face.w }
+    let right = if shot.cut { 1.0 } else { (at.x + at.w - face.x) / face.w }
+    // How much more it leans than in the picture, and how much what is cut out of that does.
+    let lean = leans - shot.lean
+    let own = if shot.cut { leans } else { lean }
+    if std.f32.abs(lean) > 0.002 || std.f32.abs(own) > 0.002 {
+        // In flat slices, each a little to the side of the one below.
+        let h = (f.h0 + f.h1) * 0.5
+        let mid = (f.y0 + f.y1) * 0.5
+        let sy = h / face.h
+        let sx = (f.x1 - f.x0) / face.w
+        let all = mid - h * 0.5 - (face.y - at.y) * sy
+        let top = if shot.cut { mid - h * 0.5 } else { all }
+        let high = if shot.cut { h } else { at.h * sy }
+        let n = std.num.min<f32>(std.f32.ceil(std.f32.abs(own) * high / JUMP), SLICES)
+        let k = 0.0f32
+        while k < n {
+            let y = top + high * k / n
+            let up = mid - y - high * 0.5 / n
+            let aside = up * own
+            let whole = ui.Rect.new(f.x0 + (at.x - face.x) * sx - up * lean, all, at.w * sx, at.h * sy)
+            draw_slot(mut v, id + k.to_u64() * 2u64, image, whole, if shot.cut { ui.Rect.new(f.x0 - aside, y, f.x1 - f.x0, high / n) } else { ui.Rect.new(whole.x, y, whole.w, high / n) }, look, clip)
+            if shaded { let r = ui.Rect.new(f.x0 - aside, y, f.x1 - f.x0, high / n); draw_slot(mut v, id + k.to_u64() * 2u64 + 1u64, shade, r, r, dim, clip) }
+            k = k + 1.0
+        }
+        return
+    }
+    let jump = std.f32.abs(f.h1 - f.h0) * 0.5 + std.f32.abs(f.y1 - f.y0)
+    let n = std.num.max<f32>(std.num.min<f32>(std.f32.ceil(jump / JUMP), SLICES), 1.0)
+    let k = 0.0f32
+    while k < n {
+        let d0 = left + (right - left) * k / n
+        let d1 = left + (right - left) * (k + 1.0) / n
+        let a = f.at(d0)
+        let b = f.at(d1)
+        let m = f.at((d0 + d1) * 0.5)
+        let sx = (b.0 - a.0) * n / ((right - left) * face.w)
+        let sy = m.2 / face.h
+        let whole = ui.Rect.new(a.0 - (d0 * face.w + face.x - at.x) * sx, m.1 - m.2 * 0.5 - (face.y - at.y) * sy, at.w * sx, at.h * sy)
+        draw_slot(mut v, id + k.to_u64() * 2u64, image, whole, if shot.cut { ui.Rect.new(a.0, m.1 - m.2 * 0.5, b.0 - a.0, m.2) } else { ui.Rect.new(a.0, whole.y, b.0 - a.0, whole.h) }, look, clip)
+        if shaded {
+            let from = std.num.max<f32>(a.0, f.x0)
+            let r = ui.Rect.new(from, m.1 - m.2 * 0.5, std.num.min<f32>(b.0, f.x1) - from, m.2)
+            draw_slot(mut v, id + k.to_u64() * 2u64 + 1u64, shade, r, r, dim, clip)
+        }
+        k = k + 1.0
+    }
+}

@@ -48,6 +48,8 @@ fn arrange(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     s.sections = redwell.library.arrange(s.items, read, redwell.library.Sort.at(s.settings.pick(.Sort)), redwell.library.Group.at(s.settings.pick(.Group)))
     s.order.clear()
     for x in s.sections { for i in x.items { s.order.push(i) } }
+    s.case.places = Vec.filled<u64>(s.items.len(), 0u64)
+    for k in 0u64..s.order.len() { s.case.places[s.order[k]] = k }
     s.waiting = true
     // Nothing moved: the shelves stay as they are.
     if s.shelf_for.arranged > 0u64 && s.shelf_for.arranged % 256u64 == how + 1u64 && same_order(s) == before { s.arranged = s.shelf_for.arranged }
@@ -63,6 +65,7 @@ priv fn same_order(s: App) -> str {
 
 /// Where library item `i` stands in the current order.
 fn place_of(s: App, i: u64) -> u64 {
+    if i < s.case.places.len() { let k = s.case.places[i]; if k < s.order.len() && s.order[k] == i { return k } }
     let k = 0u64
     while k < s.order.len() {
         if s.order[k] == i { return k }
@@ -94,6 +97,7 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwe
         while s.case.lifted.len() > 0u64 { drop_lifted(mut win, mut s, 0u64) }
         s.case.over = .None
         s.case.rested = .None
+        s.case.stood.clear()
         s.items = redwell.library.with_away(s.items)
         s.covers = blank_covers(s.items.len())
         s.open_ix = 0u64
@@ -147,6 +151,7 @@ fn row_h(s: App, row: u64) -> f32 {
 
 fn row_top(s: App, row: u64) -> f32 {
     if spines(s) { return row_h(s, 0u64) * row.to_f32() }
+    if s.case.tops.len() == s.rows.len() && row < s.rows.len() { return s.case.tops[row] }
     let top = 0.0f32
     let r = 0u64
     while r < row { top = top + row_h(s, r); r = r + 1u64 }
@@ -160,19 +165,25 @@ fn row_of(s: App, k: u64) -> u64 {
     r
 }
 
+/// Compartments side by side in the spine view.
+fn cell_cols(s: App) -> u64 { std.num.max(std.f32.round(s.w / 182.0).to_u64(), 1u64) }
+
 /// Lays the shelves out again when the window, the covers or the order changed, keeping the scroll.
 /// True when books are somewhere else now.
 fn fit_shelf(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel } {
     // A compartment is about as wide as in the hand-made drawing it was fitted for.
-    let cols = if spines(s) { std.num.max(std.f32.round(s.w / 182.0).to_u64(), 1u64) } else { std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64) }
+    let cols = if spines(s) { cell_cols(s) } else { std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64) }
     let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s), spines: spines(s), low: s.low || s.shelf_for.low }
     if want == s.shelf_for { return false }
     let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged || want.spines != s.shelf_for.spines
-    if moved { keep_still(mut win, mut s) }
+    let flies = moved && can_shift(s)
+    let turns = want.spines != s.shelf_for.spines
+    if flies { begin_shift(mut win, mut s) } else if moved { keep_still(mut win, mut s) }
     let sized = want.w != s.shelf_for.w || want.h != s.shelf_for.h
     let at = if want.spines != s.shelf_for.spines { 0i64 } else { s.shelf.offset() }
     s.shelf_for = want
     s.rows.clear()
+    s.case.tops.clear()
     if want.spines { stand_rows(mut s, cols) } else { cover_rows(mut s, cols) }
     let hs = Vec.new<f32>()
     let total = 0.0f32
@@ -191,10 +202,15 @@ fn fit_shelf(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redw
         s.rows.push(ShelfRow { first: last, end: last, named: false })
         hs.push(row_h(s, r))
     }
+    let y = 0.0f32
+    for h in hs { s.case.tops.push(y); y = y + h }
     s.shelf = build_list(hs, s.h - LIBRARY_HEAD)
     let _ = s.shelf.scroll_to(at)
+    // From spines to covers and back, what was in the middle of the window stays there.
+    if flies && turns { stay_near(mut s) }
     if moved && s.keys { show_pick(mut s) }
     write_labels(win, mut s)
+    if flies { start_shift(mut win, mut s) }
     moved || sized
 }
 
@@ -304,7 +320,7 @@ fn shelf_rect(s: App, i: u64) -> ui.Rect {
 
 /// Colors of the bookcase. Titles are written on the board, in whatever is readable there.
 /// `name` is for group names, on the wall.
-priv struct Case { wall: u32, board: u32, ink: u32, soft: u32, name: u32 }
+struct Case { wall: u32, board: u32, ink: u32, soft: u32, name: u32 }
 
 priv fn case_colors(s: App) -> Case {
     if !wooden(s) { return Case { wall: s.theme.background, board: s.theme.background, ink: s.theme.foreground, soft: s.theme.foreground_muted, name: s.theme.foreground } }
@@ -367,11 +383,17 @@ priv fn draw_views(s: App, mut v: ui.View<Msg>, c: Case) {
 /// The pictures of one shelf, and over them those of places that books were taken from.
 priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
     let each = s.w / s.shelf_for.cols.to_f32()
+    let moves = s.case.shift.on
+    let late = false
+    for p in 0u64..parts_of(s) { if piece_image(s, row, p) is .Some(i) { if i.1 < 1.0 { late = true } } else { late = true } }
+    if moves || late {
+        v.row("bare", ui.Box { w: .Fill, h: .Fill }) { mut v => if piece_image(s, row, BARE) is .Some(i) { v.image("p", ui.Size { w: s.w, h: high }, i.0) } }
+    }
     v.row("pieces", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         for p in 0u64..parts_of(s) {
             let w = if spines(s) { std.num.min(TOGETHER, s.shelf_for.cols - p * TOGETHER).to_f32() * each } else { s.w }
             v.col_ix(p, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
-                if piece_image(s, row, p) is .Some(i) { v.image_styled("p", ui.Size { w, h: high }, i.0, v.style(ui.Style { opacity: i.1 })) }
+                if piece_image(s, row, p) is .Some(i) { v.image_styled("p", ui.Size { w, h: high }, i.0, v.style(ui.Style { opacity: if !moves || s.case.shift.is_quiet(row, p) { i.1 } else { s.case.shift.fill } })) }
             }
         }
     }
@@ -380,14 +402,14 @@ priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
         let at = gap_at(s, g.part)
         let x = at.0
         let w = at.1
-        v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image_styled("g", ui.Size { w, h: high }, g.image, v.style(ui.Style { opacity: g.seen })) }
+        v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image_styled("g", ui.Size { w, h: high }, g.image, v.style(ui.Style { opacity: g.seen * (if moves { s.case.shift.fill } else { 1.0 }) })) }
     }
 }
 
 /// A title on the shelves, at its place from the top of the first one.
 @derive(Copy, Eq)
 enum Says { Title, Author, Group, Count }
-struct Label { says: Says, x: f32, y: f32, text: str, voice: Option<f32> }
+struct Label { says: Says, x: f32, y: f32, text: str, voice: Option<f32>, book: u64 }
 
 priv fn font_of(l: Says) -> ui.Font {
     match l {
@@ -434,45 +456,48 @@ fn write_labels(win: ui.Window, mut s: App) needs { ui.WindowHost } {
             if many {
                 let f = font_of(.Group)
                 let wide = win.measure_text(title, f.size_pt, f.face, "")
-                s.case.labels.push(Label { says: .Count, x: at + wide + 7.0, y: top + 21.0, text: "${x.items.len()}", voice: .None })
+                s.case.labels.push(Label { says: .Count, x: at + wide + 7.0, y: top + 21.0, text: "${x.items.len()}", voice: .None, book: NO_BOOK })
             }
-            s.case.labels.push(Label { says: .Group, x: at, y: top + 16.0, text: title, voice: .None })
+            s.case.labels.push(Label { says: .Group, x: at, y: top + 16.0, text: title, voice: .None, book: NO_BOOK })
         }
         let high = row_h(s, row)
         for k in r.first..r.end {
             let it = s.items[s.order[k]]
             let at = SIDE + (k - r.first).to_f32() * each + 8.0
-            s.case.labels.push(Label { says: .Title, x: at, y: top + high - BOARD + 8.0, text: fitted(win, it.title, .Title, card(s)), voice: .None })
-            s.case.labels.push(Label { says: .Author, x: at, y: top + high - BOARD + 9.0, text: fitted(win, it.author, .Author, card(s) - 18.0), voice: if it.audio.is_empty() { .None } else { .Some(card(s)) } })
+            s.case.labels.push(Label { says: .Title, x: at, y: top + high - BOARD + 8.0, text: fitted(win, it.title, .Title, card(s)), voice: .None, book: s.order[k] })
+            s.case.labels.push(Label { says: .Author, x: at, y: top + high - BOARD + 9.0, text: fitted(win, it.author, .Author, card(s) - 18.0), voice: if it.audio.is_empty() { .None } else { .Some(card(s)) }, book: s.order[k] })
         }
         top = top + high
     }
 }
 
-/// The titles that are in a stretch of the shelves, `up` its top.
-priv fn draw_labels(mut v: ui.View<Msg>, labels: Vec<Label>, c: Case, up: f32, high: f32) {
+/// The titles that are in a stretch of the shelves, `up` its top; those of books only with `books`.
+fn draw_labels(mut v: ui.View<Msg>, labels: Vec<Label>, c: Case, up: f32, high: f32, books: bool) {
+    for i in 0u64..labels.len() {
+        let l = labels[i]
+        if l.y >= up && l.y - up < high && (books || l.book == NO_BOOK) { draw_label(mut v, i, l, c, l.x, l.y - up, 1.0) }
+    }
+}
+
+/// One of them, at (x, y) and seen by `alpha`.
+fn draw_label(mut v: ui.View<Msg>, id: u64, l: Label, c: Case, x: f32, y: f32, alpha: f32) {
     let title = v.style(ui.Style { color: .Some(rgb(c.ink)), font: font_of(.Title) })
     let by = v.style(ui.Style { color: .Some(rgb(c.soft)), font: font_of(.Author) })
     let group = v.style(ui.Style { color: .Some(rgb(c.name)), font: font_of(.Group) })
     let count = v.style(ui.Style { color: .Some(rgb(c.name).with_alpha(0.85)), font: font_of(.Count) })
-    for i in 0u64..labels.len() {
-        let l = labels[i]
-        let y = l.y - up
-        if y < 0.0 || y >= high { continue }
-        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: l.x, top: y } }) { mut v =>
-            match l.says {
-                .Title => { v.text("t", l.text, title) }
-                .Group => { v.text("t", l.text, group) }
-                .Count => { v.text("t", l.text, count) }
-                .Author => {
-                    // Under the title, however high that comes out.
-                    v.col("a", ui.Box { w: if l.voice is .Some(w) { .Fixed { pt: w } } else { .Hug }, h: .Hug, gap: 1.0 }) { mut v =>
-                        v.text("over", " ", title)
-                        v.row("by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("t", l.text, by)
-                            v.space()
-                            if l.voice is .Some(_) { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
-                        }
+    v.row_ix(id, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: x, top: y }, style: v.style(ui.Style { opacity: alpha }) }) { mut v =>
+        match l.says {
+            .Title => { v.text("t", l.text, title) }
+            .Group => { v.text("t", l.text, group) }
+            .Count => { v.text("t", l.text, count) }
+            .Author => {
+                // Under the title, however high that comes out.
+                v.col("a", ui.Box { w: if l.voice is .Some(w) { .Fixed { pt: w } } else { .Hug }, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("over", " ", title)
+                    v.row("by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("t", l.text, by)
+                        v.space()
+                        if l.voice is .Some(_) { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
                     }
                 }
             }
@@ -487,7 +512,7 @@ priv fn draw_still(s: App, mut v: ui.View<Msg>, c: Case) {
     v.stack("still", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { group_opacity: true, opacity: t.seen, clip_children: true }) }) { mut v =>
         v.row("wall", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.wall))) }) }) { mut v => v.space() }
         for i in 0u64..t.pics.len() { lay(mut v, i, t.pics[i].0, t.pics[i].1, (0.0, 0.0), 1.0) }
-        v.stack("names", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { top: LIBRARY_HEAD } }) }) { mut v => draw_labels(mut v, t.labels, c, t.up, s.h) }
+        v.stack("names", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { top: LIBRARY_HEAD } }) }) { mut v => draw_labels(mut v, t.labels, c, t.up, s.h, true) }
     }
 }
 
@@ -499,7 +524,8 @@ priv fn draw_spines(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
         v.stack_ix(col, ui.Box { w: .Fixed { pt: each }, h: .Fill }) { mut v =>
             let cell = row * s.shelf_for.cols + col
             let edge = 0.0f32
-            for t in s.case.stands {
+            for n in s.rows[row].first..std.num.min(s.rows[row].end, s.case.stands.len()) {
+                let t = s.case.stands[n]
                 if t.cell != cell || t.book >= s.order.len() { continue }
                 let i = s.order[t.book]
                 let o = home_of(s, i).outline(book_size(s, i))
@@ -517,7 +543,7 @@ priv fn draw_spines(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
 }
 
 /// A cover by itself, or a plate in its place.
-priv fn draw_flat(s: App, mut v: ui.View<Msg>, i: u64, c: Case) {
+priv fn draw_alone(s: App, mut v: ui.View<Msg>, i: u64, c: Case) {
     let size = front_size(s, i)
     v.row("flat", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v =>
         if !s.covers[i].image.is_none() { v.image("cover", size, s.covers[i].image) }
@@ -530,11 +556,12 @@ priv fn draw_covers(s: App, mut v: ui.View<Msg>, row: u64, high: f32, c: Case) {
     let r = s.rows[row]
     // Without boards, titles are on the wall.
     let on = if s.case.broken { Case { wall: c.wall, board: c.board, ink: c.name, soft: c.name, name: c.name } } else { c }
-    v.stack("names", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_labels(mut v, s.case.labels, on, row_top(s, row), high) }
+    let moves = s.case.shift.on && !s.case.shift.is_quiet(row, 0u64)
+    v.stack("names", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: if moves { s.case.shift.fill } else { 1.0 } }) }) { mut v => draw_labels(mut v, s.case.labels, on, row_top(s, row), high, !moves) }
     v.row("books", ui.Box { w: .Fill, h: .Fill, gap: col_gap(s), align: .End, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
         for k in r.first..r.end {
             let i = s.order[k]
-            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 } }) { mut v => if s.case.broken { draw_flat(s, mut v, i, c) } else { v.space() } }
+            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 } }) { mut v => if s.case.broken { draw_alone(s, mut v, i, c) } else { v.space() } }
             v.on_click(.TakeUp(i))
             v.describe_click_label("Take ${s.items[i].title} from the shelf")
         }
@@ -571,6 +598,7 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
                 _ => .Pass
             } })
         }
+        draw_shift(s, mut v, c)
         draw_hand(s, mut v, .Near)
         draw_head(s, mut v, c)
         draw_still(s, mut v, c)

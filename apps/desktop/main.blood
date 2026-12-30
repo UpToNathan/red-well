@@ -86,14 +86,10 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
             }
         }
         if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
-            for id in s.art.strips { win.release_image(id) }
-            s.art = CoverArt { book: s.open_ix + 1u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
+            if !s.art.image.is_none() { win.release_image(s.art.image) }
+            s.art = CoverArt { book: s.open_ix + 1u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
             if load_cover(s.items[s.open_ix]) is .Some(t) {
-                let i = 0u64
-                while i < STRIPS {
-                    s.art.strips.push(win.upload_image(strip_pixels(t, i), strip_at(t.w.to_u64(), i + 1u64) - strip_at(t.w.to_u64(), i), t.h.to_u64()))
-                    i = i + 1u64
-                }
+                s.art.image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
                 s.art.ratio = t.h.to_f32() / t.w.to_f32()
                 s.art.cloth = cover_edge(t)
                 s.art.deep = depth_of(page_count(s.items[s.open_ix])) / MAX_DEEP
@@ -140,6 +136,7 @@ priv fn tend_shelves(mut win: ui.Window, mut s: App) -> bool needs { std.sys.Clo
     let stirred = stirring(s)
     tend_hand(mut s)
     changed = tend_case(mut win, mut s) || changed
+    changed = tend_shift(mut win, mut s) || changed
     changed = draw_loose(mut win, mut s) || changed
     note_view(mut s)
     // Another round right away, which then keeps time by itself.
@@ -387,7 +384,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.system.Native, s
         else if a == "covers" {
             // Until every cover is on its shelf.
             let end = r.now_ns() + 20000000000u64
-            while r.now_ns() < end && (s.waiting || s.case.busy || s.case.still.on) { if !pass(mut r, mut s) { return 1u8 } }
+            while r.now_ns() < end && (s.waiting || s.case.busy || s.case.still.on || s.case.shift.on) { if !pass(mut r, mut s) { return 1u8 } }
             wait = 100u64
         }
         else if a == "autoturn" {
@@ -433,7 +430,7 @@ pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, s
     let s = App {
         desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false, low: false }, silk: Silk.none(), order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
