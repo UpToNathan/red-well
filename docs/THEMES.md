@@ -15,7 +15,8 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
     "foreground_muted": "#6172b0",
     "primary": "#2e7de9",
     "primary_foreground": "#e1e2e7",
-    "highlight": "#8c6c3e",
+    "highlight": "#c4b08f",
+    "highlight_foreground": "#14223f",
     "shelf": "#7c9cc4",
     "shelf_foreground": "#142a55",
     "wall": "#4d617a",
@@ -34,7 +35,8 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
   mode as it changes. A side the file leaves out uses the built-in colors.
 - Red Well never guesses a color from the others; it only mixes shades of the ones it has. Only
   `background` and `foreground` are required on each side, and must be light or dark to match it. A
-  color left out is the built-in one, except `highlight`, which is `primary`.
+  color left out is the built-in one, except `highlight`, which is `primary`, and
+  `highlight_foreground`, which is black or white.
 - A file with one set of colors and no `light` or `dark` counts for the side its colors suit.
   Unknown keys are ignored.
 
@@ -42,7 +44,7 @@ desktop theme manager can own it as one of its outputs, by writing it or by syml
 | --- | --- |
 | `background`, `foreground` | The page and its text |
 | `foreground_muted` | Less important text: page numbers, times, hints |
-| `highlight` | The band behind the words being read aloud |
+| `highlight`, `highlight_foreground` | The band behind the word being read aloud, fainter behind its sentence; that word |
 | `primary`, `primary_foreground` | Links, headings in the terminal, buttons and the chosen line; the text on them |
 | `surface` | The ground behind an opening book |
 | `surface_raised`, `border` | Panels and their edge |

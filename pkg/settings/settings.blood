@@ -222,7 +222,11 @@ pub fn highlight_choice(ix: u64, own: u32) -> u32 {
 /// The colors to draw with: the chosen theme, with the chosen highlight.
 pub fn Settings.colors(s: Settings, theme_path: str, desktop_dark: bool) -> redwell.theme.Theme needs { std.sys.Fs } {
     let t = redwell.theme.load(s.theme(), theme_path, desktop_dark)
-    t.highlight = s.custom_highlight ?? highlight_choice(s.pick(.Highlight), t.highlight)
+    // A highlight picked here comes with black or white text; the theme's own with the theme's.
+    if s.custom_highlight is .Some(_) || s.pick(.Highlight) > 0u64 {
+        t.highlight = s.custom_highlight ?? highlight_choice(s.pick(.Highlight), t.highlight)
+        t.highlight_foreground = redwell.theme.on(t.highlight)
+    }
     t
 }
 

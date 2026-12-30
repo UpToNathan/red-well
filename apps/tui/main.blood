@@ -207,7 +207,7 @@ priv fn draw_row(s: App, mut v: tui.View<Msg>, page: u64, row: u64, marks: Marks
     if page >= s.reader.pages.len() { return 0u64 }
     let words = s.reader.pages[page].words
     let blocks = s.book[0].text[0].sections[s.reader.sec].blocks
-    let band = ink(redwell.theme.mix(s.theme.background, s.theme.highlight, 30u32))
+    let band = ink(redwell.theme.mix(s.theme.background, s.theme.highlight, 20u32))
     let y = row.to_f32()
     let x = 0u64
     if at.i < words.len() && words[at.i].picture && words[at.i].y < y + 0.5 { at.pic = .Some(words[at.i]); at.i = at.i + 1u64 }
@@ -246,7 +246,7 @@ priv fn draw_row(s: App, mut v: tui.View<Msg>, page: u64, row: u64, marks: Marks
         let link = redwell.text.has(w.look, redwell.text.LINK)
         let italic = redwell.text.has(w.look, redwell.text.ITALIC)
         let bold = w.heading() || redwell.text.has(w.look, redwell.text.BOLD)
-        if now { v.span(txt, .{ background: ink(s.theme.highlight), foreground: ink(redwell.theme.on(s.theme.highlight)), bold: true, italic }) }
+        if now { v.span(txt, .{ background: ink(s.theme.highlight), foreground: ink(s.theme.highlight_foreground), bold: true, italic }) }
         else if on { v.span(txt, .{ background: ink(s.theme.primary), foreground: ink(s.theme.primary_foreground), bold, italic }) }
         else if here { v.span(txt, .{ background: band, foreground: ink(if w.heading() || link { s.theme.primary } else { s.theme.foreground }), bold, italic, underline: link }) }
         else if w.heading() || link { v.span(txt, .{ foreground: ink(s.theme.primary), bold, italic, underline: link }) }

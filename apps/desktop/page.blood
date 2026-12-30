@@ -141,10 +141,11 @@ priv fn draw_pictures(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layou
 priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32, number: u64, spoken: Option<redwell.session.Spoken>) {
     let blocks = s.book[0].text[0].sections[sec].blocks
     let ox = dx + g.pad_x
-    // Highlight first, so the text sits on top: a soft band for the sentence, a stronger word.
+    // Highlight first, so the text sits on top: a soft band for the sentence, a solid one for the word.
     if spoken is .Some(p) && p.sec.to_u64() == sec {
         let sent = redwell.layout.sentence_at(blocks[p.blk.to_u64()].text, p.bs.to_u64())
-        let band = rgb(s.theme.highlight)
+        // Mixed here and not left see-through: the screen blends light, which made it far too strong.
+        let band = rgb(redwell.theme.mix(s.theme.background, s.theme.highlight, 20u32))
         let i = 0u64
         while i < page.words.len() {
             let w = page.words[i]
@@ -157,15 +158,16 @@ priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.P
                     i = i + 1u64
                 }
                 let b = band_of(s, w)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + w.x - 4.0, g.pad_top + b.0, end - w.x + 8.0, b.1), fill: band.with_alpha(0.2), radius: 4.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + w.x - 4.0, g.pad_top + b.0, end - w.x + 8.0, b.1), fill: band, radius: 4.0 })
             }
             i = i + 1u64
         }
-        mark_words(s, mut v, page, g, ox, p.blk, p.bs, p.be, band.with_alpha(0.5))
+        mark_words(s, mut v, page, g, ox, p.blk, p.bs, p.be, rgb(s.theme.highlight))
     }
     let link = rgb(s.theme.primary)
     // The link the keyboard is on.
-    if s.reader.sec == sec && s.turning.len() == 0u64 && s.reader.chosen(s.book[0]) is .Some(c) { mark_words(s, mut v, page, g, ox, c.blk, c.bs, c.be, link.with_alpha(0.28)) }
+    let chosen: Option<redwell.session.Link> = if s.reader.sec == sec && s.turning.len() == 0u64 { s.reader.chosen(s.book[0]) } else { .None }
+    if chosen is .Some(c) { mark_words(s, mut v, page, g, ox, c.blk, c.bs, c.be, link) }
     let ink = rgb(s.theme.foreground)
     for w in page.words {
         if w.picture { continue }
@@ -179,7 +181,11 @@ priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.P
         let base = baseline_of(s, w) - lift
         let at = ui.Rect.new(ox + w.x, g.pad_top + base - t.ascent - (tall - t.natural) * 0.5, w.w + 6.0, tall)
         let font = ui.Font.sized(s.font_pt * scale_of(w.look), face_of(w.look))
-        let _ = v.paint_text(txt[w.bs.to_u64()..w.be.to_u64()], ui.PaintText { at, color: if is_link { link } else { ink }, font })
+        // On a solid band the page's ink would be lost.
+        let color = if chosen is .Some(c) && c.blk == w.blk && w.bs < c.be && w.be > c.bs { rgb(s.theme.primary_foreground) }
+            else if spoken is .Some(p) && p.sec.to_u64() == sec && p.blk == w.blk && w.bs < p.be && w.be > p.bs { rgb(s.theme.highlight_foreground) }
+            else if is_link { link } else { ink }
+        let _ = v.paint_text(txt[w.bs.to_u64()..w.be.to_u64()], ui.PaintText { at, color, font })
     }
     let _ = v.paint_text("${number + 1u64}", ui.PaintText {
         at: ui.Rect.new(dx, g.page_h - 28.0, g.page_w, 15.0), color: rgb(s.theme.foreground_muted)

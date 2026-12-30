@@ -12,8 +12,9 @@ pub struct Theme {
     pub foreground_muted: u32
     pub primary: u32
     pub primary_foreground: u32
-    /// Band behind the sentence and word being read aloud.
+    /// Band behind the word being read aloud, fainter behind its sentence, and that word itself.
     pub highlight: u32
+    pub highlight_foreground: u32
     /// The boards of the bookcase in the library, and the titles on them.
     pub shelf: u32
     pub shelf_foreground: u32
@@ -35,7 +36,7 @@ pub fn light() -> Theme {
     Theme {
         dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
         border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
-        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xb8926bu32, shelf_foreground: 0x1c130bu32,
+        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, highlight_foreground: 0x1f1d1au32, shelf: 0xb8926bu32, shelf_foreground: 0x1c130bu32,
         wall: 0x725a42u32, wall_foreground: 0xf6eee2u32, lamp: 0xffbc76u32
     }
 }
@@ -44,7 +45,7 @@ pub fn dark() -> Theme {
     Theme {
         dark: true, background: 0x15151au32, surface: 0x1e1e25u32, surface_raised: 0x292932u32,
         border: 0x34343fu32, foreground: 0xd3d1cbu32, foreground_muted: 0x85838au32,
-        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32, shelf_foreground: 0xf6eee2u32,
+        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xd9a04au32, highlight_foreground: 0x15151au32, shelf: 0x4b3527u32, shelf_foreground: 0xf6eee2u32,
         wall: 0x2e2018u32, wall_foreground: 0xf6eee2u32, lamp: 0xffbc76u32
     }
 }
@@ -144,6 +145,7 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
     let d = built_in(want_dark)
     let primary = color(text, "primary") ?? d.primary
     let raised = color(text, "surface_raised") ?? d.surface_raised
+    let band = color(text, "highlight") ?? primary
     .Some(Theme {
         dark: want_dark, background: bg, foreground: fg, primary
         surface: color(text, "surface") ?? d.surface
@@ -151,7 +153,8 @@ pub fn Theme.parse(file: str, want_dark: bool) -> Option<Theme> {
         border: color(text, "border") ?? d.border
         foreground_muted: color(text, "foreground_muted") ?? d.foreground_muted
         primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
-        highlight: color(text, "highlight") ?? primary
+        highlight: band
+        highlight_foreground: color(text, "highlight_foreground") ?? on(band)
         shelf: color(text, "shelf") ?? d.shelf
         shelf_foreground: color(text, "shelf_foreground") ?? d.shelf_foreground
         wall: color(text, "wall") ?? d.wall
@@ -188,7 +191,7 @@ test "theme file: required keys, fallbacks, one side only" {
     let v = t ?? light()
     assert v.dark
     assert v.foreground == 0xeeeeeeu32
-    assert v.highlight == 0xff0000u32
+    assert v.highlight == 0xff0000u32 && v.highlight_foreground == on(0xff0000u32)
     assert v.border == dark().border
     // Nothing is guessed from the other colors: the bookcase stays wood under warm lamps.
     assert v.shelf == dark().shelf && v.wall == dark().wall && v.lamp == dark().lamp
