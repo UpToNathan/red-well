@@ -84,9 +84,11 @@ const SHOTS: [string, string[]][] = [
   ["turn", ["covers", "open=Long Shelf", "section=2", "half"]],
   ["voice", ["covers", "open=Three Lamps", "play=3"]],
 ]
-// Each has its own window and card, so two at a time are enough.
-for (let i = 0; i < SHOTS.length; i += 2) {
-  await Promise.all(SHOTS.slice(i, i + 2).map(async ([name, steps]) => {
+// Each has its own window and card, so two at a time are enough; one where Windows has no card and
+// draws everything itself.
+const together = windows ? 1 : 2
+for (let i = 0; i < SHOTS.length; i += together) {
+  await Promise.all(SHOTS.slice(i, i + together).map(async ([name, steps]) => {
     const file = path.join(out, `${name}.png`)
     await rm(file, { force: true })
     const began = Date.now()
