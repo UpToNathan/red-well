@@ -1,0 +1,184 @@
+/// Faster or slower speech at the same pitch.
+///
+/// The sound is cut into short overlapping pieces that are laid down closer together or further
+/// apart. Each piece may slide a few milliseconds to where its waves line up best with the piece
+/// before it, so voices keep their pitch and do not warble (the method is known as WSOLA).
+namespace redwell.core
+
+struct Stretch {
+    /// Input played per output, 1.0 for unchanged.
+    speed: f64
+    channels: u64
+    /// Frames each step adds to the output, and how far a piece may slide either way.
+    hop: u64
+    slide: u64
+    /// Input not yet done with, as frames of `channels` samples, and the same mixed to one channel.
+    wide: Vec<f32>
+    mono: Vec<f32>
+    /// Input frames already dropped from the front of both.
+    gone: u64
+    /// Where the next piece belongs in the input, before sliding.
+    due: f64
+    /// Where the last piece would go on by itself.
+    onward: u64
+}
+
+fn Stretch.new(speed: f64, rate: u32, channels: u32) -> Stretch {
+    Stretch {
+        speed, channels: channels.to_u64(), hop: rate.to_u64() / 50u64, slide: rate.to_u64() / 100u64
+        wide: Vec.new<f32>(), mono: Vec.new<f32>(), gone: 0u64, due: 0.0, onward: 0u64
+    }
+}
+
+/// Takes in float32 PCM and returns what is ready to play.
+fn Stretch.push(mut st: Stretch, pcm: [u8]) -> Vec<u8> {
+    let frame = st.channels * 4u64
+    let n = pcm.len / frame
+    let i = 0u64
+    while i < n {
+        let sum = 0.0f32
+        let c = 0u64
+        while c < st.channels {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(pcm, i * frame + c * 4u64))
+            st.wide.push(x)
+            sum = sum + x
+            c = c + 1u64
+        }
+        st.mono.push(sum)
+        i = i + 1u64
+    }
+    let out = Vec.new<u8>()
+    loop {
+        let have = st.gone + st.mono.len()
+        let want = st.due.to_u64()
+        if want + st.slide + st.hop * 2u64 > have || st.onward + st.hop > have { break }
+        let at = st.best(want)
+        st.lay(at, mut out)
+        st.onward = at + st.hop
+        st.due = st.due + st.hop.to_f64() * st.speed
+        st.drop_used()
+    }
+    out
+}
+
+/// Everything still held back, followed by enough silence to bring the clock to the end.
+fn Stretch.finish(mut st: Stretch) -> Vec<u8> {
+    let quiet = Vec.new<u8>()
+    let n = (st.slide + st.hop * 3u64 + (st.hop.to_f64() * st.speed).to_u64()) * st.channels * 4u64
+    let i = 0u64
+    while i < n { quiet.push(0u8); i = i + 1u64 }
+    st.push(quiet.view_of())
+}
+
+/// The start near `want` whose waves best continue the last piece.
+fn Stretch.best(st: Stretch, want: u64) -> u64 {
+    if st.onward == 0u64 { return want }
+    let low = if want > st.gone + st.slide { want - st.slide } else { st.gone }
+    let high = want + st.slide
+    // Every fourth place first, then the ones around the best of those.
+    let at = st.closest(low, high, 4u64, 4u64)
+    let from = if at > low + 3u64 { at - 3u64 } else { low }
+    st.closest(from, std.num.min(at + 3u64, high), 1u64, 2u64)
+}
+
+/// The most alike start in `low ..= high`, trying every `step`th and comparing every `thin`th sample.
+fn Stretch.closest(st: Stretch, low: u64, high: u64, step: u64, thin: u64) -> u64 {
+    let was = st.onward - st.gone
+    let best = low
+    let top = -1.0e30f32
+    let at = low
+    while at <= high {
+        let here = at - st.gone
+        let same = 0.0f32
+        let power = 1.0e-6f32
+        let i = 0u64
+        while i < st.hop {
+            let b = st.mono[here + i]
+            same = same + st.mono[was + i] * b
+            power = power + b * b
+            i = i + thin
+        }
+        let score = same / std.f32.sqrt(power)
+        if score > top { top = score; best = at }
+        at = at + step
+    }
+    best
+}
+
+/// Fades from the last piece's own continuation into the piece at `at`.
+fn Stretch.lay(st: Stretch, at: u64, mut out: Vec<u8>) {
+    let a = (st.onward - st.gone) * st.channels
+    let b = (at - st.gone) * st.channels
+    let i = 0u64
+    while i < st.hop {
+        let u = (i.to_f32() + 0.5) / st.hop.to_f32()
+        let mix = u * u * (3.0 - 2.0 * u)
+        let c = 0u64
+        while c < st.channels {
+            let k = i * st.channels + c
+            let x = st.wide[a + k] * (1.0 - mix) + st.wide[b + k] * mix
+            out.push_u32_le(x.to_bits())
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+fn Stretch.drop_used(mut st: Stretch) {
+    let next = st.due.to_u64()
+    let from = std.num.min(if next > st.slide { next - st.slide } else { 0u64 }, st.onward)
+    // In lumps, so little is moved about.
+    if from < st.gone + st.hop * 16u64 { return }
+    let n = std.num.min(from - st.gone, st.mono.len())
+    st.mono = st.mono[n..st.mono.len()].to_vec()
+    st.wide = st.wide[n * st.channels..st.wide.len()].to_vec()
+    st.gone = st.gone + n
+}
+
+priv fn hum(rate: u32, hz: f64, frames: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < frames {
+        let x = std.f64.sin(i.to_f64() * hz * 6.283185307179586 / rate.to_f64()).to_f32() * 0.5
+        out.push_u32_le(x.to_bits())
+        out.push_u32_le(x.to_bits())
+        i = i + 1u64
+    }
+    out
+}
+
+test "speech changes length but not pitch" {
+    let rate = 22050u32
+    let sound = hum(rate, 220.0, 44100u64)
+    for speed in [0.5f64, 0.8, 1.5, 2.0, 3.0] {
+        let st = Stretch.new(speed, rate, 2u32)
+        let out = Vec.new<u8>()
+        // In uneven lots, as a decoder hands it over.
+        let at = 0u64
+        while at < sound.len() {
+            let to = std.num.min(at + 8184u64, sound.len())
+            out.push_bytes(st.push(sound[at..to]).view_of())
+            at = to
+        }
+        let frames = out.len() / 8u64
+        let want = (44100.0f64 / speed).to_u64()
+        assert frames <= want + 441u64 && frames + 2205u64 > want
+        // Rising zero crossings count the waves; a jump shows as a step no smooth wave takes.
+        let waves = 0u64
+        let jump = 0.0f32
+        let last = 0.0f32
+        let i = 0u64
+        while i < frames {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(out, i * 8u64))
+            if last < 0.0 && x >= 0.0 { waves = waves + 1u64 }
+            jump = std.num.max<f32>(jump, if x > last { x - last } else { last - x })
+            last = x
+            i = i + 1u64
+        }
+        let hz = waves.to_f64() * rate.to_f64() / frames.to_f64()
+        assert hz > 215.0 && hz < 225.0
+        assert jump < 0.04
+        // The end is played too, so the clock reaches it.
+        assert frames + st.finish().len() / 8u64 >= want
+    }
+}

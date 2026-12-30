@@ -38,6 +38,20 @@ static struct {
     uint64_t played;        // frames estimated as audibly played
 } G;
 
+// Loudness wanted, 0 to 1. Outside G because it outlives a stream.
+static _Atomic float want_gain = 1.0f;
+
+// Scales `n` frames, sliding from the last gain to the wanted one so changes make no clicks.
+static float apply_gain(float *x, size_t n, uint32_t ch, float from) {
+    float to = want_gain;
+    if (from == 1.0f && to == 1.0f) return to;
+    for (size_t i = 0; i < n; i++) {
+        float g = from + (to - from) * (float)(i + 1) / (float)n;
+        for (uint32_t c = 0; c < ch; c++) x[i * ch + c] *= g;
+    }
+    return to;
+}
+
 static void update_played(void) {
     // Called from the writer thread only (pa_simple is not thread-safe).
     int err = 0;
@@ -54,6 +68,7 @@ static void *writer(void *arg) {
     size_t chunk = (size_t)G.rate * CHUNK_MS / 1000 * G.frame_bytes;
     uint8_t *buf = malloc(chunk);
     if (!buf) return NULL;
+    float gain = want_gain;
     for (;;) {
         pthread_mutex_lock(&G.mu);
         while (!G.quit && !G.flush_req && (G.paused ? G.drained : G.count == 0))
@@ -99,6 +114,7 @@ static void *writer(void *arg) {
         pthread_cond_broadcast(&G.space);
         pthread_mutex_unlock(&G.mu);
 
+        gain = apply_gain((float *)buf, n / G.frame_bytes, G.ch, gain);
         int err = 0;
         if (pa_simple_write(G.s, buf, n, &err) < 0) {
             pthread_mutex_lock(&G.mu);
@@ -181,6 +197,12 @@ void redwell_audio_set_paused(uint32_t paused) {
     G.paused = paused != 0;
     pthread_cond_broadcast(&G.cv);
     pthread_mutex_unlock(&G.mu);
+}
+
+void redwell_audio_set_volume(uint32_t percent) {
+    // Squared, so equal steps sound about equal.
+    float v = (float)(percent > 100 ? 100 : percent) / 100.0f;
+    want_gain = v * v;
 }
 
 // Drops everything queued but not yet audible (use on seek). Synchronous.

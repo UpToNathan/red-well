@@ -23,6 +23,8 @@ that line, so comments stay.
 | `text_size` | `14`, from 9 to 40 |
 | `interface_font` | `system` (the desktop's own font), or any installed family |
 | `interface_size` | `100`, a percentage from 80 to 200: buttons, lists, shelves, everything but the book text |
+| `speed` | `1`, from 0.5 to 3 in steps of 0.05: how fast the voice plays, at the same pitch |
+| `volume` | `100`, from 0 |
 | `theme` | `system` (whatever the desktop is in, light or dark), `light`, `dark` |
 | `highlight` | `theme`, `yellow`, `green`, `blue`, `pink`, `purple`, or `#rrggbb` |
 | `pages` | `auto`, `one`, `two` |
@@ -34,4 +36,4 @@ that line, so comments stay.
 | `group` | `none`, `author`, `series`, `format` |
 | `shelf` | `wood`, `plain` |
 
-The terminal app uses `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.
+The terminal app uses `speed`, `volume`, `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.

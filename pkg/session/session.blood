@@ -40,7 +40,18 @@ pub struct Session {
     /// The user has paused linking voice to text.
     pub sync_paused: bool = false
     pub error: str
-    priv device_open: bool
+    /// Percent of the narrator's own speed, and loudness from 0 to 100. Set through `play_as`.
+    pub speed: u32 = 100u32
+    pub volume: u32 = 100u32
+    pub muted: bool = false
+    pub sleep: Sleep = Sleep.Off
+    /// The sleep timer's last choice, by its place in `sleep_names`.
+    pub sleep_pick: u64 = 0u64
+    speed_heard: u32 = 100u32
+    speed_wait: u64 = 0u64
+    /// Where the voice was at the last tick.
+    last_ms: u64 = 0u64
+    device_open: bool
     priv resume_ms: u64
     priv ticks: u64
     priv map_path: str
@@ -165,6 +176,8 @@ priv fn ensure_device(mut s: Session) -> bool needs { redwell.audio.AudioSink } 
         .Err(_) => { s.error = "No audio output is available."; false }
         .Ok(_) => {
             s.device_open = true
+            try { s.audio[0].set_speed(s.speed)? } catch { _ => {} }
+            s.speed_heard = s.speed
             if s.resume_ms > 0u64 {
                 try { s.audio[0].seek_ms(s.resume_ms)? } catch { _ => { s.error = "Could not resume where you left off." } }
             }
@@ -254,7 +267,7 @@ pub fn Session.go_back(mut s: Session) -> bool {
 priv fn Session.keep_up(mut s: Session) needs { redwell.audio.AudioSink } {
     if !s.follow { return }
     // A little ahead of the voice, so the next page is there when its first word is read.
-    if s.spoken_at(s.position_ms() + 350u64) is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
+    if s.spoken_at(s.position_ms() + 350u64 * s.speed.to_u64() / 100u64) is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
 }
 
 /// Looks as if it were playing at `ms`, without sound: for recording the app frame by frame.
@@ -279,6 +292,7 @@ pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs,
             }
         }
         s.keep_up()
+        s.pass_time()
     }
     if s.ticks % 160u64 == 0u64 { s.save() }
     if s.ticks % 100u64 == 0u64 && s.needs_sync() {

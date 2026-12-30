@@ -251,7 +251,7 @@ priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.a
 priv fn draw_help(s: App, mut v: tui.View<Msg>) {
     v.text("Keys", .{ bold: true, foreground: ink(s.theme.primary) })
     v.text("")
-    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
+    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|< >        slower or faster|↑ ↓        louder or quieter|m          mute|z          sleep timer: next choice|v          back to where the voice is|c          contents|f          full screen: only the text|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
     let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
     for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
     v.text("t          next theme")
@@ -269,6 +269,16 @@ priv fn bar(pos: u64, total: u64, width: u64) -> str {
         out.push(if i < filled { "━" } else { "─" })
         i = i + 1u64
     }
+    out
+}
+
+/// Speed, volume and sleep timer, when they are not as usual.
+priv fn playing_as(s: App) -> str {
+    let out = ""
+    if s.settings.speed != 100u32 { out = "   ${redwell.settings.speed_text(s.settings.speed)}×" }
+    if s.book[0].muted { out = "${out}   muted" } else if s.settings.volume != 100u32 { out = "${out}   volume ${s.settings.volume}%" }
+    let sleep = s.book[0].sleep_text()
+    if !sleep.is_empty() { out = "${out}   sleep: ${sleep}" }
     out
 }
 
@@ -297,7 +307,7 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
     if s.book[0].has_audio() && !s.full {
         let ci = s.book[0].chapter(pos)
         let name = if s.book[0].audio[0].chapters.len() > 0u64 { s.book[0].audio[0].chapters[ci].title.clone() } else { "" }
-        v.text_untrusted("${if s.book[0].playing { "▶" } else { "⏸" }} ${redwell.session.clock(pos)} ${bar(pos, total, 30u64)} ${redwell.session.clock(total)}   ${name}", .{ foreground: ink(s.theme.primary) })
+        v.text_untrusted("${if s.book[0].playing { "▶" } else { "⏸" }} ${redwell.session.clock(pos)} ${bar(pos, total, 30u64)} ${redwell.session.clock(total)}   ${name}${playing_as(s)}", .{ foreground: ink(s.theme.primary) })
     }
     let status = ""
     if !s.book[0].error.is_empty() { status = "${s.book[0].error}  " }
@@ -316,7 +326,7 @@ priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Net, redwell.audi
         s.theme = s.settings.colors(s.theme_path, s.mode.dark)
     }
     if s.mode.poll() { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
-    if s.book.len() > 0u64 { s.book[0].tick() }
+    if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick() }
     let cols = v.width()
     let rows = v.height()
     s.rows = rows.to_u64()
@@ -404,6 +414,15 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     if hit(ev, terminal.KEY_LEFT) || hit(ev, terminal.KEY_PAGE_UP) { let _ = s.reader.turn(mut s.book[0], -1i64, cells); return .Redraw }
     if hit(ev, ',') { s.book[0].skip_ms(-15000i64); return .Redraw }
     if hit(ev, '.') { s.book[0].skip_ms(15000i64); return .Redraw }
+    if hit(ev, '<') || hit(ev, '>') { s.settings.change_speed(if hit(ev, '>') { 1i32 } else { -1i32 }); let _ = s.settings.save(s.settings_path); return .Redraw }
+    if hit(ev, terminal.KEY_UP) || hit(ev, terminal.KEY_DOWN) {
+        s.book[0].muted = false
+        s.settings.change_volume(if hit(ev, terminal.KEY_UP) { 1i32 } else { -1i32 })
+        let _ = s.settings.save(s.settings_path)
+        return .Redraw
+    }
+    if hit(ev, 'm') { s.book[0].muted = !s.book[0].muted; return .Redraw }
+    if hit(ev, 'z') { s.book[0].cycle_sleep(); return .Redraw }
     if hit(ev, '[') { s.book[0].skip_chapter(-1i64); return .Redraw }
     if hit(ev, ']') { s.book[0].skip_chapter(1i64); return .Redraw }
     if hit(ev, 'v') { s.book[0].return_to_voice(); return .Redraw }

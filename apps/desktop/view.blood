@@ -2,7 +2,7 @@
 namespace redwell.desktop
 
 @derive(Copy, Eq)
-enum Glyph { Play, Pause, Back, Forward15, Back15, Next, Prev, List, Voice }
+enum Glyph { Play, Pause, Back, Forward15, Back15, Next, Prev, List, Voice, Loud, Silent, Moon, Asleep }
 
 priv fn at(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
 
@@ -29,6 +29,18 @@ fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
             }
             .Next => { c.tri_solid(at(k, 6.0, 6.0), at(k, 6.0, 18.0), at(k, 15.5, 12.0), ink, 0u32); c.line(at(k, 18.0, 6.5), at(k, 18.0, 17.5), st) }
             .Prev => { c.tri_solid(at(k, 18.0, 6.0), at(k, 18.0, 18.0), at(k, 8.5, 12.0), ink, 0u32); c.line(at(k, 6.0, 6.5), at(k, 6.0, 17.5), st) }
+            .Loud | .Silent => {
+                c.tri_solid(at(k, 3.5, 12.0), at(k, 11.0, 5.5), at(k, 11.0, 18.5), ink, 0u32)
+                c.line(at(k, 5.0, 10.5), at(k, 5.0, 13.5), ui.canvas.StrokeStyle { width: 3.0 * k, ink, caps: 1u32 })
+                if g == Glyph.Loud { c.arc(at(k, 11.0, 12.0), 5.0 * k, -0.8, 0.8, st); c.arc(at(k, 11.0, 12.0), 9.0 * k, -0.8, 0.8, st) }
+                else { c.line(at(k, 15.0, 9.5), at(k, 20.0, 14.5), st); c.line(at(k, 20.0, 9.5), at(k, 15.0, 14.5), st) }
+            }
+            .Moon | .Asleep => {
+                // Two arcs between the same two horns.
+                c.arc(at(k, 11.5, 12.5), 8.0 * k, 0.35, 4.75, st)
+                c.arc(at(k, 17.2, 7.4), 7.9 * k, 1.35, 3.75, st)
+                if g == Glyph.Asleep { c.line(at(k, 19.5, 17.5), at(k, 19.5, 17.6), ui.canvas.StrokeStyle { width: 5.0 * k, ink, caps: 1u32 }) }
+            }
             .List => {
                 for y in [7.0f32, 12.0, 17.0] { c.line(at(k, 5.0, y), at(k, 19.0, y), st) }
             }
@@ -42,7 +54,7 @@ fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
     }
 }
 
-priv fn icon_button(s: App, mut v: ui.View<Msg>, key: str, label: str, g: Glyph, size: f32, move msg: Msg) {
+fn icon_button(s: App, mut v: ui.View<Msg>, key: str, label: str, g: Glyph, size: f32, move msg: Msg) {
     let st = v.style(ui.Style { radius: size, hover_bg: .Some(tint(s, 0.07)), pressed_bg: .Some(tint(s, 0.14)) })
     v.row(key, ui.Box { w: .Fixed { pt: size + 12.0 }, h: .Fixed { pt: size + 12.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         icon(mut v, "i", g, size, rgb(s.theme.foreground))
@@ -173,9 +185,10 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
     let at = if total == 0u64 { 0.0 } else { (pos.to_f64() / total.to_f64()).to_f32() }
     let ci = b.chapter(pos)
     let chapter = if b.audio[0].chapters.len() > 0u64 { b.audio[0].chapters[ci].title.clone() } else { "" }
-    let side = 184.0f32
+    let side = if s.w < 760.0 { 120.0f32 } else { 160.0 }
     let status = if !b.error.is_empty() { b.error.clone() }
         else if !b.note.is_empty() { b.note.clone() }
+        else if !(b.sleep is .Off) { "Sleep: ${b.sleep_text()}" }
         else if b.needs_sync() { if b.sync_paused { "Linking paused at ${b.sync_percent()}%" } else { "Linking voice to text: ${b.sync_percent()}%" } }
         else { "" }
     let lost = !b.follow && b.playing && b.map.len() > 0u64
@@ -184,7 +197,11 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
         let mid = if status.is_empty() { chapter } else { status }
         let centre = muted(s, mut v, T_SMALL, .Center)
         v.col("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-            draw_transport(s, mut v)
+            v.row("top", ui.Box { w: .Fixed { pt: width }, h: .Hug, align: .Center }) { mut v =>
+                draw_transport(s, mut v)
+                v.space()
+                draw_controls(s, mut v)
+            }
             v.col("line", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
                 scrubber(s, mut v, width, at)
                 v.row("times", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -193,7 +210,7 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
                     if lost { text_button(s, mut v, "voice", "Back to the voice", T_SMALL, .Voice) }
                     else { v.text("ch", fit_text(mut v, mid, ui.Font.sized(T_SMALL, FACE_UI), width - 120.0), centre) }
                     v.space()
-                    v.text("left", "−${redwell.session.clock(total - std.num.min(pos, total))}", right)
+                    v.text("left", "−${redwell.session.clock(b.left_ms(pos))}", right)
                 }
             }
         }
@@ -201,13 +218,13 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
     }
     v.row("player", ui.Box { w: .Fill, h: .Fixed { pt: bar_bottom(s) }, align: .Center, gap: 16.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
         draw_transport(s, mut v)
-        let width = std.num.max<f32>(s.w - 36.0 - TRANSPORT_W - 32.0 - side, 112.0)
+        let width = std.num.max<f32>(s.w - 36.0 - TRANSPORT_W - 48.0 - side - controls_w(s), 112.0)
         v.col("line", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
             scrubber(s, mut v, width, at)
             v.row("times", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 v.text("pos", redwell.session.clock(pos), small)
                 v.space()
-                v.text("left", "−${redwell.session.clock(total - std.num.min(pos, total))}", right)
+                v.text("left", "−${redwell.session.clock(b.left_ms(pos))}", right)
             }
         }
         v.col("side", ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 2.0 }) { mut v =>
@@ -216,6 +233,7 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
             if lost { text_button(s, mut v, "voice", "Back to the voice", T_SMALL, .Voice) }
             else if !status.is_empty() { v.text("st", fit_text(mut v, status, ui.Font.sized(T_SMALL, FACE_UI), side), small) }
         }
+        draw_controls(s, mut v)
     }
 }
 
@@ -261,31 +279,50 @@ priv fn choices(s: App, mut v: ui.View<Msg>, field: redwell.settings.Field) {
     let custom = dots && s.settings.custom_highlight is .Some(_)
     let caption = muted(s, mut v, T_SMALL, .Left)
     let room = PANEL_W - PANEL_PAD * 2.0 - 19.0
-    let groove = v.style(if dots { ui.Style {} } else { ui.Style { bg: .Some(if s.theme.dark { rgb(s.theme.background) } else { tint(s, 0.06) }), radius: 7.0, pad: ui.Insets.all(2.0) } })
     v.col(field.key(), ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.text("cap", if custom { "Highlight (from the settings file)" } else { field.label() }, caption)
-        v.row("opts", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: if dots { 8.0 } else { 0.0 }, style: groove }) { mut v =>
-            let each = std.f32.floor((room - 4.0) / names.len().to_f32())
+        if !dots { segments(s, mut v, field.label(), names, .Some(now), room) { i => Msg.Choose { field, ix: i } }; return }
+        v.row("opts", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 8.0 }) { mut v =>
             let i = 0u64
             for n in names {
                 let on = i == now && !custom
-                if dots {
-                    let ring = v.style(ui.Style { radius: 12.0, border_w: 1.5, border: .Some(if on { rgb(s.theme.foreground) } else { ui.Color.clear() }) })
-                    let dot = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(redwell.settings.highlight_choice(i, s.own_highlight))) })
-                    v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
-                        v.rect("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: dot })
-                    }
-                } else {
-                    let st = v.style(if on {
-                        ui.Style { radius: 5.0, bg: .Some(if s.theme.dark { rgb(redwell.theme.mix(s.theme.surface_raised, s.theme.foreground, 14u32)) } else { rgb(s.theme.surface_raised) }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }
-                    } else { ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.05)) } })
-                    let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.foreground } else { redwell.theme.mix(s.theme.foreground_muted, s.theme.foreground, 25u32) })), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center) })
-                    v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v => v.text("n", n, ink) }
+                let ring = v.style(ui.Style { radius: 12.0, border_w: 1.5, border: .Some(if on { rgb(s.theme.foreground) } else { ui.Color.clear() }) })
+                let dot = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(redwell.settings.highlight_choice(i, s.own_highlight))) })
+                v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: dot })
                 }
                 v.on_click(Msg.Choose { field, ix: i })
                 v.describe_click_label("${field.label()}: ${n}")
                 i = i + 1u64
             }
+        }
+    }
+}
+
+/// Choices side by side in a groove, `room` wide, with the current one raised.
+fn segments(s: App, mut v: ui.View<Msg>, label: str, names: Vec<str>, now: Option<u64>, room: f32, pick: u64 -> Msg) {
+    let groove = v.style(ui.Style { bg: .Some(if s.theme.dark { rgb(s.theme.background) } else { tint(s, 0.06) }), radius: 7.0, pad: ui.Insets.all(2.0) })
+    v.row("opts", ui.Box { w: .Fixed { pt: room }, h: .Hug, style: groove }) { mut v =>
+        // Longer names get more of the width.
+        let font = ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center)
+        let total = 0.0f32
+        for n in names { total = total + v.measure_text(n, font) }
+        let spare = (room - 4.0 - total) / names.len().to_f32()
+        let even = std.f32.floor((room - 4.0) / names.len().to_f32())
+        let fits = true
+        for n in names { if v.measure_text(n, font) + 8.0 > even { fits = false } }
+        let i = 0u64
+        for n in names {
+            let on = if now is .Some(k) { k == i } else { false }
+            let st = v.style(if on {
+                ui.Style { radius: 5.0, bg: .Some(if s.theme.dark { rgb(redwell.theme.mix(s.theme.surface_raised, s.theme.foreground, 14u32)) } else { rgb(s.theme.surface_raised) }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }
+            } else { ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(s, 0.05)) } })
+            let ink = v.style(ui.Style { color: .Some(rgb(if on { s.theme.foreground } else { redwell.theme.mix(s.theme.foreground_muted, s.theme.foreground, 25u32) })), font })
+            let wide = if fits { even } else { v.measure_text(n, font) + spare }
+            v.row_ix(i, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v => v.text("n", n, ink) }
+            v.on_click(pick(i))
+            v.describe_click_label("${label}: ${n}")
+            i = i + 1u64
         }
     }
 }
@@ -354,6 +391,11 @@ priv fn key_list(reading: bool) -> Vec<(str, str)> {
         k.push(("Enter", "Listen from here, or skip to narration"))
         k.push((", .", "Back or forward 15 seconds"))
         k.push(("[ ]", "Previous or next chapter"))
+        k.push(("< >", "Slower or faster"))
+        k.push(("↑ ↓", "Louder or quieter"))
+        k.push(("M", "Mute"))
+        k.push(("Z", "Sleep timer: next choice"))
+        k.push(("P", "Speed, volume and sleep timer"))
         k.push(("V", "Back to where the voice is"))
         k.push(("C", "Contents"))
         k.push(("Tab", "Next link on the page; Enter follows it"))
@@ -472,6 +514,19 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     }
     if reading {
         v.key(.Space, none, .PlayPause)
+        for m in [ui.Mods {}, ui.Mods { shift: true }] {
+            v.key(.Char { ch: '>' }, m, .Speed(1i32))
+            v.key(.Char { ch: '<' }, m, .Speed(-1i32))
+        }
+        v.key(.Char { ch: '.' }, shift, .Speed(1i32))
+        v.key(.Char { ch: ',' }, shift, .Speed(-1i32))
+        if !s.tuning && !s.contents {
+            v.key(.Up, none, .Volume(1i32))
+            v.key(.Down, none, .Volume(-1i32))
+        }
+        v.key(.Char { ch: 'm' }, none, .Mute)
+        v.key(.Char { ch: 'z' }, none, .Sleep)
+        v.key(.Char { ch: 'p' }, none, .Playback)
         v.key(.Char { ch: '.' }, none, .Skip(15000i64))
         v.key(.Char { ch: ',' }, none, .Skip(-15000i64))
         v.key(.Char { ch: ']' }, none, .Chapter(1i64))
@@ -506,6 +561,7 @@ fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.Aud
             draw_front(s, mut v)
             draw_skip(s, mut v)
             if s.contents { draw_contents(s, mut v) }
+            if s.playback { draw_playback(s, mut v) }
         }
         if s.tuning { draw_settings(s, mut v) }
         if s.help { draw_help(s, mut v) }

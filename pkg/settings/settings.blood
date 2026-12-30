@@ -17,6 +17,9 @@ pub const DEFAULT_FONT: str = "Bellona Serif"
 pub const MIN_INTERFACE: u32 = 80u32
 pub const MAX_INTERFACE: u32 = 200u32
 pub const DEFAULT_INTERFACE: u32 = 100u32
+/// How fast the voice plays, as a percentage of the narrator's own speed.
+pub const MIN_SPEED: u32 = 50u32
+pub const MAX_SPEED: u32 = 300u32
 /// `interface_font` until the reader names one: the desktop's own.
 pub const SYSTEM_FONT: str = "system"
 
@@ -78,6 +81,9 @@ pub struct Settings {
     /// `system`, or an installed family, for everything but the book text.
     pub interface_font: str
     pub interface_size: u32
+    pub speed: u32
+    /// Loudness of the voice, 0 to 100.
+    pub volume: u32
     /// A `#rrggbb` highlight typed into the file; wins over the named one.
     pub custom_highlight: Option<u32>
     /// Chosen name for each field, by its place in `fields()`.
@@ -87,7 +93,7 @@ pub struct Settings {
 pub fn Settings.new() -> Settings {
     let picks = Vec.new<u64>()
     for f in fields() { picks.push(f.default()) }
-    Settings { font: DEFAULT_FONT, text_size: DEFAULT_SIZE, interface_font: SYSTEM_FONT, interface_size: DEFAULT_INTERFACE, custom_highlight: .None, picks }
+    Settings { font: DEFAULT_FONT, text_size: DEFAULT_SIZE, interface_font: SYSTEM_FONT, interface_size: DEFAULT_INTERFACE, speed: 100u32, volume: 100u32, custom_highlight: .None, picks }
 }
 
 priv fn slot(f: Field) -> u64 {
@@ -116,6 +122,47 @@ pub fn Settings.resize(mut s: Settings, by: i32) {
 pub fn Settings.resize_interface(mut s: Settings, by: i32) {
     let v = s.interface_size.to_i32() + by * 5i32
     s.interface_size = std.num.min(std.num.max(v, MIN_INTERFACE.to_i32()), MAX_INTERFACE.to_i32()).to_u32()
+}
+
+/// `by` steps of 0.05.
+pub fn Settings.change_speed(mut s: Settings, by: i32) {
+    let v = s.speed.to_i32() + by * 5i32
+    s.speed = std.num.min(std.num.max(v, MIN_SPEED.to_i32()), MAX_SPEED.to_i32()).to_u32()
+}
+
+/// `by` steps of 5.
+pub fn Settings.change_volume(mut s: Settings, by: i32) {
+    s.volume = std.num.min(std.num.max(s.volume.to_i32() + by * 5i32, 0i32), 100i32).to_u32()
+}
+
+/// 125 as "1.25", 150 as "1.5", 100 as "1".
+pub fn speed_text(percent: u32) -> str {
+    let part = percent % 100u32
+    let whole = percent / 100u32
+    if part == 0u32 { "${whole}" } else if part % 10u32 == 0u32 { "${whole}.${part / 10u32}" } else if part < 10u32 { "${whole}.0${part}" } else { "${whole}.${part}" }
+}
+
+/// "1.25" as 125, to the nearest 5; `None` when it is not a number.
+priv fn parse_speed(t: str) -> Option<u32> {
+    let whole = 0u64
+    let part = 0u64
+    let unit = 0u64
+    let i = 0u64
+    if t.is_empty() || t.len() > 8u64 { return .None }
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' && unit == 0u64 { unit = 10u64 }
+        else if c < '0' || c > '9' { return .None }
+        else if unit == 0u64 { whole = whole * 10u64 + (c - '0').to_u64() }
+        else { part = part + (c - '0').to_u64() * unit; unit = if unit > 1u64 { unit / 10u64 } else { return .Some(near(whole, part)) } }
+        i = i + 1u64
+    }
+    .Some(near(whole, part))
+}
+
+priv fn near(whole: u64, part: u64) -> u32 {
+    let v = (std.num.min(whole, 10u64) * 100u64 + part + 2u64) / 5u64 * 5u64
+    std.num.min(std.num.max(v, MIN_SPEED.to_u64()), MAX_SPEED.to_u64()).to_u32()
 }
 
 pub fn Settings.theme(s: Settings) -> redwell.theme.Choice {
@@ -195,6 +242,12 @@ pub fn Settings.parse(text: str) -> Settings {
             s.resize_interface(0i32)
             continue
         }
+        if kv.0 == "speed" { if parse_speed(kv.1) is .Some(p) { s.speed = p }; continue }
+        if kv.0 == "volume" {
+            let n = try { std.num.parse_u64(kv.1)? } catch { _ => 100u64 }
+            s.volume = std.num.min(n, 100u64).to_u32()
+            continue
+        }
         for f in fields() {
             if f.key() != kv.0 { continue }
             let i = 0u64
@@ -213,6 +266,8 @@ priv fn value(s: Settings, key: str) -> Option<str> {
     if key == "text_size" { return .Some("${s.text_size}") }
     if key == "interface_font" { return .Some(s.interface_font.clone()) }
     if key == "interface_size" { return .Some("${s.interface_size}") }
+    if key == "speed" { return .Some(speed_text(s.speed)) }
+    if key == "volume" { return .Some("${s.volume}") }
     for f in fields() {
         if f.key() != key { continue }
         if f == Field.Highlight && s.custom_highlight is .Some(c) { return .Some(redwell.theme.color_text(c)) }
@@ -241,6 +296,8 @@ pub fn Settings.render(s: Settings, old: str) -> str {
     keys.push("text_size")
     keys.push("interface_font")
     keys.push("interface_size")
+    keys.push("speed")
+    keys.push("volume")
     for f in fields() { keys.push(f.key()) }
     for k in keys {
         let have = false
@@ -271,6 +328,17 @@ pub fn Settings.save(s: Settings, path: str) -> str needs { std.sys.Fs } {
         std.sys.Fs.write(path, bytes)?
         body
     } catch { _ => old }
+}
+
+test "speeds read and write as people say them" {
+    for x in [("1", 100u32), ("1.5", 150u32), ("1.25", 125u32), ("0.75", 75u32), ("2.05", 205u32)] {
+        assert parse_speed(x.0) == .Some(x.1)
+        assert speed_text(x.1) == x.0
+    }
+    assert parse_speed("1.23") == .Some(125u32)
+    assert parse_speed("1.255") == .Some(125u32)
+    assert parse_speed("9") == .Some(MAX_SPEED)
+    assert parse_speed("fast") == .None
 }
 
 test "settings survive a round trip and hand edits" {

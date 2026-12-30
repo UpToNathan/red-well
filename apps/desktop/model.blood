@@ -10,6 +10,17 @@ enum Msg {
     Back
     PlayPause
     Skip(i64)
+    /// Steps of speed or volume, or one chosen outright.
+    Speed(i32)
+    SpeedTo(u32)
+    Volume(i32)
+    VolumeTo { at: f32, done: bool }
+    Mute
+    /// The sleep timer: the next choice, or one of them.
+    Sleep
+    SleepTo(u64)
+    /// The panel with all of these.
+    Playback
     Chapter(i64)
     Turn(i64)
     TextSize(i32)
@@ -122,6 +133,8 @@ struct App {
     /// The interface family and size the window currently has.
     loaded_ui: str
     loaded_scale: u32
+    /// Whether the panel with speed, volume and the sleep timer is open.
+    playback: bool
     theme: redwell.theme.Theme
     /// The desktop's light or dark mode, for the System theme.
     mode: redwell.theme.Mode
@@ -178,6 +191,7 @@ fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.E
     s.turning.clear()
     s.front.clear()
     s.contents = false
+    s.playback = false
     s.scrub = .None
     s.arranged = s.arranged + 1u64
 }
@@ -326,7 +340,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
             if i < s.families.len() { s.settings.font = s.families[i].clone(); change_settings(mut s) }
             return
         }
-        .Settings => { s.tuning = !s.tuning; s.contents = false; s.help = false; s.tune = tune_list(s); s.tune_pick = 0u64; return }
+        .Settings => { s.tuning = !s.tuning; s.contents = false; s.help = false; s.playback = false; s.tune = tune_list(s); s.tune_pick = 0u64; return }
         .Help => { s.help = !s.help; return }
         .Move { dx, dy } => { s.keys = true; on_move(mut s, dx, dy); return }
         .Ends(last) => {
@@ -356,6 +370,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
             if s.mode.poll() { apply_settings(mut s) }
             watch_files(mut s)
             if s.book.len() > 0u64 {
+                s.book[0].play_as(s.settings.speed, s.settings.volume)
                 s.book[0].tick()
                 if s.book[0].playing && s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
             }
@@ -367,11 +382,24 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
     }
     if m is .Back && s.help { s.help = false; return }
     if m is .Back && s.tuning { s.tuning = false; return }
+    if m is .Back && s.playback { s.playback = false; return }
     if m is .Enter && s.book.len() == 0u64 { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
     if s.book.len() == 0u64 { return }
     match m {
         .Back => { if s.contents { s.contents = false } else { close_book(mut s) } }
         .PlayPause => { let on = !s.book[0].playing; s.book[0].set_playing(on) }
+        .Speed(by) => { s.settings.change_speed(by); change_settings(mut s) }
+        .SpeedTo(percent) => { s.settings.speed = percent; change_settings(mut s) }
+        .Volume(by) => { s.book[0].muted = false; s.settings.change_volume(by); change_settings(mut s) }
+        .VolumeTo { at, done } => {
+            s.book[0].muted = false
+            s.settings.volume = (std.num.min<f32>(std.num.max<f32>(at, 0.0), 1.0) * 100.0 + 0.5).to_u32()
+            if done { change_settings(mut s) }
+        }
+        .Mute => { s.book[0].muted = !s.book[0].muted }
+        .Sleep => { s.book[0].cycle_sleep(); s.playback = true; s.contents = false; s.tuning = false }
+        .SleepTo(i) => { s.book[0].set_sleep(i) }
+        .Playback => { s.playback = !s.playback; s.contents = false; s.tuning = false; s.help = false }
         .Skip(ms) => { s.book[0].skip_ms(ms); s.book[0].follow = true }
         .Chapter(d) => { s.book[0].skip_chapter(d); s.book[0].follow = true }
         .Turn(d) => {
@@ -382,6 +410,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Net, red
             s.contents = !s.contents
             s.tuning = false
             s.help = false
+            s.playback = false
             s.entries = s.book[0].contents()
             if s.book[0].has_text() && s.art.ratio > 0.0 && (s.entries.len() == 0u64 || s.entries[0].title.lower() != "cover") {
                 s.entries.insert(0u64, redwell.session.Entry { ix: 0u64, title: "Cover" }) ?? ()

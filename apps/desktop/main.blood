@@ -3,7 +3,7 @@
 /// `redwell --shot out.png WxH [step ...]` draws off-screen instead (steps: open=TITLE, next,
 /// `record=DIR` saves every later moment as 60 numbered frames a second, `WxH@2` at double size,
 /// `voice=MS` shows the narration running from there. More steps: next,
-/// prev, half, section=N, link, goback, play=SECONDS, autoturn, contents, seek=MS, settings), for checking the look without a display.
+/// prev, half, section=N, link, goback, play=SECONDS, autoturn, contents, seek=MS, settings, playback, sleep, speed=PERCENT), for checking the look without a display.
 namespace redwell.desktop
 
 priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -300,6 +300,9 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Net, ui.WindowHo
         else if a == "link" { msg = .Link(1i64) }
         else if a == "goback" { msg = .GoBack }
         else if a == "contents" { msg = .Contents; wait = 500u64 }
+        else if a == "playback" { msg = .Playback; wait = 500u64 }
+        else if a == "sleep" { msg = .Sleep; wait = 500u64 }
+        else if a.starts_with("speed=") { msg = .SpeedTo(number(a[6..a.len()]).to_u32()); wait = 400u64 }
         else if a == "settings" { msg = .Settings; wait = 500u64 }
         else if a == "down" { msg = .Move { dx: 0i64, dy: 1i64 } }
         else if a == "up" { msg = .Move { dx: 0i64, dy: -1i64 } }
@@ -351,7 +354,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
         items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
         reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
-        drag_before: redwell.session.Place {}, drag_follow: true, contents: false, trial: shot, scrub: .None
+        drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
         w: 1180.0, h: 820.0

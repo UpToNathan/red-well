@@ -16,6 +16,8 @@ pub service AudioSink {
     /// Queues PCM, blocking while the buffer is full. Returns the bytes accepted.
     fn write(bytes: [u8]) -> u64
     fn set_paused(paused: bool)
+    /// Loudness from 0 to 100, heard within a tenth of a second. Kept from book to book.
+    fn set_volume(percent: u32)
     /// Drops queued audio that is not yet audible (seek). Synchronous.
     fn flush()
     /// Blocks until everything written has been played.
@@ -31,6 +33,7 @@ extern service PulseSys {
     fn open(rate: u32, channels: u32, latency_ms: u32) -> i32 = "redwell_audio_open"
     fn write(bytes: [u8]) -> u64 = "redwell_audio_write"
     fn set_paused(paused: u32) = "redwell_audio_set_paused"
+    fn set_volume(percent: u32) = "redwell_audio_set_volume"
     fn flush() = "redwell_audio_flush"
     fn drain() = "redwell_audio_drain"
     fn frames_played() -> u64 = "redwell_audio_frames_played"
@@ -52,6 +55,7 @@ pub layer AudioSink.Pulse(latency_ms: u32): AudioSink needs { PulseSys } {
     fn start(rate: u32, channels: u32) fails { AudioError } { open_checked(rate, channels, latency_ms)? }
     fn write(bytes: [u8]) -> u64 { PulseSys.write(bytes) }
     fn set_paused(paused: bool) { PulseSys.set_paused(if paused { 1u32 } else { 0u32 }) }
+    fn set_volume(percent: u32) { PulseSys.set_volume(percent) }
     fn flush() { PulseSys.flush() }
     fn drain() { PulseSys.drain() }
     fn frames_played() -> u64 { PulseSys.frames_played() }

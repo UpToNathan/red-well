@@ -1,0 +1,91 @@
+/// How the voice plays: speed, loudness, and when to stop for the night.
+namespace redwell.session
+
+/// The sleep timer. Time only passes while the book plays.
+@derive(Copy, Eq, Show)
+pub enum Sleep {
+    Off
+    After { left_ms: u64 }
+    /// At the end of chapter `ix`.
+    Chapter { ix: u64 }
+}
+
+/// The choices of the sleep timer, in order: off, minutes, and the end of the chapter.
+pub fn sleep_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    for n in ["Off", "15", "30", "45", "60", "Chapter"] { v.push(n.clone()) }
+    v
+}
+
+const FADE_MS: u64 = 10_000
+
+/// Plays at `speed` percent and `volume` from 0 to 100. Call every tick: a speed is taken up once
+/// it has stopped changing, so running through several does not stutter.
+pub fn Session.play_as(mut s: Session, speed: u32, volume: u32) needs { redwell.audio.AudioSink } {
+    s.volume = volume
+    if speed != s.speed { s.speed = speed; s.speed_wait = 6u64 }
+    if s.speed_wait > 0u64 { s.speed_wait = s.speed_wait - 1u64 }
+    if s.device_open && s.speed_wait == 0u64 && s.speed_heard != s.speed {
+        try { s.audio[0].set_speed(s.speed)? } catch { _ => { s.error = "Could not change the speed here." } }
+        s.speed_heard = s.speed
+    }
+    let loud = if s.muted { 0u64 } else { s.volume.to_u64() }
+    if s.sleep is .After { left_ms } && left_ms < FADE_MS { loud = loud * left_ms / FADE_MS }
+    if s.device_open { redwell.audio.AudioSink.set_volume(loud.to_u32()) }
+}
+
+/// Sets the sleep timer to one of `sleep_names`.
+pub fn Session.set_sleep(mut s: Session, ix: u64) needs { redwell.audio.AudioSink } {
+    let minutes = match ix { 1u64 => 15u64, 2u64 => 30u64, 3u64 => 45u64, 4u64 => 60u64, _ => 0u64 }
+    s.sleep_pick = ix
+    s.sleep = if minutes > 0u64 { .After { left_ms: minutes * 60_000u64 } }
+        else if ix == 5u64 { .Chapter { ix: s.chapter(s.position_ms()) } }
+        else { .Off }
+}
+
+/// The next choice, wrapping around: what a single key press does.
+pub fn Session.cycle_sleep(mut s: Session) needs { redwell.audio.AudioSink } { s.set_sleep((s.sleep_pick + 1u64) % sleep_names().len()) }
+
+/// What is left on the sleep timer: "12 min", "0:45" near the end, "end of chapter", or nothing.
+pub fn Session.sleep_text(s: Session) -> str {
+    match s.sleep {
+        .Off => ""
+        .After { left_ms } => if left_ms < 60_000u64 { clock(left_ms) } else { "${(left_ms + 59_999u64) / 60_000u64} min" }
+        .Chapter { .. } => "end of chapter"
+    }
+}
+
+/// Counts the sleep timer down by what was played since the last tick, and stops at its end.
+fn Session.pass_time(mut s: Session) needs { redwell.audio.AudioSink } {
+    let now = s.position_ms()
+    let went = if now > s.last_ms { now - s.last_ms } else { 0u64 }
+    s.last_ms = now
+    // A bigger step is a jump, not listening.
+    let heard = went < 3_000u64
+    match s.sleep {
+        .Off => {}
+        .After { left_ms } => {
+            let spent = if heard { went * 100u64 / s.speed.to_u64() } else { 0u64 }
+            if spent < left_ms { s.sleep = .After { left_ms: left_ms - spent } } else { s.fall_asleep() }
+        }
+        .Chapter { ix } => {
+            let at = s.chapter(now)
+            if at == ix { return }
+            // Played into the next chapter: stop. Moved to another one: stop at the end of that.
+            if heard && at == ix + 1u64 { s.fall_asleep() } else { s.sleep = .Chapter { ix: at } }
+        }
+    }
+}
+
+priv fn Session.fall_asleep(mut s: Session) needs { redwell.audio.AudioSink } {
+    s.sleep = .Off
+    s.sleep_pick = 0u64
+    s.set_playing(false)
+    s.note = "Stopped by the sleep timer"
+}
+
+/// Time left at the speed it plays at.
+pub fn Session.left_ms(s: Session, at_ms: u64) -> u64 {
+    let total = s.duration_ms()
+    (if at_ms < total { total - at_ms } else { 0u64 }) * 100u64 / s.speed.to_u64()
+}
