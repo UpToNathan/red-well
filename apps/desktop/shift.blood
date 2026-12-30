@@ -1,0 +1,584 @@
+/// Books that change places. When the shelves are sorted, grouped or shown another way, every book in
+/// view leaves its place, goes to its new one and goes in there; between covers and spines it turns on
+/// the way. The shelves under them are bare for that long, and come with their books again, and the
+/// shade between those, once all have arrived.
+///
+/// Nothing waits for the graphics card: books go as the pictures that are kept of them, and one that
+/// has none is cut out of the picture of its shelf, the one it leaves or the one it goes to. So it does
+/// not matter how many there are.
+namespace redwell.desktop
+
+/// Where a book is seen: the edge its spine and its cover share, with its place across and the height of
+/// its middle, how large its sides are there, how far it is turned (0 its spine faces the reader, 1 its
+/// cover) and how far it leans.
+@derive(Copy)
+struct Body { x: f32, y: f32, high: f32, wide: f32, thick: f32, turn: f32, lean: f32 }
+
+@derive(Copy)
+struct Stood { item: u64, body: Body }
+
+/// A picture of a bare shelf in the window.
+@derive(Copy)
+struct Plank { row: u64, part: u64, image: ui.ImageId, at: ui.Rect }
+
+@derive(Copy)
+struct Mover {
+    item: u64
+    from: Body
+    /// Where it goes, seen when the shelves were scrolled by `up`, and whether that is in the window.
+    to: Body
+    up: f32
+    stays: bool
+    /// Does not turn: `spine` is all of it where it was, and `other` where it will be.
+    flat: bool
+    /// How far it is, 0 to 1, how long that takes, and how long until it sets out, in seconds.
+    u: f32
+    time: f32
+    wait: f32
+    /// Its spine as it was and as it will be, and its cover.
+    spine: Shot
+    other: Shot
+    cover: Shot
+}
+
+struct Shift {
+    on: bool
+    movers: Vec<Mover>
+    /// The shelves as they were, with their books and without, and how much of them is still seen.
+    full: Vec<(ui.ImageId, ui.Rect)>
+    full_seen: f32
+    planks: Vec<Plank>
+    planks_seen: f32
+    /// Pictures of shelves that are gone, but books on their way are still cut out of.
+    past: Vec<ui.ImageId>
+    /// Too many books for each to have a picture of its own.
+    many: bool
+    /// What the shelves were laid out for when the books learned where to go.
+    fit: ShelfFor
+    /// Whether the bare shelves that are in view now have their pictures.
+    ready: bool
+    /// How much is seen of the shelves with their books again, and then how much of the moved ones is gone.
+    fill: f32
+    out: f32
+    /// Seconds since it began.
+    age: f32
+    /// Titles as they were, and the top of the shelves then.
+    labels: Vec<Label>
+    up: f32
+    /// Pictures that go on as they are: nothing in them moves.
+    quiet: Vec<(u64, u64)>
+    /// A book chosen meanwhile.
+    after: Option<u64>
+}
+
+fn Shift.none() -> Shift { Shift { on: false, movers: Vec.new<Mover>(), full: Vec.new<(ui.ImageId, ui.Rect)>(), full_seen: 0.0, planks: Vec.new<Plank>(), planks_seen: 0.0, past: Vec.new<ui.ImageId>(), many: false, fit: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 0u64, arranged: 0u64, wood: false, spines: false, low: false }, ready: false, fill: 0.0, out: 0.0, age: 0.0, labels: Vec.new<Label>(), up: 0.0, quiet: Vec.new<(u64, u64)>(), after: .None } }
+
+fn Shift.is_quiet(z: Shift, row: u64, part: u64) -> bool {
+    for q in z.quiet { if q.0 == row && q.1 == part { return true } }
+    false
+}
+
+
+/// How a pose looks in the window; a unit is `k` points and its zero point is at `zero`.
+priv fn body_of(p: redwell.scene.Pose, size: redwell.scene.Size, k: f32, zero: (f32, f32)) -> Body {
+    let q = p.sides(size)
+    let foot = q.0[1]
+    let top = q.0[2]
+    let high = std.f32.sqrt((top.0 - foot.0) * (top.0 - foot.0) + (top.1 - foot.1) * (top.1 - foot.1))
+    let by = high / size.high
+    let b = Body { x: (foot.0 + top.0) * 0.5, y: (foot.1 + top.1) * 0.5, high, wide: size.wide * by, thick: size.thick * by, turn: limit(p.turn / redwell.scene.QUARTER, 0.0, 1.0), lean: p.lean }
+    if b.turn > 0.93 { b.turn = 1.0; b.x = (q.1[0].0 + q.1[3].0) * 0.5; b.wide = (q.1[1].0 + q.1[2].0) * 0.5 - b.x }
+    if b.turn < 0.07 { b.turn = 0.0; if stands(p) { b.thick = b.x - (q.0[0].0 + q.0[3].0) * 0.5 } }
+    Body { x: zero.0 + b.x * k, y: zero.1 - b.y * k, high: b.high * k, wide: b.wide * k, thick: b.thick * k, ..b }
+}
+
+/// Where book `i` belongs now.
+priv fn body_at(s: App, i: u64) -> Body {
+    let at = spot_of(s, i)
+    body_of(home_of(s, i), book_size(s, i), unit(s), zero_of(s, at.0, at.1))
+}
+
+/// Just outside the window at most: a book that goes far away is gone once it is out of sight.
+priv fn near_window(s: App, b: Body) -> Body {
+    let q = b
+    q.y = limit(b.y, 0.0 - b.high * 0.7, s.h + b.high * 0.7)
+    q
+}
+priv fn in_window(s: App, b: Body) -> bool { b.y + b.high * 0.5 > LIBRARY_HEAD && b.y - b.high * 0.5 < s.h }
+
+/// Slow at both ends, a little less than `both_ends`.
+priv fn along(u: f32) -> f32 { let a = u * u * (3.0 - 2.0 * u); a * 0.5 + u * u * u * (u * (6.0 * u - 15.0) + 10.0) * 0.5 }
+
+/// Where a book on its way is. It comes out toward the reader first and goes in last.
+priv fn body_now(s: App, m: Mover) -> Body {
+    if m.u <= 0.0 { return m.from }
+    let to = near_window(s, now_to(s, m))
+    if m.u >= 1.0 { return to }
+    let a = m.from
+    let t = along(m.u)
+    if m.flat {
+        // As it lay for the first half and as it will for the second, about the same middle.
+        let half = if m.u < 0.5 { a } else { to }
+        let p = middle(a)
+        let q = middle(to)
+        let r = middle(half)
+        half.x = half.x + mix(p.0, q.0, t) - r.0
+        half.y = half.y + mix(p.1, q.1, t) - r.1
+        return half
+    }
+    let turn = mix(a.turn, to.turn, along(limit((m.u - 0.06) / 0.82, 0.0, 1.0)))
+    let b = Body { x: 0.0, y: 0.0, high: mix(a.high, to.high, t), wide: mix(a.wide, to.wide, t), thick: mix(a.thick, to.thick, t), turn, lean: mix(a.lean, to.lean, t) }
+    let far = std.f32.abs(to.x - a.x) + std.f32.abs(to.y - a.y)
+    let up = std.f32.sin(redwell.scene.QUARTER * 2.0 * m.u)
+    // The middle of the book travels, not its edge.
+    let x = mix(a.x + aside(a), to.x + aside(to), t)
+    let y = mix(a.y, to.y, t) - std.num.min<f32>(far * 0.05, 16.0) * up
+    let by = 1.0 + (if a.turn < 0.5 && to.turn < 0.5 { 0.10 } else { 0.06 }) * std.num.min<f32>(up * 1.6, 1.0)
+    b.high = b.high * by
+    b.wide = b.wide * by
+    b.thick = b.thick * by
+    b.x = x - aside(b)
+    b.y = y
+    b
+}
+
+/// Where it goes, as the shelves are scrolled now.
+priv fn now_to(s: App, m: Mover) -> Body { let b = m.to; b.y = b.y + m.up - ui.engine.points(s.shelf.offset()); b }
+
+priv fn is_lying(b: Body) -> bool { b.lean > 0.3 || b.lean < -0.3 }
+
+/// The middle of the side that is seen of a book that does not turn.
+priv fn middle(b: Body) -> (f32, f32) {
+    if b.turn > 0.5 { return (b.x + b.wide * 0.5, b.y) }
+    (b.x - b.thick * 0.5 * std.f32.cos(b.lean), b.y + b.thick * 0.5 * std.f32.sin(b.lean))
+}
+
+/// Its place in the picture of a shelf: upright if it stands, however it leans, or lying.
+priv fn side_of(b: Body) -> ui.Rect {
+    let m = middle(b)
+    let w = if b.turn > 0.5 { b.wide } else if is_lying(b) { b.high } else { b.thick }
+    let h = if is_lying(b) { b.thick } else { b.high }
+    ui.Rect.new(m.0 - w * 0.5, m.1 - h * 0.5, w, h)
+}
+
+/// A book cut out of the picture of its shelf.
+priv fn cut_out(image: ui.ImageId, at: ui.Rect, b: Body) -> Shot {
+    let f = side_of(b)
+    Shot { image, at, face: f, around: f, level: false, lean: if is_lying(b) { 0.0 } else { b.lean }, cut: true, key: 0u64 }
+}
+
+/// The same from the shelves as they were.
+priv fn cut_before(s: App, b: Body) -> Shot {
+    let m = middle(b)
+    for x in 0u64..2u64 {
+        let n = if x == 0u64 { s.case.shift.full.len() } else { s.case.shift.planks.len() }
+        for i in 0u64..n {
+            // Bare ones have a number.
+            if x == 1u64 && s.case.shift.planks[i].part == BARE { continue }
+            let v = if x == 0u64 { s.case.shift.full[i] } else { (s.case.shift.planks[i].image, s.case.shift.planks[i].at) }
+            if m.0 >= v.1.x && m.0 < v.1.x + v.1.w && m.1 >= v.1.y && m.1 < v.1.y + v.1.h { return cut_out(v.0, v.1, b) }
+        }
+    }
+    Shot.none()
+}
+
+/// Whether a book on its way is cut out of this picture.
+priv fn cut_from(movers: Vec<Mover>, id: ui.ImageId) -> bool {
+    for m in movers { if m.spine.image == id || m.other.image == id || m.cover.image == id { return true } }
+    false
+}
+
+/// Lets go of the picture of a shelf, now or when no book needs it any more.
+fn leave_picture(mut win: ui.Window, mut s: App, id: ui.ImageId) needs { ui.WindowHost } {
+    if s.case.shift.on && cut_from(s.case.shift.movers, id) { s.case.shift.past.push(id) } else { win.release_image(id) }
+}
+
+/// From the shared edge to the middle of what is seen.
+priv fn aside(b: Body) -> f32 {
+    let a = b.turn * redwell.scene.QUARTER
+    (b.wide * std.f32.sin(a) - b.thick * std.f32.cos(a)) * 0.5
+}
+
+/// Remembers where every book in view is, for when they have to go somewhere else.
+fn note_books(mut s: App) {
+    let out = Vec.new<Stood>()
+    let planks = Vec.new<Plank>()
+    if s.rows.len() > 0u64 && !s.case.broken {
+        let shown = s.shelf.shown()
+        let k = unit(s)
+        for row in shown.first..std.num.min(shown.end, s.rows.len()) {
+            for n in s.rows[row].first..std.num.min(s.rows[row].end, s.order.len()) {
+                let i = s.order[n]
+                if !s.covers[i].measured { continue }
+                let b = body_at(s, i)
+                for m in s.case.shift.movers { if m.item == i { b = body_now(s, m) } }
+                for l in s.case.loose { if l.item == i && (l.to == Whereto.Out || l.to == Whereto.Home) && !l.shot.image.is_none() { b = body_of(l.now, l.size, k, zero_of(s, l.row, l.col)) } }
+                out.push(Stood { item: i, body: b })
+            }
+            if piece_image(s, row, BARE) is .Some(i) { planks.push(Plank { row, part: BARE, image: i.0, at: piece_rect(s, row, BARE) }) }
+        }
+        // Those that are just leaving.
+        for m in s.case.shift.movers {
+            let known = false
+            for o in out { if o.item == m.item { known = true } }
+            if !known && m.u < 1.0 { out.push(Stood { item: m.item, body: body_now(s, m) }) }
+        }
+    }
+    s.case.stood = move out
+    s.case.empty = move planks
+    s.case.was = s.order.clone()
+}
+
+/// Whether books can go to their new places themselves.
+fn can_shift(s: App) -> bool { s.case.stood.len() > 0u64 && !s.case.broken && !s.case.still.on && s.settings.turn() != redwell.settings.Turn.None }
+
+/// Before the shelves are laid out anew: what has to be known of them as they are.
+fn begin_shift(mut win: ui.Window, mut s: App) needs { ui.WindowHost, redwell.scene.Easel } {
+    let again = s.case.shift.on
+    let full = s.case.shift.full.clone()
+    s.case.shift.full.clear()
+    for p in full { leave_picture(mut win, mut s, p.0) }
+    // Bare shelves of before the last change stay when those of now have not been seen yet.
+    let keep = again && s.case.shift.planks_seen > 0.5 && !s.case.shift.ready
+    if !keep { let old = s.case.shift.planks.clone(); s.case.shift.planks.clear(); for p in old { leave_picture(mut win, mut s, p.image) } } else { s.case.empty.clear() }
+    s.case.shift.labels = s.case.labels.clone()
+    s.case.shift.up = ui.engine.points(s.shelf.offset())
+    s.case.shift.full_seen = if again { s.case.shift.fill } else { 1.0 }
+    s.case.shift.on = true
+    s.case.shift.fill = 0.0
+    s.case.shift.out = 0.0
+    s.case.shift.age = 0.0
+    s.case.shift.ready = false
+    s.case.shift.planks_seen = 1.0
+    s.case.shift.quiet.clear()
+    // Those that went the hard way are found again by where they are.
+    let i = 0u64
+    while i < s.case.loose.len() { if s.case.loose[i].moving { drop_loose(mut win, mut s, i) } else { i = i + 1u64 } }
+}
+
+/// Scrolls so that the book in the middle of the window is there again.
+fn stay_near(mut s: App) {
+    if s.case.shift.up <= 1.0 { return }
+    let best = Option<u64>.None
+    let far = 1.0e9f32
+    for n in 0u64..s.case.stood.len() {
+        let b = s.case.stood[n].body
+        let d = std.f32.abs(b.y - s.h * 0.5) + std.f32.abs(b.x - s.w * 0.5) * 0.2
+        if d < far { far = d; best = .Some(n) }
+    }
+    let .Some(n) = best else { return }
+    let row = row_of(s, place_of(s, s.case.stood[n].item))
+    let _ = s.shelf.scroll_to(ui.engine.units(row_top(s, row) + row_h(s, row) * 0.5 - s.case.stood[n].body.y + LIBRARY_HEAD))
+}
+
+/// Once the shelves are laid out: which books go where.
+fn start_shift(mut win: ui.Window, mut s: App) needs { ui.WindowHost, redwell.scene.Easel } {
+    let none = Vec.new<u64>()
+    let shown = s.shelf.shown()
+    let end = std.num.min(shown.end, s.rows.len())
+    // Shelves on which nothing changes go on as they are; the others give up their pictures.
+    let still = Vec.new<u64>()
+    for v in s.case.view {
+        for k in 0u64..s.case.pieces.len() {
+            let p = s.case.pieces[k]
+            if p.image != v.0 || p.row == TOP_ROW { continue }
+            let here = !p.gap && p.row >= shown.first && p.row < end && p.part < parts_of(s) && same_place(piece_rect(s, p.row, p.part), v.1)
+            if here {
+                let o = order_for(s, p.row, p.part, false, none)
+                for l in s.case.loose { for i in o.books { if i == l.item { here = false } } }
+                if here && o.shows == p.shows {
+                    s.case.shift.quiet.push((p.row, p.part))
+                    for i in o.books { still.push(i) }
+                    break
+                }
+            }
+            s.case.shift.full.push(v)
+            s.case.pieces[k].image = ui.ImageId.none()
+            break
+        }
+    }
+    let bare = Vec.new<ui.Rect>()
+    for e in s.case.empty {
+        let .Some(k) = find_piece(s, e.row, e.part, false) else { continue }
+        if s.case.pieces[k].image != e.image { continue }
+        bare.push(e.at)
+        if e.row >= shown.first && e.row < end && same_place(piece_rect(s, e.row, e.part), e.at) && order_for(s, e.row, e.part, false, none).shows == s.case.pieces[k].shows { continue }
+        s.case.shift.planks.push(e)
+        s.case.pieces[k].image = ui.ImageId.none()
+    }
+    // A shelf that was never seen bare stays with its books until the new ones are there.
+    let k = 0u64
+    while k < s.case.shift.full.len() {
+        let v = s.case.shift.full[k]
+        let known = false
+        for r in bare { if v.1.x >= r.x - 1.0 && v.1.y >= r.y - 1.0 && v.1.x + v.1.w <= r.x + r.w + 1.0 && v.1.y + v.1.h <= r.y + r.h + 1.0 { known = true } }
+        if known { k = k + 1u64; continue }
+        s.case.shift.planks.push(Plank { row: 0u64, part: 0u64, image: v.0, at: v.1 })
+        let _ = try { let _ = s.case.shift.full.remove(k)?; true } catch { _ => false }
+    }
+    let movers = Vec.new<Mover>()
+    let taken = Vec.filled<bool>(s.items.len(), false)
+    for i in still { taken[i] = true }
+    for l in s.case.loose { if (l.to == Whereto.Read || l.to == Whereto.Hand || l.high) && l.item < taken.len() { taken[l.item] = true } }
+    let old = s.case.stood.clone()
+    let count = old.len()
+    for row in shown.first..end { count = count + s.rows[row].end - s.rows[row].first }
+    s.case.shift.many = count > 160u64
+    s.case.shift.fit = s.shelf_for
+    for o in old {
+        if o.item >= s.items.len() || taken[o.item] || !s.covers[o.item].measured { continue }
+        taken[o.item] = true
+        // From the upper left on, one after the other.
+        let wait = 0.13 * limit(o.body.x / s.w * 0.45 + o.body.y / s.h * 0.55, 0.0, 1.0)
+        set_out(mut s, mut movers, o.item, near_window(s, o.body), wait)
+    }
+    // Others come into view, from where they were in the row.
+    let before = Vec.filled<u64>(s.items.len(), s.case.was.len())
+    for n in 0u64..s.case.was.len() { if s.case.was[n] < before.len() { before[s.case.was[n]] = n } }
+    let first = s.case.was.len()
+    for o in old { if o.item < before.len() { first = std.num.min(first, before[o.item]) } }
+    for row in shown.first..end { for n in s.rows[row].first..s.rows[row].end {
+        let i = s.order[n]
+        if taken[i] || !s.covers[i].measured { continue }
+        let above = before[i] < first
+        let b = body_at(s, i)
+        b.y = if above { 0.0 - b.high * 0.7 } else { s.h + b.high * 0.7 }
+        set_out(mut s, mut movers, i, b, 0.05 + 0.1 * limit(b.x / s.w, 0.0, 1.0))
+    } }
+    s.case.shift.movers = move movers
+    let past = s.case.shift.past.clone()
+    s.case.shift.past.clear()
+    for p in past { leave_picture(mut win, mut s, p) }
+    s.case.whole = false
+    s.case.since_ns = s.now_ns
+    s.last_ns = s.now_ns
+}
+
+priv fn same_place(a: ui.Rect, b: ui.Rect) -> bool { std.f32.abs(a.x - b.x) + std.f32.abs(a.y - b.y) + std.f32.abs(a.w - b.w) + std.f32.abs(a.h - b.h) < 0.05 }
+
+priv fn set_out(mut s: App, mut movers: Vec<Mover>, item: u64, from: Body, wait: f32) {
+    let to = body_at(s, item)
+    let far = std.f32.abs(to.x - from.x) + std.f32.abs(near_window(s, to).y - from.y)
+    let time = 0.46 + 0.14 * limit(far / 900.0, 0.0, 1.0)
+    let stays = in_window(s, to)
+    if !in_window(s, from) && !stays { return }
+    let many = s.case.shift.many
+    let home = home_of(s, item)
+    if !many && (is_lying(from) || !stands(home)) {
+        // It gets up from a pile or lies down on one: that takes a new picture for every step.
+        let at = spot_of(s, item)
+        let zero = zero_of(s, at.0, at.1)
+        let k = unit(s)
+        let size = book_size(s, item)
+        let pose = redwell.scene.stood_at((from.x - zero.0) / k, (zero.1 - from.y) / k, from.high / (size.high * k), from.turn * redwell.scene.QUARTER, from.lean, 0.0 - home.eye.z)
+        s.case.loose.push(Loose { item, row: at.0, col: at.1, size, to: .Home, home, from: pose, goal: home, now: pose, u: 0.0 - wait / time, time: time + 0.08, gone: false, seen: 0.0, solid: false, back: Shot.none(), moving: true, shot: Shot.none(), next: Shot.none(), mix: 0.0, job: 0u32, job_shot: Shot.none(), job_w: 0u64, job_h: 0u64, job_live: false, asked_ns: 0u64, large: 0u32, high: true, held: false, plate: 0.0, zero })
+        return
+    }
+    // Among many, one that leaves the window does so as it is.
+    if many && !stays { to = Body { x: to.x, y: to.y, ..from } }
+    let flat = is_lying(from) || is_lying(to)
+    let spine = Shot.none()
+    let cover = Shot.none()
+    if !flat {
+        spine = any_side(s, item, .Spine)
+        cover = any_side(s, item, .Lift)
+        if cover.image.is_none() { cover = any_side(s, item, .Cover) }
+    }
+    // Without a picture of its own it goes on as what it was a moment ago.
+    let on_way = false
+    for m in s.case.shift.movers {
+        if m.item != item { continue }
+        on_way = true
+        let was = if m.u >= 0.5 && !m.other.image.is_none() { m.other } else { m.spine }
+        if spine.image.is_none() { spine = was }
+        if cover.image.is_none() { cover = m.cover }
+    }
+    if !on_way && in_window(s, from) {
+        let c = cut_before(s, from)
+        if from.turn > 0.5 { if cover.image.is_none() { cover = c } } else if spine.image.is_none() { spine = c }
+    }
+    if flat && from.turn > 0.5 { spine = cover }
+    movers.push(Mover { item, from, to, up: ui.engine.points(s.shelf.offset()), stays, flat, u: 0.0, time, wait, spine, other: Shot.none(), cover })
+}
+
+/// Whether it has the pictures it needs on its way.
+priv fn Mover.can_go(m: Mover) -> bool {
+    if m.flat { return if m.stays { !m.other.image.is_none() } else { !m.spine.image.is_none() } }
+    !((m.from.turn > 0.05 || m.to.turn > 0.05) && m.cover.image.is_none()) && !((m.from.turn < 0.95 || m.to.turn < 0.95) && m.spine.image.is_none())
+}
+
+/// Gives books without a picture the one of the shelf they go to, as far as those are drawn.
+priv fn cut_after(mut s: App) -> bool {
+    let none = Vec.new<u64>()
+    let shown = s.shelf.shown()
+    let there = Vec.new<(u64, u64, ui.ImageId)>()
+    for row in shown.first..std.num.min(shown.end, s.rows.len()) { for p in 0u64..parts_of(s) {
+        if s.case.shift.is_quiet(row, p) { continue }
+        let .Some(k) = find_piece(s, row, p, false) else { continue }
+        if !s.case.pieces[k].image.is_none() && s.case.pieces[k].shows == order_for(s, row, p, false, none).shows { there.push((row, p, s.case.pieces[k].image)) }
+    } }
+    if there.len() == 0u64 { return false }
+    let changed = false
+    for i in 0u64..s.case.shift.movers.len() {
+        let m = s.case.shift.movers[i]
+        if !m.stays { continue }
+        let cover = m.to.turn > 0.5
+        let lacks = if cover && !m.flat { m.cover.image.is_none() } else { m.other.image.is_none() }
+        if !lacks { continue }
+        let at = spot_of(s, m.item)
+        let part = if spines(s) { at.1 / TOGETHER } else { 0u64 }
+        for t in there {
+            if t.0 != at.0 || t.1 != part { continue }
+            let c = cut_out(t.2, piece_rect(s, t.0, t.1), now_to(s, m))
+            if cover && !m.flat { s.case.shift.movers[i].cover = c } else {
+                s.case.shift.movers[i].other = c
+                if m.spine.image.is_none() && !m.flat { s.case.shift.movers[i].spine = c }
+            }
+            changed = true
+            break
+        }
+    }
+    changed
+}
+
+/// Sees to the pictures of books on their way, and ends it when all have arrived. True when something
+/// changed.
+fn tend_shift(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.case.shift.on { return false }
+    let changed = false
+    if s.case.shift.fit != s.shelf_for {
+        // The window or a cover has another size now.
+        s.case.shift.fit = s.shelf_for
+        for i in 0u64..s.case.shift.movers.len() {
+            if !s.case.shift.movers[i].stays { continue }
+            s.case.shift.movers[i].to = body_at(s, s.case.shift.movers[i].item)
+            s.case.shift.movers[i].up = ui.engine.points(s.shelf.offset())
+        }
+    }
+    let asked = 0u64
+    if !s.case.shift.many { for i in 0u64..s.case.shift.movers.len() {
+        let m = s.case.shift.movers[i]
+        if m.flat || asked >= 6u64 { continue }
+        if (m.to.turn > 0.05 || m.from.turn > 0.05) && (m.cover.image.is_none() || m.cover.cut) {
+            if picture(mut s, m.item, if spines(s) { .Cover } else { .Lift }, 8u32) is .Some(p) { s.case.shift.movers[i].cover = p; changed = true } else { asked = asked + 1u64 }
+        }
+        if (m.to.turn < 0.95 || m.from.turn < 0.95) && (m.other.image.is_none() || m.other.cut) {
+            // It may lean another way there.
+            if picture(mut s, m.item, .Spine, 8u32) is .Some(p) {
+                if m.spine.image.is_none() || m.spine.cut { s.case.shift.movers[i].spine = p; changed = true }
+                s.case.shift.movers[i].other = p
+            } else { asked = asked + 1u64 }
+        }
+    } }
+    // For those with their own pictures on the way it is only in case they do not come.
+    if s.case.shift.many || s.case.whole { changed = cut_after(mut s) || changed }
+    if s.case.shift.out < 1.0 { return changed }
+    for p in s.case.shift.past { win.release_image(p) }
+    for p in s.case.shift.full { win.release_image(p.0) }
+    for p in s.case.shift.planks { win.release_image(p.image) }
+    let after = s.case.shift.after
+    s.case.shift = Shift.none()
+    s.case.shift.after = after
+    true
+}
+
+/// Moves them on by `dt` seconds.
+fn advance_shift(mut s: App, dt_real: f32) {
+    if !s.case.shift.on { return }
+    // Whoever has chosen a book does not want to wait for the others.
+    let dt = if s.case.shift.after is .Some(_) { dt_real * 2.5 } else { dt_real }
+    s.case.shift.age = s.case.shift.age + dt
+    let all = true
+    for i in 0u64..s.case.shift.movers.len() {
+        let m = s.case.shift.movers[i]
+        if m.u >= 1.0 { continue }
+        if !m.can_go() { if !s.case.whole || s.case.shift.age < 1.5 { all = false }; continue }
+        if m.wait > 0.0 { s.case.shift.movers[i].wait = m.wait - dt; all = false; continue }
+        s.case.shift.movers[i].u = std.num.min<f32>(m.u + dt / m.time, 1.0)
+        if s.case.shift.movers[i].u < 1.0 { all = false }
+    }
+    for l in s.case.loose { if l.moving && l.u < 1.0 { all = false } }
+    for p in s.case.pieces { if p.gap && p.wanted && p.seen < 1.0 { all = false } }
+    s.case.shift.full_seen = std.num.max<f32>(s.case.shift.full_seen - dt / 0.12, 0.0)
+    if s.case.shift.ready { s.case.shift.planks_seen = std.num.max<f32>(s.case.shift.planks_seen - dt / 0.3, 0.0) }
+    if !all || !s.case.whole { return }
+    // The shade between the books comes back, and then nobody needs the moved ones any more.
+    if s.case.shift.fill < 1.0 { s.case.shift.fill = std.num.min<f32>(s.case.shift.fill + dt / 0.14, 1.0) } else { s.case.shift.out = std.num.min<f32>(s.case.shift.out + dt / 0.07, 1.0) }
+}
+
+/// The two sides of a book as they are seen: the farther away from the shared edge, the smaller.
+priv fn sides_of(b: Body) -> (Facet, Facet) {
+    let a = b.turn * redwell.scene.QUARTER
+    let c = std.f32.cos(a)
+    let n = std.f32.sin(a)
+    let far = 1000.0f32
+    let p = far / (far + b.wide * c)
+    let q = far / (far + b.thick * n)
+    (Facet { x0: b.x - b.thick * c * q, y0: b.y, h0: b.high * q, x1: b.x, y1: b.y, h1: b.high }, Facet { x0: b.x, y0: b.y, h0: b.high, x1: b.x + b.wide * n * p, y1: b.y, h1: b.high * p })
+}
+
+/// The shelves as they were going away, titles on their way, and the books over all of it.
+fn draw_shift(s: App, mut v: ui.View<Msg>, c: Case) {
+    let z = s.case.shift
+    if !z.on { return }
+    v.stack("shift", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, blocks_input: false }) }) { mut v =>
+        if z.planks_seen > 0.0 { v.stack("planks", ui.Box { w: .Fill, h: .Fill }) { mut v => for i in 0u64..z.planks.len() { lay(mut v, i, z.planks[i].image, z.planks[i].at, (0.0, 0.0), z.planks_seen) } } }
+        if z.full_seen > 0.0 {
+            v.stack("full", ui.Box { w: .Fill, h: .Fill }) { mut v => for i in 0u64..z.full.len() { lay(mut v, i, z.full[i].0, z.full[i].1, (0.0, 0.0), z.full_seen) } }
+            v.stack("groups", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { top: LIBRARY_HEAD }, opacity: z.full_seen }) }) { mut v => draw_labels(mut v, z.labels, c, z.up, s.h, false) }
+        }
+        v.stack("titles", ui.Box { w: .Fill, h: .Fill }) { mut v => for m in z.movers { draw_title(s, mut v, m, c) } }
+        v.stack("books", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for m in z.movers {
+                let b = body_now(s, m)
+                if !in_window(s, b) { continue }
+                let f = sides_of(b)
+                let a = b.turn * redwell.scene.QUARTER
+                let seen = 1.0 - z.out
+                if m.flat { draw_flat(s, mut v, m, b, seen); continue }
+                let spine = if m.u > 0.5 && !m.other.image.is_none() { m.other } else { m.spine }
+                if b.turn < 0.999 { draw_facet(mut v, m.item * 1000u64, spine, rounded(f.0, a), b.lean, dimmed(1.0 - std.f32.cos(a)), s.case.shade, seen) }
+                if b.turn > 0.001 { draw_facet(mut v, m.item * 1000u64 + 300u64, m.cover, f.1, m.cover.lean, dimmed(1.0 - std.f32.sin(a)), s.case.shade, seen) }
+            }
+        }
+    }
+}
+
+/// A book that does not turn. One that lay and will stand, or the other way about, becomes that halfway.
+priv fn draw_flat(s: App, mut v: ui.View<Msg>, m: Mover, b: Body, seen: f32) {
+    let q = middle(b)
+    let to = now_to(s, m)
+    let late = if m.other.image.is_none() { 0.0 } else if m.spine.image.is_none() { 1.0 } else { limit((m.u - 0.4) / 0.2, 0.0, 1.0) }
+    for x in 0u64..2u64 {
+        let shot = if x == 0u64 { m.spine } else { m.other }
+        let alpha = if x == 0u64 { 1.0 - late } else { late }
+        if shot.image.is_none() || alpha <= 0.0 { continue }
+        let c = if x == 0u64 { m.from } else { to }
+        let o = middle(c)
+        let f = side_of(c)
+        let y = f.y + f.h * 0.5 + q.1 - o.1
+        draw_facet(mut v, m.item * 1000u64 + x * 300u64, shot, Facet { x0: f.x + q.0 - o.0, y0: y, h0: f.h, x1: f.x + f.w + q.0 - o.0, y1: y, h1: f.h }, if is_lying(c) { 0.0 } else { c.lean }, 0.0, s.case.shade, alpha * seen)
+    }
+}
+
+/// The title of a book goes with it, fainter on the way; the spine view has none.
+priv fn draw_title(s: App, mut v: ui.View<Msg>, m: Mover, c: Case) {
+    let now = !spines(s)
+    let was = m.from.turn > 0.5
+    if !now && !was { return }
+    let b = body_now(s, m)
+    let alpha = if now && was { 1.0 - 0.8 * limit(std.f32.sin(redwell.scene.QUARTER * 2.0 * m.u) * 1.5, 0.0, 1.0) } else if was { 1.0 - m.u / 0.25 } else { (m.u - 0.7) / 0.3 }
+    if alpha <= 0.0 { return }
+    let k = 0u64
+    let list = if now { s.case.labels } else { s.case.shift.labels }
+    let up = if now { ui.engine.points(s.shelf.offset()) } else { s.case.shift.up }
+    let rest = if now { now_to(s, m) } else { m.from }
+    for l in list {
+        k = k + 1u64
+        if l.book != m.item { continue }
+        // As far below the book as it is on the shelf.
+        let y = l.y - up + LIBRARY_HEAD + (b.y + b.high * 0.5) - (rest.y + rest.high * 0.5)
+        if y < 0.0 || y > s.h { continue }
+        draw_label(mut v, k, l, c, std.num.max<f32>(l.x + b.x - rest.x, 0.0), y, std.f32.round(alpha * 32.0) / 32.0)
+    }
+}

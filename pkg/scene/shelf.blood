@@ -249,6 +249,9 @@ pub fn Stand.pose(s: Stand, b: Size, eye: V3) -> Pose {
     pose_at(v3(s.left + std.f32.cos(s.lean) * b.thick * 0.5, std.f32.sin(s.lean) * b.thick * 0.5, back), turn, s.lean, b, eye)
 }
 
+/// A book by itself in the middle of the first compartment, its spine toward the reader.
+pub fn alone_pose(b: Size, lean: f32) -> Pose { pose_at(v3(66.0, 0.0, 10.5), 0.0, lean, b, v3(66.0, 96.0, -430.0)) }
+
 /// The `nth` book of a shelf, its cover toward the reader and its left edge at `x`.
 pub fn cover_pose(x: f32, nth: u64, b: Size, eye: V3) -> Pose {
     let skew: [f32; 5] = [1.0, -0.7, 0.4, -1.1, 0.8]

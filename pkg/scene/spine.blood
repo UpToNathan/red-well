@@ -458,7 +458,7 @@ impl text.font.OutlineSink for Sheet {
 }
 
 /// Whether a face has every letter of `t`.
-priv fn covers(bytes: [u8], index: u32, t: str) -> bool {
+pub fn covers(bytes: [u8], index: u32, t: str) -> bool {
     if bytes.len() == 0u64 { return false }
     let ok: Option<bool> = try {
         let f = text.font.Face.from_bytes(bytes, index)?
@@ -470,14 +470,14 @@ priv fn covers(bytes: [u8], index: u32, t: str) -> bool {
 }
 
 /// The first letter of `t` that neither of the usual faces has, for finding one that does.
-pub fn stranger(serif: [u8], sans: [u8], t: str) -> Option<u32> {
-    let found: Option<u32> = .None
+pub fn stranger(serif: [u8], sans: [u8], t: str) -> Option<(u32, str)> {
+    let found: Option<(u32, str)> = .None
     for c in t.chars() {
         let n: u32 = c
         if !(found is .None) || n < 128u32 { continue }
         let one = ""
         one.push_char(c)
-        if !covers(serif, 0u32, one) || !covers(sans, 0u32, one) { found = .Some(n) }
+        if !covers(serif, 0u32, one) || !covers(sans, 0u32, one) { found = .Some((n, one)) }
     }
     found
 }

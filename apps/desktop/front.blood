@@ -1,7 +1,7 @@
 /// The closed book: its cover rises from the shelf, waits, and swings open on its spine.
 namespace redwell.desktop
 
-/// The cover is drawn as upright strips, each a little taller the nearer it is to the reader.
+/// The light on the cover is drawn as upright strips, each a little taller the nearer it is to the reader.
 const STRIPS: u64 = 96u64
 const PI: f32 = 3.14159265
 
@@ -32,10 +32,10 @@ struct Front {
     paged: bool = true
 }
 
-/// The open book's cover, cut into strips. `book` is its place in the library plus one.
+/// The open book's cover. `book` is its place in the library plus one.
 struct CoverArt {
     book: u64
-    strips: Vec<ui.ImageId>
+    image: ui.ImageId
     /// Height over width; 0 when the book has no cover.
     ratio: f32
     /// Color of the boards, and how thick the book is, 0 to 1.
@@ -144,22 +144,6 @@ fn cover_from(at: Source) -> Option<Thumb> needs { std.sys.Fs } {
     }
 }
 
-/// Where strip `i` starts in an image `w` pixels wide.
-fn strip_at(w: u64, i: u64) -> u64 { w * i / STRIPS }
-
-fn strip_pixels(t: Thumb, i: u64) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    let w = t.w.to_u64()
-    let from = strip_at(w, i) * 4u64
-    let to = strip_at(w, i + 1u64) * 4u64
-    let y = 0u64
-    while y < t.h.to_u64() {
-        out.push_bytes(t.rgba[y * w * 4u64 + from..y * w * 4u64 + to])
-        y = y + 1u64
-    }
-    out
-}
-
 /// Starts opening the closed book, or closes the open one.
 fn swing(mut s: App, open: bool) {
     let still = s.settings.turn() == redwell.settings.Turn.None
@@ -192,7 +176,7 @@ fn advance_front(mut s: App, dt: f32) {
     }
 }
 
-priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
 /// Slow at both ends.
 priv fn ease(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
@@ -222,25 +206,9 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
     let joint = begins + 3.2 / size.wide
     let i = 0u64
     v.stack("strips", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        while i < STRIPS {
-            let d0 = begins + (1.0 - begins) * i.to_f32() / count
-            let d1 = begins + (1.0 - begins) * (i + 1u64).to_f32() / count
-            let k0 = 1.0 / (1.0 - depth * d0)
-            let k1 = 1.0 / (1.0 - depth * d1)
-            let x0 = at.x + at.w * d0 * c * k0
-            let x1 = at.x + at.w * d1 * c * k1
-            let h = at.h * (k0 + k1) * 0.5
-            if c > 0.0 {
-                if x1 - x0 > 0.05 && i < s.art.strips.len() {
-                    // Strips overlap by a hair so no line shows between them.
-                    let over = if i + 1u64 < STRIPS { 0.8f32 } else { 0.0 }
-                    v.row_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(x0, 0.0), top: std.num.max<f32>(mid - h * 0.5, 0.0) } }) { mut v =>
-                        v.image("i", ui.Size { w: x1 - x0 + over, h }, s.art.strips[i])
-                    }
-                }
-            }
-            i = i + 1u64
-        }
+        let far = 1.0 / (1.0 - depth)
+        let f = Facet { x0: at.x, y0: mid, h0: at.h, x1: at.x + at.w * c * far, y1: mid, h1: at.h * far }
+        draw_facet(mut v, 0u64, Shot { image: s.art.image, at: ui.Rect.new(begins, 0.0, 1.0 - begins, 1.0), face: ui.Rect.new(0.0, 0.0, 1.0, 1.0), ..Shot.none() }, f, 0.0, 0.0, s.case.shade, 1.0)
     }
     // The free edge of the board, seen more the farther it stands up.
     let thick = board_t(at.h)

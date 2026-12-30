@@ -269,6 +269,8 @@ priv fn leave_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.
 /// A book was chosen on the shelf: it is picked up and opens. One that lies open is closed for it.
 priv fn choose(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if i >= s.items.len() || !(in_hand(s) is .None) { return }
+    // While books change places they hurry up first.
+    if s.case.shift.on { s.case.shift.after = .Some(i); return }
     let mine = s.shelved && s.items[i].key == s.book[0].item.key
     if s.case.broken || !s.covers[i].measured || mine && (s.low || going(s)) { open_book(mut s, i); return }
     if s.low && !going(s) { put_away(mut s, false) }
@@ -550,6 +552,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
         }
         .Frame => {
             advance_turn(mut s)
+            if !s.case.shift.on { if s.case.shift.after is .Some(i) { s.case.shift.after = .None; if !reading(s) { choose(mut s, i) } } }
             if !reading(s) && s.far.opening.is_empty() { if arrived(s) is .Some(i) { open_book(mut s, i) } }
             return
         }

@@ -73,12 +73,24 @@ fn Pose.seen(p: Pose, q: V3) -> (f32, f32) {
 }
 
 /// The four corners of the face toward the reader, the spine or the cover, in order around it.
-pub fn Pose.face(p: Pose, s: Size) -> [(f32, f32); 4] {
+pub fn Pose.face(p: Pose, s: Size) -> [(f32, f32); 4] { let both = p.sides(s); if p.turn < QUARTER * 0.5 { both.0 } else { both.1 } }
+
+/// The corners of the spine and of the cover: left foot, right foot, right top, left top. A side that
+/// faces away has its right edge left of the other.
+pub fn Pose.sides(p: Pose, s: Size) -> ([(f32, f32); 4], [(f32, f32); 4]) {
     let q = p.place(s)
-    let spine = p.turn < QUARTER * 0.5
-    let a = if spine { q.at.along(q.u, s.thick * -0.5) } else { q.at.along(q.u, s.thick * 0.5) }
-    let b = if spine { q.at.along(q.u, s.thick * 0.5) } else { a.along(q.w, s.wide) }
-    [p.seen(a), p.seen(b), p.seen(b.along(q.v, s.high)), p.seen(a.along(q.v, s.high))]
+    let a = q.at.along(q.u, s.thick * -0.5)
+    let b = q.at.along(q.u, s.thick * 0.5)
+    let c = b.along(q.w, s.wide)
+    let up = p.seen(b.along(q.v, s.high))
+    let foot = p.seen(b)
+    ([p.seen(a), foot, up, p.seen(a.along(q.v, s.high))], [foot, p.seen(c), p.seen(c.along(q.v, s.high)), up])
+}
+
+/// `k` times its size on the front plane, with the edge its spine and its cover share at (x, y) there
+/// and the eye right before that.
+pub fn stood_at(x: f32, y: f32, k: f32, turn: f32, lean: f32, far: f32) -> Pose {
+    Pose { at: v3(x, y, far / k - far), turn, lean, eye: v3(x, y, 0.0 - far), out: 0.0 }
 }
 
 /// Facing the reader squarely with the middle of its cover at (x, y) of the front plane and `k` times
