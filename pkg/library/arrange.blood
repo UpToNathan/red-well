@@ -1,0 +1,148 @@
+/// The order and the grouping of books on a shelf, shared by both apps.
+namespace redwell.library
+
+/// `Author` keeps each series together and in reading order.
+@derive(Copy, Eq, Show)
+pub enum Sort { Author, Title, Recent, Added }
+
+@derive(Copy, Eq, Show)
+pub enum Group { None, Author, Series, Format }
+
+/// Books that belong together. `title` is empty when nothing is grouped.
+pub struct Section {
+    pub title: str
+    pub items: Vec<u64>
+}
+
+pub fn Sort.at(ix: u64) -> Sort { match ix { 1u64 => .Title, 2u64 => .Recent, 3u64 => .Added, _ => .Author } }
+pub fn Group.at(ix: u64) -> Group { match ix { 1u64 => .Author, 2u64 => .Series, 3u64 => .Format, _ => .None } }
+
+/// `n` with zeros in front, so numbers sort as text.
+priv fn padded(n: u64) -> str {
+    let s = "${n}"
+    while s.len() < 20u64 { s = "0${s}" }
+    s
+}
+
+fn author_key(i: Item) -> str {
+    let place = if i.series.is_empty() { match_title(i.title) } else { match_title(i.series) }
+    let part = if i.part == 0u32 { 99999999u32 } else { i.part }
+    "${surname(i.author)} ${i.author.lower()} ${place} ${padded(part.to_u64())} ${match_title(i.title)}"
+}
+
+/// Titles are looked up without their leading article, as in a library.
+priv fn title_key(i: Item) -> str {
+    let t = i.title.lower()
+    for a in ["the ", "a ", "an "] { if t.starts_with(a) { return "${match_title(i.title[a.len()..i.title.len()].clone())} ${t}" } }
+    "${match_title(i.title)} ${t}"
+}
+
+/// Newest first; books without a time come last, by author.
+priv fn time_key(ns: i64, i: Item) -> str {
+    let late = 9000000000000000000i64
+    "${padded((late - std.num.min(std.num.max(ns, 0i64), late)).to_u64())} ${author_key(i)}"
+}
+
+/// The heading a book goes under, and what tells that heading from others.
+priv fn heading(i: Item, group: Group) -> (str, str) {
+    match group {
+        .None => ("", "")
+        .Author => if i.author.is_empty() { ("~", "Unknown author") } else { ("${surname(i.author)} ${i.author.lower()}", i.author.clone()) }
+        .Series => if i.series.is_empty() { ("~", "Not in a series") } else { (match_title(i.series), i.series.clone()) }
+        .Format => if i.audio.is_empty() { ("2", "To read") } else if i.text.is_empty() { ("3", "To listen to") } else { ("1", "To read and listen to") }
+    }
+}
+
+/// Sorts and groups `items`. `read[i]` is when item `i` was last read. Groups come in the order of
+/// their first book, except that books without an author or series are at the end.
+pub fn arrange(items: Vec<Item>, read: Vec<i64>, sort: Sort, group: Group) -> Vec<Section> {
+    let keys = Vec.new<(str, u64)>()
+    let k = 0u64
+    for i in items {
+        let by = match sort {
+            .Author => author_key(i)
+            .Title => title_key(i)
+            .Recent => time_key(if k < read.len() { read[k] } else { 0i64 }, i)
+            .Added => time_key(i.added_ns, i)
+        }
+        keys.push((by, k))
+        k = k + 1u64
+    }
+    keys.sort_by_key({ x => x.0.clone() })
+    let names = Vec.new<str>()
+    let out = Vec.new<Section>()
+    for x in keys {
+        let h = heading(items[x.1], group)
+        let g = 0u64
+        while g < names.len() && names[g] != h.0 { g = g + 1u64 }
+        if g == names.len() {
+            names.push(h.0.clone())
+            out.push(Section { title: h.1.clone(), items: Vec.new<u64>() })
+        }
+        out[g].items.push(x.1)
+    }
+    let last = Vec.new<Section>()
+    let first = Vec.new<Section>()
+    let g = 0u64
+    // Formats have an order of their own.
+    if group == Group.Format {
+        for want in ["1", "2", "3"] {
+            g = 0u64
+            while g < names.len() {
+                if names[g] == want { first.push(Section { title: out[g].title.clone(), items: out[g].items.clone() }) }
+                g = g + 1u64
+            }
+        }
+        return first
+    }
+    while g < names.len() {
+        let s = Section { title: out[g].title.clone(), items: out[g].items.clone() }
+        if names[g] == "~" { last.push(move s) } else { first.push(move s) }
+        g = g + 1u64
+    }
+    for s in last { first.push(Section { title: s.title.clone(), items: s.items.clone() }) }
+    first
+}
+
+priv fn book(title: str, author: str, series: str, part: u32, added: i64) -> Item {
+    Item { key: title.clone(), title: title.clone(), author: author.clone(), series: series.clone(), part, added_ns: added, audio: "a", text: "t" }
+}
+
+priv fn shelf() -> Vec<Item> {
+    let v = Vec.new<Item>()
+    v.push(book("The Second Gate", "Ann Zed", "Gates", 200u32, 5i64))
+    v.push(book("A Lone Tale", "Bob Abel", "", 0u32, 9i64))
+    v.push(book("Zero Gate", "Ann Zed", "Gates", 100u32, 7i64))
+    v
+}
+
+priv fn order(s: Vec<Section>) -> str {
+    let out = ""
+    for x in s { out = "${out}${x.title}:"; for i in x.items { out = "${out}${i}" }; out = "${out} " }
+    out
+}
+
+test "sorting keeps a series in reading order and skips articles" {
+    let none = Vec.new<i64>()
+    assert order(arrange(shelf(), none, .Author, .None)) == ":120 "
+    assert order(arrange(shelf(), none, .Title, .None)) == ":102 "
+    assert order(arrange(shelf(), none, .Added, .None)) == ":120 "
+    let read = Vec.new<i64>()
+    for n in [3i64, 0i64, 0i64] { read.push(n) }
+    assert order(arrange(shelf(), read, .Recent, .None)) == ":012 "
+}
+
+test "groups" {
+    let none = Vec.new<i64>()
+    assert order(arrange(shelf(), none, .Author, .Series)) == "Gates:20 Not in a series:1 "
+    assert order(arrange(shelf(), none, .Author, .Author)) == "Bob Abel:1 Ann Zed:20 "
+    assert order(arrange(shelf(), none, .Author, .Format)) == "To read and listen to:120 "
+}
+
+test "series from folders" {
+    let roots = Vec.new<str>()
+    roots.push("/books")
+    assert folder_series("/books/Ann Zed/Gates/Zero Gate/ebook/z.epub", roots) == "Gates"
+    assert folder_series("/books/Bob Abel/A Lone Tale/ebook/t.epub", roots) == ""
+    assert folder_series("/books/Bob Abel/t.epub", roots) == ""
+}

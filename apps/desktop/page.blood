@@ -1,0 +1,304 @@
+/// The book itself: page geometry, words, highlight, and the page curl.
+namespace redwell.desktop
+
+const FACE_BOOK: u8 = 16u8
+const FACE_BOOK_BOLD: u8 = 17u8
+const FACE_BOOK_ITALIC: u8 = 18u8
+const FACE_BOOK_BOLD_ITALIC: u8 = 19u8
+/// First of the faces used to show each font choice in its own type.
+const FACE_SAMPLE: u8 = 20u8
+/// Everything that is not the book.
+const FACE_UI: u8 = 40u8
+const FACE_UI_MEDIUM: u8 = 41u8
+const FACE_UI_STRONG: u8 = 42u8
+const BAR_TOP: f32 = 46.0
+/// Width over height of a page, like a printed novel, while the window allows it.
+const PAGE_SHAPE: f32 = 0.74
+/// The narrowest a page may get for its height, for tall windows.
+const SLIM_SHAPE: f32 = 0.66
+/// Below this width the player stacks: buttons, then the scrubber across the whole window.
+const NARROW: f32 = 760.0
+
+fn narrow(s: App) -> bool { s.w < NARROW }
+
+/// Height of the player under the pages.
+fn bar_bottom(s: App) -> f32 { if narrow(s) && s.book.len() > 0u64 && s.book[0].has_audio() { 128.0 } else { 78.0 } }
+
+/// How tall a book face is at its current size.
+@derive(Copy)
+struct Tall { natural: f32, ascent: f32, cap: f32 }
+
+/// Where pages sit in the window.
+@derive(Copy)
+struct Geometry {
+    /// The pages' top edge in the window.
+    top: f32
+    page_w: f32
+    page_h: f32
+    pad_x: f32
+    pad_top: f32
+    pad_bottom: f32
+    /// Pages side by side.
+    step: u64
+}
+
+fn geometry(s: App) -> Geometry {
+    let room_h = std.num.max<f32>(std.f32.floor(s.h - BAR_TOP - bar_bottom(s) - 16.0), 200.0)
+    // A line needs about forty letters, so in a short window the page gets squarer, not narrower.
+    let shaped = std.num.max<f32>(room_h * PAGE_SHAPE, s.font_pt * 21.0)
+    let step = s.settings.pages(s.w, shaped * 1.9 + 72.0)
+    let max_w = if step == 2u64 { (s.w - 72.0) * 0.5 } else { s.w - 48.0 }
+    let page_w = std.f32.floor(std.num.min<f32>(max_w, shaped))
+    let page_h = std.num.min<f32>(room_h, std.f32.floor(std.num.max<f32>(page_w, 260.0) / SLIM_SHAPE))
+    // The page keeps its shape however small the text; the margins grow when lines would get too long.
+    let ratio = s.settings.margin_ratio()
+    let longest = s.font_pt * (50.0 - ratio * 100.0)
+    let pad = std.num.max<f32>(std.num.max<f32>(page_w * ratio, 24.0), (page_w - longest) * 0.5)
+    Geometry {
+        page_w: std.num.max<f32>(page_w, 260.0), page_h, top: BAR_TOP + std.f32.floor((room_h - page_h) * 0.5)
+        pad_x: std.f32.floor(pad), pad_top: std.f32.round(std.num.min<f32>(page_h * 0.075, 46.0)), pad_bottom: 44.0, step
+    }
+}
+
+fn page_spec(s: App, g: Geometry, space: f32) -> redwell.layout.Spec {
+    let line = std.f32.round(s.font_pt * s.settings.line_ratio())
+    let room = g.page_h - g.pad_top - g.pad_bottom
+    redwell.layout.Spec {
+        width: g.page_w - g.pad_x * 2.0, height: std.f32.floor(room / line) * line
+        line_h: line, indent: s.font_pt * 1.4, para_gap: 0.0
+        heading_line_h: std.f32.round(s.font_pt * 1.9), heading_gap: line, space, justify: s.settings.justified()
+        pixel: s.font_pt * 0.045
+    }
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// The book face for a look.
+fn face_of(look: u8) -> u8 {
+    let bold = redwell.text.has(look, redwell.text.BOLD) || redwell.text.has(look, redwell.text.HEADING)
+    let slant = redwell.text.has(look, redwell.text.ITALIC)
+    if bold && slant { FACE_BOOK_BOLD_ITALIC } else if bold { FACE_BOOK_BOLD } else if slant { FACE_BOOK_ITALIC } else { FACE_BOOK }
+}
+
+/// Size of a look next to plain text.
+fn scale_of(look: u8) -> f32 {
+    (if redwell.text.has(look, redwell.text.HEADING) { 1.35f32 } else { 1.0f32 }) * (if redwell.text.has(look, redwell.text.RAISED) { 0.68f32 } else { 1.0f32 })
+}
+
+fn tall_of(s: App, look: u8) -> Tall {
+    let t = s.tall[(face_of(look) - FACE_BOOK).to_u64()]
+    let k = scale_of(look)
+    Tall { natural: t.natural * k, ascent: t.ascent * k, cap: t.cap * k }
+}
+
+/// Where the letters of a line stand: every look on it shares this height.
+priv fn baseline_of(s: App, w: redwell.layout.Word) -> f32 {
+    let t = tall_of(s, w.look & redwell.text.HEADING)
+    w.y + (w.h - t.natural) * 0.5 + t.ascent
+}
+
+/// Top and height of the highlight behind a word: from just over its capitals to just under its
+/// tails, whatever room the font leaves around them, and never into the next line's band.
+priv fn band_of(s: App, w: redwell.layout.Word) -> (f32, f32) {
+    let t = tall_of(s, w.look & redwell.text.HEADING)
+    let baseline = baseline_of(s, w)
+    let tall = std.num.min<f32>(t.cap * 1.38 + s.font_pt * 0.36, w.h - 1.0)
+    (baseline - t.cap * 0.31 - tall * 0.5, tall)
+}
+
+/// A band of color behind bytes `bs..be` of a block, in one piece on each line.
+priv fn mark_words(s: App, mut v: ui.View<Msg>, page: redwell.layout.Page, g: Geometry, ox: f32, blk: u32, bs: u32, be: u32, color: ui.Color) {
+    let i = 0u64
+    while i < page.words.len() {
+        let w = page.words[i]
+        i = i + 1u64
+        if w.blk != blk || (!w.picture && (w.bs >= be || w.be <= bs)) { continue }
+        let end = w.x + w.w
+        while i < page.words.len() && page.words[i].blk == blk && page.words[i].bs < be && page.words[i].y < w.y + 0.5 { end = page.words[i].x + page.words[i].w; i = i + 1u64 }
+        let b = if w.picture { (w.y - 4.0, w.h + 8.0) } else { band_of(s, w) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + w.x - 3.0, g.pad_top + b.0, end - w.x + 6.0, b.1), fill: color, radius: 4.0 })
+    }
+}
+
+/// The pictures of a page, over its painted words.
+priv fn draw_pictures(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32) {
+    let i = 0u64
+    for w in page.words {
+        i = i + 1u64
+        if !w.picture { continue }
+        let .Some(id) = pic_image(s, sec, w) else { continue }
+        let left = dx + g.pad_x + w.x
+        // Partly past the left edge while pages slide away: held by its right side instead.
+        let past = left < 0.0
+        if left + w.w <= 0.0 { continue }
+        let room = ui.Box { w: if past { .Fixed { pt: left + w.w } } else { .Fill }, h: .Fill, justify: if past { .End } else { .Start }, pad: ui.Insets { left: std.num.max<f32>(left, 0.0), top: g.pad_top + w.y } }
+        v.row_ix(i, room) { mut v => v.image("pic", ui.Size { w: w.w, h: w.h }, id) }
+    }
+}
+
+/// Paints one page's words into the open group. `dx` is where the page's left edge falls.
+priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32, number: u64, spoken: Option<redwell.session.Spoken>) {
+    let blocks = s.book[0].text[0].sections[sec].blocks
+    let ox = dx + g.pad_x
+    // Highlight first, so the text sits on top: a soft band for the sentence, a stronger word.
+    if spoken is .Some(p) && p.sec.to_u64() == sec {
+        let sent = redwell.layout.sentence_at(blocks[p.blk.to_u64()].text, p.bs.to_u64())
+        let band = rgb(s.theme.highlight)
+        let i = 0u64
+        while i < page.words.len() {
+            let w = page.words[i]
+            if w.blk == p.blk && w.bs.to_u64() >= sent.0 && w.be.to_u64() <= sent.1 {
+                let end = w.x + w.w
+                while i + 1u64 < page.words.len() {
+                    let n = page.words[i + 1u64]
+                    if n.blk != p.blk || n.y > w.y + 0.5 || n.be.to_u64() > sent.1 { break }
+                    end = n.x + n.w
+                    i = i + 1u64
+                }
+                let b = band_of(s, w)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + w.x - 4.0, g.pad_top + b.0, end - w.x + 8.0, b.1), fill: band.with_alpha(0.2), radius: 4.0 })
+            }
+            i = i + 1u64
+        }
+        mark_words(s, mut v, page, g, ox, p.blk, p.bs, p.be, band.with_alpha(0.5))
+    }
+    let link = rgb(s.theme.primary)
+    // The link the keyboard is on.
+    if s.reader.sec == sec && s.turning.len() == 0u64 && s.reader.chosen(s.book[0]) is .Some(c) { mark_words(s, mut v, page, g, ox, c.blk, c.bs, c.be, link.with_alpha(0.28)) }
+    let ink = rgb(s.theme.foreground)
+    for w in page.words {
+        if w.picture { continue }
+        let txt = blocks[w.blk.to_u64()].text
+        let t = tall_of(s, w.look)
+        // Chapter titles often link back to the contents; they stay plain.
+        let is_link = redwell.text.has(w.look, redwell.text.LINK) && !w.heading()
+        let lift = if redwell.text.has(w.look, redwell.text.RAISED) { tall_of(s, 0u8).cap * 0.5 } else { 0.0 }
+        // Text sits in the middle of its box, so the box is placed to bring its letters to the line.
+        let tall = t.natural * 1.5
+        let base = baseline_of(s, w) - lift
+        let at = ui.Rect.new(ox + w.x, g.pad_top + base - t.ascent - (tall - t.natural) * 0.5, w.w + 6.0, tall)
+        let font = ui.Font.sized(s.font_pt * scale_of(w.look), face_of(w.look))
+        let _ = v.paint_text(txt[w.bs.to_u64()..w.be.to_u64()], ui.PaintText { at, color: if is_link { link } else { ink }, font })
+    }
+    let _ = v.paint_text("${number + 1u64}", ui.PaintText {
+        at: ui.Rect.new(dx, g.page_h - 34.0, g.page_w, 18.0), color: rgb(s.theme.foreground_muted)
+        font: ui.Font.aligned(12.0, FACE_UI, .Center)
+    })
+}
+
+/// A clipped piece of paper from `x` to `x + w`, showing `page` placed with its left edge at
+/// `page_x` (both in book coordinates). A missing page is blank paper.
+priv fn sheet(s: App, mut v: ui.View<Msg>, key: str, g: Geometry, x: f32, w: f32, leaf: Leaf, side: u64, page_x: f32, spoken: Option<redwell.session.Spoken>, back: bool = false) {
+    if w <= 0.5 { return }
+    // Shadows barely show on a dark page, so the lifted side is a shade lighter there.
+    let fill = if back && s.theme.dark { s.theme.surface_raised } else { s.theme.background }
+    let paper = v.style(ui.Style { bg: .Some(rgb(fill)), clip_children: true })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v =>
+        v.stack("p", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h }, style: paper }) { mut v =>
+            if side < leaf.pages.len() {
+                paint_page(s, mut v, leaf.sec, leaf.pages[side], g, page_x - x, leaf.first + side, spoken)
+                draw_pictures(s, mut v, leaf.sec, leaf.pages[side], g, page_x - x)
+            }
+        }
+    }
+}
+
+/// A horizontal fade between two strengths of black: every fold and shadow is one of these.
+priv fn shade(mut v: ui.View<Msg>, key: str, g: Geometry, x: f32, w: f32, from: f32, to: f32) {
+    if w <= 0.5 { return }
+    let black = ui.Color.from_rgb(0u32, 1.0)
+    let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: black.with_alpha(from), to: black.with_alpha(to) }) })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v =>
+        v.rect("s", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h }, style: st })
+    }
+}
+
+priv fn gutter(mut v: ui.View<Msg>, g: Geometry) {
+    if g.step == 2u64 {
+        shade(mut v, "gl", g, g.page_w - 34.0, 34.0, 0.0, 0.11)
+        shade(mut v, "gr", g, g.page_w, 34.0, 0.11, 0.0)
+    }
+}
+
+/// Draws the turn as a sheet folding over a vertical line, the way Apple Books does: `fold` runs
+/// from the outer edge toward the spine, the part past it is mirrored back over the page, and the
+/// next page shows underneath.
+priv fn draw_curl(s: App, mut v: ui.View<Msg>, g: Geometry, t: Turning, spoken: Option<redwell.session.Spoken>) {
+    let u = t.u
+    let edge = g.page_w * g.step.to_f32()
+    // Shadows are strongest mid-turn, when the sheet stands highest above the page.
+    let lift = 4.0 * u * (1.0 - u)
+    let two = g.step == 2u64
+    let spine = if two { g.page_w } else { 0.0 }
+    let fold = edge - (edge - spine) * u
+    let flap = std.num.max<f32>(2.0 * fold - edge, 0.0)
+    if two {
+        sheet(s, mut v, "l", g, 0.0, g.page_w, t.early, 0u64, 0.0, spoken)
+        sheet(s, mut v, "r", g, g.page_w, g.page_w, t.late, 1u64, g.page_w, spoken)
+        sheet(s, mut v, "f", g, g.page_w, fold - g.page_w, t.early, 1u64, g.page_w, spoken)
+    } else {
+        sheet(s, mut v, "r", g, 0.0, g.page_w, t.late, 0u64, 0.0, spoken)
+        sheet(s, mut v, "f", g, 0.0, fold, t.early, 0u64, 0.0, spoken)
+    }
+    shade(mut v, "s1", g, fold, std.num.min<f32>(70.0 * lift + 6.0, edge - fold), 0.30 * lift + 0.05, 0.0)
+    shade(mut v, "s2", g, std.num.max<f32>(flap - 34.0 * lift, 0.0), std.num.min<f32>(34.0 * lift, flap), 0.0, 0.2 * lift)
+    // The back of the sheet: the next left-hand page in a spread, plain paper otherwise.
+    if two { sheet(s, mut v, "b", g, flap, fold - flap, t.late, 0u64, 2.0 * fold - edge, spoken, true) }
+    else { sheet(s, mut v, "b", g, flap, fold - flap, t.late, 99u64, 0.0, spoken, true) }
+    let curl = std.num.min<f32>(fold - flap, 90.0)
+    shade(mut v, "c1", g, fold - curl, curl * 0.7, 0.0, 0.05 + 0.05 * lift)
+    shade(mut v, "c2", g, fold - curl * 0.3, curl * 0.3, 0.05 + 0.05 * lift, 0.24 * lift)
+}
+
+/// Draws the turn as a flat strip: old pages leave on one side as new ones arrive on the other.
+priv fn draw_slide(s: App, mut v: ui.View<Msg>, g: Geometry, t: Turning, spoken: Option<redwell.session.Spoken>) {
+    let edge = g.page_w * g.step.to_f32()
+    let shift = std.f32.round(edge * t.u)
+    let i = 0u64
+    while i < g.step * 2u64 {
+        let x = g.page_w * i.to_f32() - shift
+        let from = std.num.max<f32>(x, 0.0)
+        let to = std.num.min<f32>(x + g.page_w, edge)
+        let late = i >= g.step
+        sheet(s, mut v, "p${i}", g, from, to - from, if late { t.late } else { t.early }, i % g.step, x, spoken)
+        i = i + 1u64
+    }
+    shade(mut v, "seam", g, std.num.max<f32>(edge - shift - 14.0, 0.0), std.num.min<f32>(14.0, edge - shift), 0.0, 0.1)
+}
+
+fn draw_pages(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
+    let g = geometry(s)
+    let w = g.page_w * g.step.to_f32()
+    let desk = v.style(ui.Style { shadow_blur: 26.0, shadow_dy: 6.0, shadow_alpha: if s.theme.dark { 0.5 } else { 0.2 }, bg: .Some(rgb(s.theme.background)) })
+    v.stack("book", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h }, style: desk }) { mut v =>
+        let spoken = s.book[0].spoken()
+        if s.turning.len() > 0u64 {
+            if s.settings.turn() == redwell.settings.Turn.Slide { draw_slide(s, mut v, g, s.turning[0], spoken) }
+            else { draw_curl(s, mut v, g, s.turning[0], spoken) }
+        } else {
+            let leaf = view_leaf(s)
+            sheet(s, mut v, "l", g, 0.0, g.page_w, leaf, 0u64, 0.0, spoken)
+            if g.step == 2u64 { sheet(s, mut v, "r", g, g.page_w, g.page_w, leaf, 1u64, g.page_w, spoken) }
+        }
+        if s.turning.len() == 0u64 || s.settings.turn() != redwell.settings.Turn.Slide { gutter(mut v, g) }
+    }
+    v.describe_label("Page")
+    on_wheel(mut v, .Page)
+    v.on_drag({ e =>
+        let kind = match e.kind { .Start => 0u8, .Move => 1u8, .End => 2u8, .Cancel => 3u8 }
+        .Some(Msg.Page { kind, x: e.x - e.rect.x, y: e.y - e.rect.y, dx: e.dx })
+    })
+}
+
+priv fn copy_page(p: redwell.layout.Page) -> redwell.layout.Page { redwell.layout.Page { words: p.words.clone() } }
+
+/// The pages now on screen, copied so a turn can keep drawing them after the reader moves on.
+fn view_leaf(s: App) -> Leaf {
+    let pages = Vec.new<redwell.layout.Page>()
+    let i = 0u64
+    while i < s.reader.step && s.reader.page + i < s.reader.pages.len() {
+        pages.push(copy_page(s.reader.pages[s.reader.page + i]))
+        i = i + 1u64
+    }
+    Leaf { sec: s.reader.sec, pages, first: s.reader.page }
+}

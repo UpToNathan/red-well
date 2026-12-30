@@ -1,0 +1,200 @@
+/// The sync map: for each timed word of the book, where it is in the text and when it is spoken.
+namespace redwell.sync
+
+/// Parallel arrays, sorted by `t0` (and by text position).
+pub struct SyncMap {
+    pub sec: Vec<u32>
+    pub blk: Vec<u32>
+    pub bs: Vec<u32>
+    pub be: Vec<u32>
+    pub t0: Vec<i64>
+    pub t1: Vec<i64>
+    /// How much of the audiobook has been transcribed so far, and its length.
+    pub upto_ms: u64
+    pub total_ms: u64
+}
+
+pub fn SyncMap.new() -> SyncMap {
+    SyncMap { sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), t0: Vec.new<i64>(), t1: Vec.new<i64>(), upto_ms: 0u64, total_ms: 0u64 }
+}
+
+pub fn SyncMap.len(m: SyncMap) -> u64 { m.t0.len() }
+
+pub fn SyncMap.push(mut m: SyncMap, sec: u32, blk: u32, bs: u32, be: u32, t0: i64, t1: i64) {
+    m.sec.push(sec)
+    m.blk.push(blk)
+    m.bs.push(bs)
+    m.be.push(be)
+    m.t0.push(t0)
+    m.t1.push(t1)
+}
+
+/// File image: `{"v":1,"upto":ms,"total":ms,"words":[[section,block,byte_start,byte_end,t0_ms,t1_ms],...]}`.
+pub fn SyncMap.to_json(m: SyncMap) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"upto\":")
+    out.push_u64(m.upto_ms)
+    out.push_str(",\"total\":")
+    out.push_u64(m.total_ms)
+    out.push_str(",\"words\":[")
+    let i = 0u64
+    while i < m.t0.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("[")
+        out.push_u64(m.sec[i].to_u64()); out.push_str(",")
+        out.push_u64(m.blk[i].to_u64()); out.push_str(",")
+        out.push_u64(m.bs[i].to_u64()); out.push_str(",")
+        out.push_u64(m.be[i].to_u64()); out.push_str(",")
+        out.push_i64(m.t0[i]); out.push_str(",")
+        out.push_i64(m.t1[i]); out.push_str("]")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn number_after(text: str, key: str) -> u64 {
+    let .Some(at) = (try text.find(key)).ok() else { return 0u64 }
+    let i = at + key.len()
+    let v = 0u64
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+        v = v * 10u64 + (text.byte(i) - 48u8).to_u64()
+        i = i + 1u64
+    }
+    v
+}
+
+/// Parses the file image written by `to_json` (tolerates whitespace; ignores anything before
+/// the `"words"` key). A malformed tail yields the words parsed so far.
+pub fn SyncMap.parse(text: str) -> SyncMap {
+    let m = SyncMap.new()
+    m.upto_ms = number_after(text, "\"upto\":")
+    m.total_ms = number_after(text, "\"total\":")
+    let at = text.find("\"words\"") ?? text.len()
+    let nums = Vec.new<i64>()
+    let i = at
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        let neg = c == 45u8
+        if (c >= 48u8 && c <= 57u8) || (neg && i + 1u64 < n && text.byte(i + 1u64) >= 48u8 && text.byte(i + 1u64) <= 57u8) {
+            let v = 0i64
+            if neg { i = i + 1u64 }
+            while i < n && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+                v = v * 10i64 + (text.byte(i) - 48u8).to_i64()
+                i = i + 1u64
+            }
+            nums.push(if neg { 0i64 - v } else { v })
+        } else {
+            i = i + 1u64
+        }
+    }
+    let k = 0u64
+    while k + 5u64 < nums.len() {
+        m.push(nums[k].to_u32(), nums[k + 1u64].to_u32(), nums[k + 2u64].to_u32(), nums[k + 3u64].to_u32(), nums[k + 4u64], nums[k + 5u64])
+        k = k + 6u64
+    }
+    m
+}
+
+/// Shorter stretches than this, on their own, are chance matches.
+const STRAY_WORDS: u64 = 8u64
+
+/// The map without stray matches: a few words on their own in text nobody reads, like the title on
+/// a copyright page matched to the opening credits. A short stretch that covers most of its block
+/// stays, since it is likely a heading. `lens` holds the length of every block, by section.
+pub fn SyncMap.without_strays(m: SyncMap, lens: Vec<Vec<u64>>) -> SyncMap {
+    let out = SyncMap.new()
+    out.upto_ms = m.upto_ms
+    out.total_ms = m.total_ms
+    let from = 0u64
+    let n = m.len()
+    while from < n {
+        // A stretch goes on while the next timed word is close by, in this block or the next.
+        let to = from + 1u64
+        let bytes = (m.be[from] - m.bs[from]).to_u64()
+        while to < n && m.sec[to] == m.sec[from] {
+            let p = to - 1u64
+            let near = if m.blk[to] == m.blk[p] { m.bs[to] <= m.be[p] + 60u32 } else { m.blk[to] == m.blk[p] + 1u32 && m.bs[to] <= 60u32 }
+            if !near { break }
+            bytes = bytes + (m.be[to] - m.bs[to]).to_u64()
+            to = to + 1u64
+        }
+        let keep = to - from >= STRAY_WORDS
+        if !keep {
+            let room = 0u64
+            let b = m.blk[from].to_u64()
+            let sec = m.sec[from].to_u64()
+            while sec < lens.len() && b <= m.blk[to - 1u64].to_u64() && b < lens[sec].len() { room = room + lens[sec][b]; b = b + 1u64 }
+            keep = bytes * 2u64 >= room
+        }
+        while from < to {
+            if keep { out.push(m.sec[from], m.blk[from], m.bs[from], m.be[from], m.t0[from], m.t1[from]) }
+            from = from + 1u64
+        }
+    }
+    out
+}
+
+/// Index of the word being spoken at `ms` (the last word whose start is <= `ms`), if any.
+pub fn SyncMap.word_at(m: SyncMap, ms: i64) -> Option<u64> {
+    let n = m.t0.len()
+    if n == 0u64 || ms < m.t0[0] { return .None }
+    let lo = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if m.t0[mid] <= ms { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+/// Index of the timed word at or after byte `off` of a block: where to start listening from there.
+pub fn SyncMap.find(m: SyncMap, sec: u32, blk: u32, off: u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = m.t0.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let before = m.sec[mid] < sec || (m.sec[mid] == sec && (m.blk[mid] < blk || (m.blk[mid] == blk && m.be[mid] <= off)))
+        if before { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < m.t0.len() { .Some(lo) } else { .None }
+}
+
+test "round trip and lookup" {
+    let m = SyncMap.new()
+    m.push(1u32, 0u32, 0u32, 3u32, 100i64, 400i64)
+    m.push(1u32, 0u32, 4u32, 9u32, 400i64, 900i64)
+    m.upto_ms = 777u64
+    let back = SyncMap.parse(std.text.from_utf8(m.to_json()) ?? "")
+    assert back.len() == 2u64
+    assert back.upto_ms == 777u64
+    assert back.find(1u32, 0u32, 5u32) is .Some(1u64)
+    assert back.find(1u32, 1u32, 0u32) is .None
+    assert back.t1[1] == 900i64
+    assert back.be[0] == 3u32
+    assert back.word_at(50i64) is .None
+    assert back.word_at(450i64) is .Some(1u64)
+}
+
+test "stray matches go, headings and narration stay" {
+    let m = SyncMap.new()
+    // Two words inside a long copyright notice.
+    m.push(0u32, 0u32, 18u32, 20u32, 100i64, 200i64)
+    m.push(0u32, 0u32, 21u32, 27u32, 200i64, 300i64)
+    // A heading of its own: "Part One".
+    m.push(1u32, 0u32, 0u32, 4u32, 400i64, 500i64)
+    m.push(1u32, 0u32, 5u32, 8u32, 500i64, 600i64)
+    // Narration, running on into the next block.
+    let i = 0u32
+    while i < 6u32 { m.push(2u32, 0u32, i * 5u32, i * 5u32 + 4u32, 700i64, 800i64); i = i + 1u32 }
+    i = 0u32
+    while i < 6u32 { m.push(2u32, 1u32, i * 5u32, i * 5u32 + 4u32, 900i64, 950i64); i = i + 1u32 }
+    let lens = Vec.new<Vec<u64>>()
+    let a = Vec.new<u64>(); a.push(400u64); lens.push(a)
+    let b = Vec.new<u64>(); b.push(8u64); lens.push(b)
+    let c = Vec.new<u64>(); c.push(30u64); c.push(900u64); lens.push(c)
+    let out = m.without_strays(lens)
+    assert out.len() == 14u64
+    assert out.sec[0] == 1u32
+}

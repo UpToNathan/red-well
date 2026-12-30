@@ -1,0 +1,37 @@
+# Files Red Well uses
+
+| What | Where |
+|---|---|
+| Book folders, one per line | `~/.config/redwell/library.txt` |
+| Reading settings, both apps | `~/.config/redwell/settings.txt` |
+| Colors for the System theme | `~/.config/redwell/theme.json` (see THEMES.md) |
+| Your place in each book | `~/.local/state/redwell/progress/` |
+| Voice-to-text links | `~/.local/state/redwell/sync/` |
+| Order books are linked in (an author or start of a title per line) | `~/.config/redwell/sync-order.txt` |
+| Cover thumbnails | `~/.cache/redwell/covers/` |
+
+Book folders are only ever read. `redwell FOLDER` adds a folder to the library; `redwell BOOK` opens
+one book; to remove a folder, edit `library.txt`.
+
+## settings.txt
+`key = value` lines. Edits apply while an app is open. Changing something in an app rewrites only
+that line, so comments stay.
+
+| Key | Values (default first) |
+|---|---|
+| `font` | `Bellona Serif`, or any installed family; when it is not installed, another book font that is |
+| `text_size` | `14`, from 9 to 40 |
+| `interface_font` | `system` (the desktop's own font), or any installed family |
+| `interface_size` | `85`, a percentage from 75 to 160: buttons, lists, shelves, everything but the book text |
+| `theme` | `system`, `paper`, `sepia`, `night` |
+| `highlight` | `theme`, `yellow`, `green`, `blue`, `pink`, `purple`, or `#rrggbb` |
+| `pages` | `auto`, `one`, `two` |
+| `page_turn` | `curl`, `slide`, `none` |
+| `line_spacing` | `normal`, `tight`, `loose` |
+| `margins` | `normal`, `narrow`, `wide` |
+| `justify` | `on`, `off` |
+| `sort` | `author` (a series stays in reading order), `title`, `recent`, `added` |
+| `group` | `none`, `author`, `series`, `format` |
+| `shelf` | `wood`, `plain` |
+
+The terminal app uses `theme`, `highlight`, `sort` and `group`; the rest are the terminal's own business.

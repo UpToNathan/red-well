@@ -1,0 +1,7 @@
+/// Red Well theme: colors both front ends share, and the loader for the user's theme file.
+/// Knows nothing about any desktop; anything may write the file (see docs/THEMES.md).
+Package {
+    name: "redwell.theme"
+    src: "."
+    caps: [.Fs, .Env]
+}

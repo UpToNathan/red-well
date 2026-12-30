@@ -1,0 +1,13 @@
+/// Red Well core: audiobook engine (M4B demux + AAC decode + sink pumping, chapters, seek, clock).
+Package {
+    name: "redwell.core"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "media.core" }
+        Dep { name: "media.container" }
+        Dep { name: "media.audio.aac" }
+        Dep { name: "media.io.fs", caps: [.Fs] }
+        Dep { name: "redwell.audio", allow_ffi: true }
+    ]
+}

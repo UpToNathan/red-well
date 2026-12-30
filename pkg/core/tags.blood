@@ -1,0 +1,136 @@
+/// Title, author and cover art of an M4B, read straight from its `ilst` atoms. Touches only the
+/// `moov` box headers (through a memory map), so scanning a whole library stays cheap.
+namespace redwell.core
+
+pub struct BookTags {
+    pub title: str
+    pub author: str
+    /// Series name and place in it, in hundredths (book 2 is 200); empty and 0 when unknown.
+    pub series: str
+    pub part: u32
+    /// JPEG or PNG bytes; empty when the file has no cover.
+    pub cover: Vec<u8>
+}
+
+priv const BOX_MOOV: u32 = 0x6D6F_6F76
+priv const BOX_UDTA: u32 = 0x7564_7461
+priv const BOX_META: u32 = 0x6D65_7461
+priv const BOX_ILST: u32 = 0x696C_7374
+priv const BOX_DATA: u32 = 0x6461_7461
+priv const BOX_FREE: u32 = 0x2D2D_2D2D
+priv const BOX_NAME: u32 = 0x6E61_6D65
+priv const TAG_NAM: u32 = 0xA96E_616D
+priv const TAG_ART: u32 = 0xA941_5254
+priv const TAG_COVR: u32 = 0x636F_7672
+
+/// Body range of the first `kind` box inside `[from, to)`.
+priv fn find_box(d: [u8], from: u64, to: u64, kind: u32) -> Option<(u64, u64)> {
+    let p = from
+    while p + 8u64 <= to {
+        let size = std.bytes.load_u32_be(d, p).to_u64()
+        let body = p + 8u64
+        if size == 1u64 {
+            if p + 16u64 > to { return .None }
+            size = std.bytes.load_u64_be(d, p + 8u64)
+            body = p + 16u64
+        } else if size == 0u64 {
+            size = to - p
+        }
+        if size < body - p || size > to - p { return .None }
+        if std.bytes.load_u32_be(d, p + 4u64) == kind { return .Some((body, p + size)) }
+        p = p + size
+    }
+    .None
+}
+
+/// Payload range of an iTunes tag: its `data` box minus the 8-byte type and locale header.
+priv fn tag_payload(d: [u8], ilst: (u64, u64), kind: u32) -> Option<(u64, u64)> {
+    let .Some(item) = find_box(d, ilst.0, ilst.1, kind) else { return .None }
+    let .Some(data) = find_box(d, item.0, item.1, BOX_DATA) else { return .None }
+    if data.1 < data.0 + 8u64 { return .None }
+    .Some((data.0 + 8u64, data.1))
+}
+
+priv fn find_ilst(d: [u8]) -> Option<(u64, u64)> {
+    let .Some(moov) = find_box(d, 0u64, d.len(), BOX_MOOV) else { return .None }
+    let .Some(udta) = find_box(d, moov.0, moov.1, BOX_UDTA) else { return .None }
+    let .Some(meta) = find_box(d, udta.0, udta.1, BOX_META) else { return .None }
+    // `meta` normally has a 4-byte version header before its children.
+    if find_box(d, meta.0 + 4u64, meta.1, BOX_ILST) is .Some(r) { return .Some(r) }
+    find_box(d, meta.0, meta.1, BOX_ILST)
+}
+
+priv fn tag_text(d: [u8], ilst: (u64, u64), kind: u32) -> str {
+    match tag_payload(d, ilst, kind) {
+        .Some(r) => {
+            let raw = Vec.new<u8>()
+            raw.push_bytes(d[r.0..r.1])
+            (std.text.from_utf8(raw) ?? "").trim().clone()
+        }
+        .None => ""
+    }
+}
+
+/// Value of a free-form tag: a `----` box holding the tag's name and its data.
+priv fn named_text(d: [u8], ilst: (u64, u64), name: str) -> str {
+    let p = ilst.0
+    while p + 8u64 <= ilst.1 {
+        let size = std.bytes.load_u32_be(d, p).to_u64()
+        if size < 8u64 || size > ilst.1 - p { return "" }
+        if std.bytes.load_u32_be(d, p + 4u64) == BOX_FREE && find_box(d, p + 8u64, p + size, BOX_NAME) is .Some(n) && n.1 >= n.0 + 4u64 {
+            let raw = Vec.new<u8>()
+            raw.push_bytes(d[n.0 + 4u64..n.1])
+            if (std.text.from_utf8(raw) ?? "").lower() == name { return tag_text(d, (p, p + size), BOX_FREE) }
+        }
+        p = p + size
+    }
+    ""
+}
+
+/// "2" is 200 and "2.5" is 250; a range such as "1-3" counts as its first book.
+pub fn part_number(text: str) -> u32 {
+    let whole = 0u32
+    let part = 0u32
+    let unit = 0u32
+    let i = 0u64
+    while i < text.len() && i < 7u64 {
+        let c = text.byte(i)
+        if c == '.' && unit == 0u32 { unit = 10u32 }
+        else if c >= '0' && c <= '9' {
+            let n = (c - '0').to_u32()
+            if unit > 0u32 { part = part + n * unit; unit = unit / 10u32; if unit == 0u32 { break } } else { whole = whole * 10u32 + n }
+        } else { break }
+        i = i + 1u64
+    }
+    whole * 100u32 + part
+}
+
+test "series numbers" {
+    assert part_number("2") == 200u32
+    assert part_number("2.5") == 250u32
+    assert part_number("1-3") == 100u32
+    assert part_number("") == 0u32
+}
+
+pub fn read_tags(path: str, with_cover: bool) -> BookTags needs { std.sys.Fs } {
+    let out = BookTags { title: "", author: "", series: "", part: 0u32, cover: Vec.new<u8>() }
+    let opened = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    match move opened {
+        .Err(_) => {}
+        .Ok(map) => {
+            let d = map.view_of()
+            if find_ilst(d) is .Some(ilst) {
+                out.title = tag_text(d, ilst, TAG_NAM)
+                out.author = tag_text(d, ilst, TAG_ART)
+                out.series = named_text(d, ilst, "series")
+                out.part = part_number(named_text(d, ilst, "part"))
+                if out.part == 0u32 { out.part = part_number(named_text(d, ilst, "series-part")) }
+                if with_cover {
+                    if tag_payload(d, ilst, TAG_COVR) is .Some(r) { out.cover.push_bytes(d[r.0..r.1]) }
+                }
+            }
+            try { map.close()? } catch { _ => {} }
+        }
+    }
+    out
+}

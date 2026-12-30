@@ -1,0 +1,13 @@
+/// Red Well EPUB reader: container.xml -> OPF -> spine -> blocks of text and
+/// pictures. Pure Blood on first-party `zip`, `xml` and `image`.
+Package {
+    name: "redwell.epub"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "redwell.text" }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

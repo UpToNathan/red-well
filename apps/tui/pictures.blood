@@ -1,0 +1,187 @@
+/// Pictures in the terminal: real ones where it speaks the kitty graphics protocol, blocks of color
+/// everywhere else.
+namespace redwell.tui
+
+/// A picture at the size it has on the page: two dots of color per cell, one above the other.
+struct Pic { path: str, w: u32, h: u32, dots: Vec<u8> }
+
+/// What the terminal shows of the kitty graphics protocol.
+struct Kitty {
+    on: bool
+    /// Size of a cell in pixels.
+    cell_w: f32
+    cell_h: f32
+    /// The pictures wanted now and the ones on the screen, as text to compare.
+    want: str
+    shown: str
+    /// When `want` last changed. Pictures go up on the frame after, over finished text.
+    since: u64
+    count: u32
+}
+
+fn Kitty.new() -> Kitty { Kitty { on: false, cell_w: 10.0, cell_h: 20.0, want: "", shown: "", since: 0u64, count: 0u32 } }
+
+/// Image numbers start here, away from ones another program may have used.
+const FIRST_ID: u32 = 7100u32
+
+priv fn send(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+}
+
+/// Asks the terminal whether it draws kitty graphics. Every terminal answers the second question,
+/// so one that does not know the first is not waited for.
+fn kitty_answers() -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
+    let caps = terminal.caps_from_env()
+    caps.kitty_graphics = true
+    // Inside tmux or screen, or with graphics turned off, there is nothing to ask.
+    if !(caps.resolve_image_protocol() is .Kitty) || !std.sys.Stdio.is_tty(1i32) { return false }
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let yes = false
+    if h.is_tty() {
+        send("\x1b_Gi=${FIRST_ID},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+        let heard = std.bytes.Bytes.new()
+        let part: [u8; 256] = [0; 256]
+        let end = h.now() + 400000000u64
+        while h.now() < end {
+            let n = h.read(end, mut part)
+            if n < 0i64 { break }
+            if n > 0i64 && !h.last_read_was_report() { heard.push_bytes(part[0..n.to_u64()]) }
+            let text = std.text.from_utf8_lossy(heard.view_of())
+            yes = text.contains("i=${FIRST_ID};OK")
+            // The end of the answer to the second question.
+            if text.contains("\x1b[?") && text.ends_with("c") { break }
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    yes
+}
+
+/// Takes the pictures off the screen.
+fn hide_pictures(mut k: Kitty) needs { std.sys.Stdio } {
+    let i = 0u32
+    while i < k.count { send("\x1b_Ga=d,d=I,i=${FIRST_ID + i},q=2\x1b\\"); i = i + 1u32 }
+    k.count = 0u32
+    k.shown = ""
+}
+
+/// Sends one picture and puts its top left corner in a cell, leaving the cursor where it was.
+priv fn put_picture(png: Vec<u8>, id: u32, col: u64, row: u64, cols: u64, rows: u64) needs { std.sys.Stdio } {
+    let data = std.enc.base64_str(png, .Standard)
+    let out = "\x1b7\x1b[${row};${col}H"
+    let from = 0u64
+    while from < data.len() {
+        let to = std.num.min(from + 4096u64, data.len())
+        let more = if to < data.len() { "1" } else { "0" }
+        if from == 0u64 { out.push("\x1b_Ga=T,f=100,i=${id},p=1,c=${cols},r=${rows},C=1,q=2,m=${more};") } else { out.push("\x1b_Gm=${more};") }
+        out.push(data[from..to])
+        out.push("\x1b\\")
+        from = to
+    }
+    out.push("\x1b8")
+    send(out)
+}
+
+/// Keeps the pictures on the screen in step with the page. Call at the end of every frame.
+fn show_pictures(mut s: App, cols: u16, rows: u16, now: u64) needs { std.sys.Stdio, std.os.Libc } {
+    if !s.kitty.on { return }
+    let size: Option<std.sys.Winsize> = try { std.os.term_winsize(1i32)? }
+    if size is .Some(z) && z.x_pixels > 0u16 && z.y_pixels > 0u16 && z.cols > 0u16 && z.rows > 0u16 {
+        s.kitty.cell_w = z.x_pixels.to_f32() / z.cols.to_f32()
+        s.kitty.cell_h = z.y_pixels.to_f32() / z.rows.to_f32()
+    }
+    let page = !s.help && !s.toc && s.book.len() > 0u64 && s.book[0].has_text() && s.reader.page < s.reader.pages.len()
+    let want = ""
+    if page {
+        for w in s.reader.pages[s.reader.page].words {
+            if w.picture { want = "${want}${s.open} ${s.reader.sec} ${w.blk} ${w.x} ${w.y} ${w.w} ${w.h} ${cols} ${rows} ${s.theme.background};" }
+        }
+    }
+    if want != s.kitty.want {
+        s.kitty.want = want
+        s.kitty.since = now
+        hide_pictures(mut s.kitty)
+        return
+    }
+    if want.is_empty() || s.kitty.shown == want || now <= s.kitty.since { return }
+    for w in s.reader.pages[s.reader.page].words {
+        if !w.picture { continue }
+        let .Some(p) = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].picture else { continue }
+        let png: Option<Vec<u8>> = try {
+            let full = image.decode(s.book[0].text[0].image(p.path), image.Caps.default())?
+            let to_w = std.num.max((w.w * s.kitty.cell_w).to_u32(), 1u32)
+            let to_h = std.num.max((w.h * s.kitty.cell_h).to_u32(), 1u32)
+            let fit = if to_w >= full.w { full } else { image.resize(full, to_w, to_h)? }
+            let fw = fit.w.to_u64()
+            let fh = fit.h.to_u64()
+            let _ = s.theme.ink(mut fit.pixels, fw, fh, true)
+            image.png_encode(fit)?
+        }
+        if png is .Some(b) {
+            // The page starts under the title, inside its margins.
+            put_picture(b, FIRST_ID + s.kitty.count, w.x.to_u64() + 1u64 + side_margin(cols).to_u64(), w.y.to_u64() + 4u64, w.w.to_u64(), w.h.to_u64())
+            s.kitty.count = s.kitty.count + 1u32
+        }
+    }
+    s.kitty.shown = want
+}
+
+/// Makes the pictures of the page ready to draw as blocks.
+fn load_pics(mut s: App) {
+    if s.reader.page >= s.reader.pages.len() { return }
+    for w in s.reader.pages[s.reader.page].words {
+        if !w.picture { continue }
+        let .Some(p) = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].picture else { continue }
+        if pic_for(s, w) is .Some(_) { continue }
+        if s.pics.len() >= 12u64 { s.pics.clear() }
+        let made: Option<Vec<u8>> = try {
+            let full = image.decode(s.book[0].text[0].image(p.path), image.Caps.default())?
+            let small = image.resize(full, w.w.to_u32(), w.h.to_u32() * 2u32)?
+            let dots = small.pixels.clone()
+            let _ = s.theme.ink(mut dots, small.w.to_u64(), small.h.to_u64())
+            dots
+        }
+        s.pics.push(Pic { path: p.path.clone(), w: w.w.to_u32(), h: w.h.to_u32(), dots: made ?? Vec.new<u8>() })
+    }
+}
+
+/// Which of `pics` shows the picture `w`, at its size.
+fn pic_for(s: App, w: redwell.layout.Word) -> Option<u64> {
+    let .Some(p) = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].picture else { return .None }
+    let i = 0u64
+    while i < s.pics.len() {
+        if s.pics[i].path == p.path && s.pics[i].w == w.w.to_u32() && s.pics[i].h == w.h.to_u32() { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The color of one dot, over the page's own color where the picture is see-through.
+priv fn dot(p: Pic, x: u64, y: u64, under: u32) -> u32 {
+    let at = (y * p.w.to_u64() + x) * 4u64
+    let a = p.dots[at + 3u64].to_u32()
+    let out = 0u32
+    let k = 0u64
+    while k < 3u64 {
+        let below = (under >> (16u32 - k.to_u32() * 8u32)) & 255u32
+        out = (out << 8u32) | ((p.dots[at + k].to_u32() * a + below * (255u32 - a)) / 255u32)
+        k = k + 1u64
+    }
+    out
+}
+
+/// Row `row` of a picture.
+fn draw_pic_row(p: Pic, mut v: tui.View<Msg>, row: u64, under: u32) {
+    let x = 0u64
+    while x < p.w.to_u64() {
+        let hi = dot(p, x, row * 2u64, under)
+        let lo = dot(p, x, row * 2u64 + 1u64, under)
+        // Bare paper is left to the terminal, whose own background may differ a little.
+        let bare = hi == under && lo == under
+        let cell = if bare { " " } else { "▀" }
+        let run = cell.clone()
+        x = x + 1u64
+        while x < p.w.to_u64() && dot(p, x, row * 2u64, under) == hi && dot(p, x, row * 2u64 + 1u64, under) == lo { run.push(cell); x = x + 1u64 }
+        if bare { v.span(run) } else { v.span(run, .{ foreground: ink(hi), background: ink(lo) }) }
+    }
+}
+

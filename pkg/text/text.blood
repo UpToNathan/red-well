@@ -1,0 +1,78 @@
+/// A book's text as plain structure: sections of headings, paragraphs and pictures.
+namespace redwell.text
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Heading, Paragraph, Picture }
+
+/// How letters look; add them together.
+pub const BOLD: u8 = 1u8
+pub const ITALIC: u8 = 2u8
+/// Small and raised, like a footnote mark.
+pub const RAISED: u8 = 4u8
+pub const LINK: u8 = 8u8
+/// Set by layout on the words of a heading.
+pub const HEADING: u8 = 16u8
+
+pub fn has(look: u8, one: u8) -> bool { (look & one) != 0u8 }
+
+/// Bytes `bs..be` of a block that look different from plain text, or lead somewhere.
+pub struct Span {
+    pub bs: u32
+    pub be: u32
+    pub look: u8
+    /// A web address, or a place in the book as `path#id`. Empty when it is not a link.
+    pub href: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Natural, Center, Right }
+
+pub struct Picture {
+    /// Where the image is inside the book file.
+    pub path: str
+    /// What the publisher says it shows; often empty.
+    pub alt: str
+    pub w: u32
+    pub h: u32
+    /// Share of the page width the publisher asks for, or 0.
+    pub share: f32
+    /// Where touching it leads, like `Span.href`.
+    pub href: str
+}
+
+/// One heading, paragraph or picture. Text has its whitespace collapsed and entities decoded.
+pub struct Block {
+    pub kind: BlockKind
+    /// Empty for a picture.
+    pub text: str
+    /// In order, never overlapping; plain stretches have none.
+    pub spans: Vec<Span>
+    pub align: Align
+    /// Whether the publisher leaves an open space above, as between scenes.
+    pub gap: bool
+    /// Only for a picture.
+    pub picture: Option<Picture>
+}
+
+pub fn Block.plain(kind: BlockKind, text: str) -> Block {
+    Block { kind, text: text.clone(), spans: Vec.new<Span>(), align: .Natural, gap: false, picture: .None }
+}
+
+/// Where the link under byte `off` leads, or "".
+pub fn Block.link_at(b: Block, off: u32) -> str {
+    if b.picture is .Some(p) { return p.href.clone() }
+    for s in b.spans { if s.bs <= off && off < s.be { return s.href.clone() } }
+    ""
+}
+
+/// One spine document of the book.
+pub struct Section {
+    pub path: str
+    pub title: str
+    pub blocks: Vec<Block>
+}
+
+pub fn Section.has_words(s: Section) -> bool {
+    for b in s.blocks { if !(b.kind is .Picture) { return true } }
+    false
+}

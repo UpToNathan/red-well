@@ -1,0 +1,300 @@
+namespace redwell.library
+
+/// One book: an audiobook, an EPUB, or both.
+pub struct Item {
+    /// Stable, file-name-safe id: names this book's progress, cover and sync files.
+    pub key: str
+    pub title: str
+    pub author: str
+    /// Series name and place in it, in hundredths; empty and 0 when unknown.
+    pub series: str
+    pub part: u32
+    /// When the file came into the library, in nanoseconds since 1970.
+    pub added_ns: i64
+    /// Path of the M4B, or empty.
+    pub audio: str
+    /// Path of the EPUB, or empty.
+    pub text: str
+}
+
+/// Letters and digits only, lowercase, without "(...)", "[...]" or a subtitle: what two editions
+/// of the same book have in common.
+pub fn match_title(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth = 0u32
+    // Files cannot hold a colon, so their names often have " - " before the subtitle instead.
+    let cut = std.num.min(title.find(": ") ?? title.len(), title.find(" - ") ?? title.len())
+    let i = 0u64
+    while i < cut {
+        let c = title.byte(i)
+        i = i + 1u64
+        if c == '(' || c == '[' { depth = depth + 1u32; continue }
+        if c == ')' || c == ']' { if depth > 0u32 { depth = depth - 1u32 }; continue }
+        if depth > 0u32 { continue }
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) }
+        else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128u8 { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Last word of the first author, lowercase letters only.
+pub fn surname(author: str) -> str {
+    let first = author[0..(author.find(",") ?? author.len())].trim()
+    let words = first.split(" ")
+    if words.len() == 0u64 { return "" }
+    match_title(words[words.len() - 1u64])
+}
+
+priv fn starts_like_edition(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    let c = rest.byte(0u64)
+    (c >= '0' && c <= '9') || rest.starts_with("book") || rest.starts_with("volume") || rest.starts_with("anovel")
+}
+
+/// Whether an audiobook and an EPUB are the same book.
+pub fn same_book(title_a: str, author_a: str, title_b: str, author_b: str) -> bool {
+    let sa = surname(author_a)
+    let sb = surname(author_b)
+    if !sa.is_empty() && !sb.is_empty() && sa != sb { return false }
+    let a = match_title(title_a)
+    let b = match_title(title_b)
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    if a.len() < b.len() { b.starts_with(a) && starts_like_edition(b[a.len()..b.len()]) }
+    else { a.starts_with(b) && starts_like_edition(a[b.len()..a.len()]) }
+}
+
+priv fn safe_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < name.len() && out.len() < 150u64 {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if ok { out.push_byte(c) }
+        else if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != '-' { out.push_byte('-') }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => "book" }
+}
+
+priv fn stem(path: str) -> str {
+    let slash = (try path.rfind("/")).ok()
+    let name = match slash { .Some(i) => path[i + 1u64..path.len()].clone(), .None => path.clone() }
+    let dot = name.rfind(".") ?? name.len()
+    name[0..dot].clone()
+}
+
+priv fn walk(dir: str, depth: u32, mut audio: Vec<str>, mut text: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6u32 { return }
+    let listed = try { std.sys.Fs.list(dir)? }
+    match listed {
+        .Err(_) => {}
+        .Ok(entries) => {
+            for e in entries {
+                if e.name.starts_with(".") { continue }
+                let path = std.path.join(dir, e.name)
+                if e.kind is .Dir { walk(path, depth + 1u32, mut audio, mut text) }
+                else if e.name.ends_with(".m4b") || e.name.ends_with(".m4a") { audio.push(path) }
+                else if e.name.ends_with(".epub") { text.push(path) }
+            }
+        }
+    }
+}
+
+/// "Title - Author" as many EPUB collections name their files; author empty if there is no dash.
+priv fn split_name(name: str) -> (str, str) {
+    match (try name.rfind(" - ")).ok() {
+        .Some(i) => (name[0..i].trim().clone(), name[i + 3u64..name.len()].trim().clone())
+        .None => (name.clone(), "")
+    }
+}
+
+/// What an app starts with.
+pub struct Start {
+    pub items: Vec<Item>
+    /// The book named on the command line, to open right away.
+    pub open: Option<u64>
+    /// Arguments that are neither a folder nor a book.
+    pub unknown: Vec<str>
+}
+
+/// Reads the library and the command line. A folder is added to the library and remembered; a
+/// book file is only opened. Nothing given here ever removes a folder: edit library.txt for that.
+pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
+    let folders = load_folders()
+    let files = Vec.new<str>()
+    let unknown = Vec.new<str>()
+    let added = false
+    for a in args {
+        let path = try { std.path.resolve(a)? } catch { _ => a.clone() }
+        let book = path.ends_with(".m4b") || path.ends_with(".m4a") || path.ends_with(".epub")
+        if book && (std.sys.Fs.exists(path) ?? false) { files.push(path) }
+        else if !book && (try { std.sys.Fs.list(path)? }) is .Ok(_) {
+            if !folders.contains(path) { folders.push(path); added = true }
+        } else { unknown.push(a.clone()) }
+    }
+    if added { save_folders(folders) }
+    let places = folders.clone()
+    for f in files { places.push(f.clone()) }
+    let items = scan(places)
+    let open: Option<u64> = .None
+    let i = 0u64
+    while i < items.len() {
+        if open is .None && files.len() > 0u64 && (items[i].audio == files[0] || items[i].text == files[0]) { open = .Some(i) }
+        i = i + 1u64
+    }
+    Start { items: move items, open, unknown: move unknown }
+}
+
+/// Finds every book under `folders` (files are accepted too), pairing audio with text.
+pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs } {
+    let audio = Vec.new<str>()
+    let text = Vec.new<str>()
+    for f in folders {
+        if f.ends_with(".m4b") || f.ends_with(".m4a") { if !audio.contains(f) { audio.push(f.clone()) } }
+        else if f.ends_with(".epub") { if !text.contains(f) { text.push(f.clone()) } }
+        else { walk(f, 0u32, mut audio, mut text) }
+    }
+    let items = Vec.new<Item>()
+    for a in audio {
+        let tags = redwell.core.read_tags(a, false)
+        let name = stem(a)
+        let title = if tags.title.is_empty() { name.clone() } else { tags.title.clone() }
+        // Stores add this to the title; it is noise on a shelf.
+        if title.ends_with(" (Unabridged)") { title = title[0..title.len() - 13u64].clone() }
+        items.push(Item { key: safe_key(name), title, author: tags.author.clone(), series: if tags.series.is_empty() { folder_series(a, folders) } else { series_name(tags.series) }, part: tags.part, added_ns: file_time(a), audio: a.clone(), text: "" })
+    }
+    let n_audio = items.len()
+    for t in text {
+        let name = stem(t)
+        let parts = split_name(name)
+        let hit = false
+        let i = 0u64
+        while i < n_audio {
+            if !hit && items[i].text.is_empty() && same_book(items[i].title, items[i].author, parts.0, parts.1) {
+                items[i].text = t.clone()
+                hit = true
+            }
+            i = i + 1u64
+        }
+        if !hit { items.push(Item { key: safe_key(name), title: parts.0.clone(), author: parts.1.clone(), series: folder_series(t, folders), part: 0u32, added_ns: file_time(t), audio: "", text: t.clone() }) }
+    }
+    items.sort_by_key({ i => author_key(i) })
+    items
+}
+
+priv fn file_time(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0i64 }
+}
+
+/// Stores add the word to some series and not to others.
+priv fn series_name(tag: str) -> str {
+    if tag.ends_with(" Series") { tag[0..tag.len() - 7u64].clone() } else { tag.clone() }
+}
+
+/// The series a folder layout of author / series / title / ebook (or audiobook) / file names.
+/// Without a series the author's folder is in its place, directly in one of the library `roots`.
+fn folder_series(path: str, roots: Vec<str>) -> str {
+    let kind = std.path.parent(path) ?? ""
+    let last = std.path.file_name(kind) ?? ""
+    if last != "ebook" && last != "audiobook" { return "" }
+    let series = std.path.parent(std.path.parent(kind) ?? "") ?? ""
+    let above = std.path.parent(series) ?? ""
+    for r in roots { if above == r || series == r || "${above}/" == r { return "" } }
+    std.path.file_name(series) ?? ""
+}
+
+/// Where one book was left: listening position and reading position are independent.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub audio_ms: u64 = 0u64
+    pub sec: u32 = 0u32
+    pub blk: u32 = 0u32
+    pub off: u32 = 0u32
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.state_dir() ?? ".", "redwell") }
+pub fn cache_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.cache_dir() ?? ".", "redwell") }
+priv fn config_file(name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.sys.config_dir() ?? ".", "redwell"), name)
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push_bytes(s)
+    v
+}
+
+pub fn write_file(path: str, body: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, text_bytes(body))?
+        true
+    } catch { _ => false }
+}
+
+/// Library folders, one per line in `<config dir>/redwell/library.txt`.
+pub fn load_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    let body: Option<str> = try { std.sys.Fs.read_text(config_file("library.txt"))? }
+    if body is .Some(b) {
+        for line in b.lines() {
+            let l = line.trim()
+            if !l.is_empty() && !l.starts_with("#") { out.push(l.clone()) }
+        }
+    }
+    out
+}
+
+/// The order books are synced in: one author or start of a title per line, lowercased, from
+/// `<config dir>/redwell/sync-order.txt`.
+pub fn sync_order() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    let body: Option<str> = try { std.sys.Fs.read_text(config_file("sync-order.txt"))? }
+    if body is .Some(b) {
+        for line in b.lines() {
+            let l = line.trim().lower()
+            if !l.is_empty() && !l.starts_with("#") { out.push(l) }
+        }
+    }
+    out
+}
+
+pub fn save_folders(folders: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let body = ""
+    for f in folders { body = "${body}${f}\n" }
+    let _ = write_file(config_file("library.txt"), body)
+}
+
+priv fn progress_path(key: str) -> str needs { std.sys.Env } { "${state_dir()}/progress/${key}.txt" }
+
+pub fn load_progress(key: str) -> Progress needs { std.sys.Fs, std.sys.Env } {
+    let p = Progress {}
+    let body: Option<str> = try { std.sys.Fs.read_text(progress_path(key))? }
+    if body is .Some(b) {
+        let f = b.trim().split(" ")
+        if f.len() >= 4u64 {
+            p.audio_ms = try { std.num.parse_u64(f[0])? } catch { _ => 0u64 }
+            p.sec = (try { std.num.parse_u64(f[1])? } catch { _ => 0u64 }).to_u32()
+            p.blk = (try { std.num.parse_u64(f[2])? } catch { _ => 0u64 }).to_u32()
+            p.off = (try { std.num.parse_u64(f[3])? } catch { _ => 0u64 }).to_u32()
+        }
+    }
+    p
+}
+
+/// When a book was last read or listened to, in nanoseconds since 1970; 0 for never.
+pub fn last_read(key: str) -> i64 needs { std.sys.Fs, std.sys.Env } { file_time(progress_path(key)) }
+
+pub fn save_progress(key: str, p: Progress) needs { std.sys.Fs, std.sys.Env } {
+    let _ = write_file(progress_path(key), "${p.audio_ms} ${p.sec} ${p.blk} ${p.off}\n")
+}
+
+test "pairs editions but not sequels" {
+    assert same_book("The Glass Harbor (Collector's Edition)", "Ann Example", "The Glass Harbor", "Ann Example")
+    assert same_book("Emberfall: Lanterns, Book 3", "Bob Sample", "Emberfall (Lanterns Book 3)", "Bob Sample")
+    assert same_book("A Map of Quiet Things", "Cy Tester", "A Map of Quiet Things - 2 (The Atlas Trilogy)", "Cy Tester")
+    assert same_book("The Last Kiln: A Potter War Story", "D. E. Mock", "The Last Kiln - A Potter War Story", "D. E. Mock")
+    assert !same_book("Saltmarsh", "Eve Dummy", "Saltmarsh Rising", "Eve Dummy")
+    assert !same_book("Dusk", "Fay Stub", "Dusk", "Another Person")
+}

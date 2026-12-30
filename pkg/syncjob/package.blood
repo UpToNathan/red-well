@@ -1,0 +1,14 @@
+/// Red Well sync job: transcribes an audiobook with Hex and times the EPUB's words against it.
+/// Runs in the background worker (`apps/sync`); the apps only start it and read its output.
+Package {
+    name: "redwell.syncjob"
+    src: "."
+    caps: [.Fs, .Process, .Env]
+    deps: [
+        Dep { name: "redwell.core", caps: [.Fs], allow_ffi: true }
+        Dep { name: "redwell.epub", caps: [.Fs] }
+        Dep { name: "redwell.sync" }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "media.core" }
+    ]
+}

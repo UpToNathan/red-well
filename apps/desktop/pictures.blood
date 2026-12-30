@@ -1,0 +1,84 @@
+/// Pictures inside a book: read when their page is near, kept at the size they are shown.
+namespace redwell.desktop
+
+/// How many are kept before the ones far from the page are let go.
+const PICTURES: u64 = 24u64
+
+struct Pic {
+    path: str
+    /// Size it was made for, in points.
+    w: f32
+    h: f32
+    /// None when it could not be read.
+    image: ui.ImageId
+}
+
+priv fn find_pic(pics: Vec<Pic>, path: str, w: f32, h: f32) -> Option<u64> {
+    let i = 0u64
+    while i < pics.len() {
+        if pics[i].path == path && pics[i].w == w && pics[i].h == h { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The image for the picture `w` in section `sec`, when it is ready.
+fn pic_image(s: App, sec: u64, w: redwell.layout.Word) -> Option<ui.ImageId> {
+    let .Some(p) = s.book[0].text[0].sections[sec].blocks[w.blk.to_u64()].picture else { return .None }
+    let .Some(i) = find_pic(s.pics, p.path, w.w, w.h) else { return .None }
+    if s.pics[i].image.is_none() { .None } else { .Some(s.pics[i].image) }
+}
+
+/// Reads one picture that is on, or next to, the pages showing. True when it did something: the
+/// caller asks again until nothing is left, so the window never stalls for more than one.
+fn load_pictures(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
+    let r = s.reader
+    let blocks = s.book[0].text[0].sections[r.sec].blocks
+    // The pages showing first, then the next ones, then the ones before.
+    let from = r.page
+    let ahead = std.num.min(r.pages.len(), from + r.step * 2u64)
+    let back = if from > r.step { from - r.step } else { 0u64 }
+    let order = Vec.new<u64>()
+    let i = from
+    while i < ahead { order.push(i); i = i + 1u64 }
+    i = back
+    while i < from { order.push(i); i = i + 1u64 }
+    for n in order {
+        for w in r.pages[n].words {
+            if !w.picture { continue }
+            let .Some(p) = blocks[w.blk.to_u64()].picture else { continue }
+            if find_pic(s.pics, p.path, w.w, w.h) is .None { read_pic(mut win, mut s, p.path.clone(), w.w, w.h); return true }
+        }
+    }
+    // A chapter often opens with a picture: have the next one ready before its page turns up.
+    if ahead == r.pages.len() && r.sec + 1u64 < s.book[0].text[0].sections.len() {
+        let next = s.book[0].text[0].sections[r.sec + 1u64].blocks
+        if next.len() > 0u64 && next[0].picture is .Some(p) {
+            let size = redwell.layout.picture_size(p, page_spec(s, geometry(s), 1.0))
+            if find_pic(s.pics, p.path, size.0, size.1) is .None { read_pic(mut win, mut s, p.path.clone(), size.0, size.1); return true }
+        }
+    }
+    false
+}
+
+priv fn read_pic(mut win: ui.Window, mut s: App, path: str, w: f32, h: f32) needs { ui.WindowHost } {
+    if s.pics.len() >= PICTURES { drop_pictures(mut win, mut s) }
+    let one = Pic { path: path.clone(), w, h, image: ui.ImageId.none() }
+    let made: Option<image.Image> = try {
+        let full = image.decode(s.book[0].text[0].image(path), image.Caps.default())?
+        // Never enlarged here: the renderer does that as well, for less memory.
+        let to_w = (w * s.sharp).to_u32()
+        if to_w >= full.w { full } else { image.resize(full, to_w, std.num.max((h * s.sharp).to_u32(), 1u32))? }
+    }
+    if made is .Some(m) {
+        let dots = m.pixels.clone()
+        let _ = s.theme.ink(mut dots, m.w.to_u64(), m.h.to_u64())
+        one.image = win.upload_image(dots, m.w.to_u64(), m.h.to_u64())
+    }
+    s.pics.push(one)
+}
+
+fn drop_pictures(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
+    for p in s.pics { if !p.image.is_none() { win.release_image(p.image) } }
+    s.pics.clear()
+}

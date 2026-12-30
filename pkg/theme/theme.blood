@@ -1,0 +1,173 @@
+namespace redwell.theme
+
+/// Colors as 0xRRGGBB.
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    pub dark: bool
+    pub background: u32
+    pub surface: u32
+    pub surface_raised: u32
+    pub border: u32
+    pub foreground: u32
+    pub foreground_muted: u32
+    pub primary: u32
+    pub primary_foreground: u32
+    /// Band behind the sentence and word being read aloud.
+    pub highlight: u32
+    /// The bookshelf in the library.
+    pub shelf: u32
+}
+
+/// Which colors to read with. `System` is the theme file (or `Paper` when there is none).
+@derive(Copy, Eq, Show)
+pub enum Choice { System, Paper, Sepia, Night }
+
+pub fn Choice.label(c: Choice) -> str {
+    match c { .System => "System", .Paper => "Paper", .Sepia => "Sepia", .Night => "Night" }
+}
+
+pub fn Choice.next(c: Choice) -> Choice {
+    match c { .System => .Paper, .Paper => .Sepia, .Sepia => .Night, .Night => .System }
+}
+
+pub fn Choice.parse(s: str) -> Choice {
+    if s == "Paper" { .Paper } else if s == "Sepia" { .Sepia } else if s == "Night" { .Night } else { .System }
+}
+
+pub fn paper() -> Theme {
+    Theme {
+        dark: false, background: 0xfbfaf7u32, surface: 0xf1efeau32, surface_raised: 0xffffffu32,
+        border: 0xddd9d0u32, foreground: 0x1f1d1au32, foreground_muted: 0x79746au32,
+        primary: 0xb3261eu32, primary_foreground: 0xffffffu32, highlight: 0xf4b942u32, shelf: 0xc08f5cu32
+    }
+}
+
+pub fn sepia() -> Theme {
+    Theme {
+        dark: false, background: 0xf4ead5u32, surface: 0xeadfc6u32, surface_raised: 0xfaf3e3u32,
+        border: 0xd3c5a6u32, foreground: 0x4a3b28u32, foreground_muted: 0x8a7757u32,
+        primary: 0x9c4a1au32, primary_foreground: 0xfff8eau32, highlight: 0xe0a340u32, shelf: 0xa06f41u32
+    }
+}
+
+pub fn night() -> Theme {
+    Theme {
+        dark: true, background: 0x15151au32, surface: 0x1e1e25u32, surface_raised: 0x292932u32,
+        border: 0x34343fu32, foreground: 0xd3d1cbu32, foreground_muted: 0x85838au32,
+        primary: 0xe5675eu32, primary_foreground: 0x15151au32, highlight: 0xc98a2bu32, shelf: 0x4b3527u32
+    }
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10u32) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10u32) }
+    else { .None }
+}
+
+/// Value of `"key": "#rrggbb"`, wherever it appears in the text.
+priv fn color(text: str, key: str) -> Option<u32> {
+    let .Some(at) = (try text.find("\"${key}\"")).ok() else { return .None }
+    let i = at + key.len() + 2u64
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == ':' || text.byte(i) == '\t' || text.byte(i) == '\n') { i = i + 1u64 }
+    if i + 9u64 > text.len() || text.byte(i) != '"' { return .None }
+    parse_color(text[i + 1u64..i + 8u64])
+}
+
+/// `#rrggbb` as 0xRRGGBB.
+pub fn parse_color(s: view str) -> Option<u32> {
+    if s.len() != 7u64 || s.byte(0u64) != '#' { return .None }
+    let v = 0u32
+    let k = 1u64
+    while k < 7u64 {
+        let .Some(d) = hex_digit(s.byte(k)) else { return .None }
+        v = v * 16u32 + d
+        k = k + 1u64
+    }
+    .Some(v)
+}
+
+/// 0xRRGGBB as `#rrggbb`.
+pub fn color_text(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for shift in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let d = ((c >> shift) & 15u32).to_u64()
+        out = "${out}${digits[d..d + 1u64]}"
+    }
+    out
+}
+
+/// Relative brightness 0..255, enough to tell a light page from a dark one.
+pub fn luma(c: u32) -> u32 {
+    (((c >> 16u32) & 255u32) * 54u32 + ((c >> 8u32) & 255u32) * 183u32 + (c & 255u32) * 19u32) / 256u32
+}
+
+/// `a` with `percent` of `b` mixed in.
+pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let v = (((a >> shift) & 255u32) * (100u32 - percent) + ((b >> shift) & 255u32) * percent) / 100u32
+        out = out | (v << shift)
+    }
+    out
+}
+
+/// Parses a theme file. Only `background` and `foreground` are required; anything missing is
+/// taken from the closest built-in theme.
+pub fn Theme.parse(text: str) -> Option<Theme> {
+    let .Some(bg) = color(text, "background") else { return .None }
+    let .Some(fg) = color(text, "foreground") else { return .None }
+    let dark = luma(bg) < luma(fg)
+    let d = if dark { night() } else { paper() }
+    let primary = color(text, "primary") ?? d.primary
+    let raised = color(text, "surface_raised") ?? d.surface_raised
+    .Some(Theme {
+        dark, background: bg, foreground: fg, primary
+        surface: color(text, "surface") ?? d.surface
+        surface_raised: raised
+        border: color(text, "border") ?? d.border
+        foreground_muted: color(text, "foreground_muted") ?? d.foreground_muted
+        primary_foreground: color(text, "primary_foreground") ?? d.primary_foreground
+        highlight: color(text, "highlight") ?? primary
+        // Without its own color the shelf is painted to match the theme.
+        shelf: color(text, "shelf") ?? mix(raised, fg, if dark { 14u32 } else { 22u32 })
+    })
+}
+
+/// `$REDWELL_THEME`, or `<config dir>/redwell/theme.json`.
+pub fn file_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("REDWELL_THEME") {
+        .Some(p) => p
+        .None => std.path.join(std.sys.config_dir() ?? ".", "redwell/theme.json")
+    }
+}
+
+/// The colors for `choice`. Re-reads the theme file each time, so callers can poll it.
+pub fn load(choice: Choice, path: str) -> Theme needs { std.sys.Fs } {
+    match choice {
+        .Paper => paper()
+        .Sepia => sepia()
+        .Night => night()
+        .System => {
+            let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+            match text {
+                .Some(t) => { Theme.parse(t) ?? paper() }
+                .None => paper()
+            }
+        }
+    }
+}
+
+test "theme file: required keys, fallbacks, dark detection" {
+    let t = Theme.parse("{\"colors\": {\"background\": \"#101010\", \"foreground\":\"#EEeeee\", \"primary\": \"#ff0000\"}}")
+    assert t is .Some(_)
+    let v = t ?? paper()
+    assert v.dark
+    assert v.foreground == 0xeeeeeeu32
+    assert v.highlight == 0xff0000u32
+    assert v.border == night().border
+    assert v.shelf == mix(night().surface_raised, 0xeeeeeeu32, 14u32)
+    assert mix(0x000000u32, 0xffffffu32, 50u32) == 0x7f7f7fu32
+    assert Theme.parse("{}") is .None
+}

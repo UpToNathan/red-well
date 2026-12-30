@@ -1,0 +1,6 @@
+/// Red Well text model shared by the EPUB reader, layout and the apps. Types only.
+Package {
+    name: "redwell.text"
+    src: "."
+    caps: []
+}

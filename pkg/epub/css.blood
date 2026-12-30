@@ -1,0 +1,139 @@
+/// The little of CSS that changes how a novel reads: slant, weight, raised letters, alignment, the
+/// space above a paragraph and the width of a picture. Understands selectors for one tag, one
+/// class, or both (`p.note`); longer ones are ignored.
+namespace redwell.epub
+
+/// What a rule changes. `on` and `off` are looks from `redwell.text`.
+@derive(Copy)
+struct Rule {
+    on: u8 = 0u8
+    off: u8 = 0u8
+    align: Option<redwell.text.Align> = .None
+    /// Space above, in lines of text.
+    above: Option<f32> = .None
+    share: f32 = 0.0
+}
+
+fn Rule.over(a: Rule, b: Rule) -> Rule {
+    Rule {
+        on: (a.on & (255u8 ^ b.off)) | b.on, off: (a.off & (255u8 ^ b.on)) | b.off
+        align: if b.align is .Some(_) { b.align } else { a.align }
+        above: if b.above is .Some(_) { b.above } else { a.above }
+        share: if b.share > 0.0 { b.share } else { a.share }
+    }
+}
+
+/// The number a value starts with: `1.25em` is 1.25.
+priv fn leading(s: str) -> f32 {
+    let v = 0.0f32
+    let place = 0.0f32
+    let i = 0u64
+    let minus = s.starts_with("-")
+    if minus { i = 1u64 }
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f32()
+            if place > 0.0 { v = v + d * place; place = place * 0.1 } else { v = v * 10.0 + d }
+        } else if c == '.' && place == 0.0 { place = 0.1 } else { break }
+        i = i + 1u64
+    }
+    if minus { 0.0 - v } else { v }
+}
+
+/// A length in lines of text.
+priv fn lines_of(s: str) -> f32 {
+    let n = leading(s)
+    if s.ends_with("px") { n / 16.0 } else if s.ends_with("pt") { n / 12.0 } else if s.ends_with("%") { n / 20.0 } else { n }
+}
+
+fn read_rule(body: str) -> Rule {
+    let r = Rule {}
+    for one in body.split(";") {
+        let colon = one.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name = one[0..colon].clone().trim().lower()
+        let value = one[colon + 1u64..one.len()].clone().replace("!important", "").trim().lower()
+        if name == "font-style" {
+            if value.starts_with("italic") || value.starts_with("oblique") { r = r.over(Rule { on: redwell.text.ITALIC }) }
+            else if value == "normal" { r = r.over(Rule { off: redwell.text.ITALIC }) }
+        } else if name == "font-weight" {
+            if value.starts_with("bold") || leading(value) >= 600.0 { r = r.over(Rule { on: redwell.text.BOLD }) }
+            else if value == "normal" || leading(value) > 0.0 { r = r.over(Rule { off: redwell.text.BOLD }) }
+        } else if name == "vertical-align" {
+            if value == "super" { r = r.over(Rule { on: redwell.text.RAISED }) }
+        } else if name == "text-align" {
+            if value == "center" { r.align = .Some(redwell.text.Align.Center) }
+            else if value == "right" || value == "end" { r.align = .Some(redwell.text.Align.Right) }
+            else if value != "inherit" { r.align = .Some(redwell.text.Align.Natural) }
+        } else if name == "margin-top" { r.above = .Some(lines_of(value)) }
+        else if name == "margin" { r.above = .Some(lines_of(value[0..(value.find(" ") ?? value.len())])) }
+        else if name == "width" && value.ends_with("%") { r.share = std.num.min<f32>(leading(value) * 0.01, 1.0) }
+    }
+    r
+}
+
+priv fn without_comments(s: str) -> str {
+    if !s.contains("/*") { return s.clone() }
+    let out = ""
+    let first = true
+    for piece in s.split("/*") {
+        if first { out.push(piece); first = false; continue }
+        let e = piece.find("*/") ?? piece.len()
+        if e < piece.len() { out.push(piece[e + 2u64..piece.len()]) }
+    }
+    out
+}
+
+priv fn is_simple(sel: str) -> bool {
+    let i = 0u64
+    while i < sel.len() {
+        let c = sel.byte(i)
+        if c == ' ' || c == ':' || c == '>' || c == '+' || c == '~' || c == '#' || c == '[' || c == '*' || c == '\n' || c == '\t' { return false }
+        i = i + 1u64
+    }
+    sel.len() > 0u64
+}
+
+/// Adds the rules of a style sheet to `rules`, by selector. Later rules win.
+fn read_css(source: str, mut rules: Map<str, Rule>) {
+    let css = without_comments(source)
+    let i = 0u64
+    let from = 0u64
+    while i < css.len() {
+        let c = css.byte(i)
+        if c == ';' || c == '}' { from = i + 1u64 }
+        if c == '{' {
+            let sel = css[from..i].trim()
+            // The contents of `@media` are rules like any others; other @ blocks hold none.
+            if sel.starts_with("@media") { from = i + 1u64; i = i + 1u64; continue }
+            let end = i
+            while end < css.len() && css.byte(end) != '}' { end = end + 1u64 }
+            if !sel.starts_with("@") {
+                let r = read_rule(css[i + 1u64..end])
+                for one in sel.split(",") {
+                    let key = one.trim()
+                    if !is_simple(key) { continue }
+                    let k = key.clone()
+                    let was = rules.lookup(k) ?? Rule {}
+                    rules.insert(k, was.over(r))
+                }
+            }
+            from = end + 1u64
+            i = end
+        }
+        i = i + 1u64
+    }
+}
+
+test "rules by tag and class" {
+    let m = Map.new<str, Rule>()
+    read_css("@font-face { font-style: italic } /* x { } */ p.a, .b { font-style: italic; font-weight: 800; margin: 2em 0 }\n@media screen { i { font-style: normal } } p em { font-weight: bold }", mut m)
+    assert m.len() == 3u64
+    let r = m.lookup(".b") ?? Rule {}
+    assert r.on == redwell.text.ITALIC | redwell.text.BOLD
+    assert (r.above ?? 0.0) == 2.0
+    assert (m.lookup("i") ?? Rule {}).off == redwell.text.ITALIC
+    assert (read_rule("width: 45.5%").share - 0.455) < 0.001
+    assert read_rule("text-align:center").align is .Some(.Center)
+}

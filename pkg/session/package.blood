@@ -1,0 +1,18 @@
+/// Red Well session: one open book. Playback, reading position, sync map and progress, with no
+/// drawing. The desktop and terminal apps are both views over this.
+Package {
+    name: "redwell.session"
+    src: "."
+    caps: [.Fs, .Env, .Process]
+    deps: [
+        Dep { name: "redwell.core", caps: [.Fs], allow_ffi: true }
+        Dep { name: "redwell.audio", allow_ffi: true }
+        Dep { name: "redwell.epub", caps: [.Fs] }
+        Dep { name: "redwell.sync" }
+        Dep { name: "redwell.text" }
+        Dep { name: "redwell.layout" }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env], allow_ffi: true }
+        Dep { name: "media.core" }
+    ]
+}

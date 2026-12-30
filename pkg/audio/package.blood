@@ -1,0 +1,19 @@
+/// Red Well audio output: the `AudioSink` service plus its backends.
+/// Linux: PulseAudio simple API (also PipeWire via pipewire-pulse), C shim in `linux/`.
+/// macOS (AudioToolbox) and Windows (WASAPI) backends are possible later: add a `macos:` /
+/// `windows:` `Link` below that implements the same `redwell_audio_*` symbols. Nothing else
+/// in Red Well depends on Pulse.
+Package {
+    name: "redwell.audio"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["redwell_audio_*"]
+        linux: Link {
+            c_sources: ["linux/audio_pulse.c"]
+            c_flags: ["-std=c23", "-pthread"]
+            libs: ["pulse-simple", "pulse"]
+            ld_flags: ["-pthread"]
+        }
+    } }
+}

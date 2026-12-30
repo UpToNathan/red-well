@@ -1,0 +1,113 @@
+/// Offline analysis of an audiobook (no audio device): decode a time range, loudness profile,
+/// and WAV encoding for handing audio to a speech recogniser.
+namespace redwell.core
+
+priv fn sample_f32(plane: Vec<u8>, i: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(plane, i * 4u64)).to_f64()
+}
+
+/// Decodes `[start_ms, end_ms)` to interleaved little-endian float32 PCM at the book's rate.
+/// Uses its own decoder state; do not mix with playback on the same `Audiobook`.
+pub fn Audiobook.decode_range(mut b: Audiobook, start_ms: u64, end_ms: u64) -> Vec<u8> needs { std.sys.Fs } fails { media.core.Error } {
+    let out = Vec.new<u8>()
+    let rate = b.rate.to_u64()
+    let target = start_ms * rate / 1000u64
+    let want_frames = (end_ms - start_ms) * rate / 1000u64
+    let preroll = 4096u64
+    let from = if target > preroll { target - preroll } else { 0u64 }
+    let ts = media.core.rescale_ts(from.to_i64(), media.core.Rational { num: 1, den: b.rate.to_i64() }, b.tb, .NearHalfUp)?
+    b.dm.seek(.Some(b.stream), ts, media.container.SeekFlags { backward: true })?
+    let pad = if from == 0u64 { b.pre } else { 0u32 }
+    b.dec = media.audio.aac.Decoder.from_asc_bytes(b.asc, media.audio.aac.DecodeOptions { initial_padding: pad })?
+    let first = true
+    let skip = 0u64
+    let got = 0u64
+    while got < want_frames {
+        let p = next_packet(mut b)?
+        match p {
+            .None => { break }
+            .Some(pkt) => {
+                if pkt.stream_index == b.stream {
+                    if first {
+                        let pts = match pkt.timing.pts { .Some(v) => v, .None => 0i64 }
+                        let fp = media.core.rescale_ts(pts, b.tb, media.core.Rational { num: 1, den: b.rate.to_i64() }, .NearHalfUp)?
+                        skip = if target > fp.to_u64() { target - fp.to_u64() } else { 0u64 }
+                        first = false
+                    }
+                    let frames = b.dec.decode_raw_packet(pkt)?
+                    for f in frames {
+                        let n = f.sample_count.to_u64()
+                        if skip >= n {
+                            skip = skip - n
+                        } else {
+                            let pcm = interleave(f, skip)
+                            skip = 0u64
+                            for x in pcm { out.push(x) }
+                            got = got + (pcm.len() / (b.channels.to_u64() * 4u64))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loudness of interleaved float32 PCM: RMS of the mono mix per `frame_ms`, scaled to 0..65535.
+pub fn loudness_of_pcm(pcm: Vec<u8>, rate: u32, channels: u32, frame_ms: u32) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    let per = rate.to_u64() * frame_ms.to_u64() / 1000u64
+    let ch = channels.to_u64()
+    let n = pcm.len() / 4u64 / ch
+    let sum = 0.0f64
+    let cnt = 0u64
+    let i = 0u64
+    while i < n {
+        let m = 0.0f64
+        let c = 0u64
+        while c < ch {
+            m = m + sample_f32(pcm, i * ch + c)
+            c = c + 1u64
+        }
+        m = m / ch.to_f64()
+        sum = sum + m * m
+        cnt = cnt + 1u64
+        if cnt >= per {
+            let rms = std.f64.sqrt(sum / cnt.to_f64())
+            let v = rms * 131070.0f64
+            out.push(if v > 65535.0f64 { 65535u16 } else { v.to_u64().to_u16() })
+            sum = 0.0f64
+            cnt = 0u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Encodes interleaved float32 PCM as a 16-bit PCM WAV file image.
+pub fn wav_s16_from_f32(pcm: Vec<u8>, rate: u32, channels: u32) -> Vec<u8> {
+    let n = pcm.len() / 4u64
+    let data_len = n * 2u64
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_len)
+    out.push_str("RIFF")
+    out.push_u32_le((36u64 + data_len).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * channels * 2u32)
+    out.push_u16_le((channels * 2u32).to_u16())
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_len.to_u32())
+    let i = 0u64
+    while i < n {
+        let x = sample_f32(pcm, i)
+        let c = if x > 1.0f64 { 1.0f64 } else if x < -1.0f64 { -1.0f64 } else { x }
+        let s = (c * 32767.0f64).to_i64()
+        out.push_u16_le((s & 65535i64).to_u16())
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

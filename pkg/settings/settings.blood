@@ -1,0 +1,293 @@
+/// `<config dir>/redwell/settings.txt`: `key = value` lines. Editable by hand while an app is
+/// running; changing something in an app rewrites only that line. See docs/SETTINGS.md.
+namespace redwell.settings
+
+/// A setting chosen from a short list. `names` is the order apps offer them in.
+@derive(Copy, Eq, Show)
+pub enum Field { Theme, Highlight, Pages, PageTurn, Spacing, Margins, Justify, Sort, Group, Shelf }
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Curl, Slide, None }
+
+pub const MIN_SIZE: u32 = 9u32
+pub const MAX_SIZE: u32 = 40u32
+pub const DEFAULT_SIZE: u32 = 14u32
+pub const DEFAULT_FONT: str = "Bellona Serif"
+/// Everything but the book text, as a percentage.
+pub const MIN_INTERFACE: u32 = 75u32
+pub const MAX_INTERFACE: u32 = 160u32
+pub const DEFAULT_INTERFACE: u32 = 85u32
+/// `interface_font` until the reader names one: the desktop's own.
+pub const SYSTEM_FONT: str = "system"
+
+pub fn fields() -> Vec<Field> {
+    let v = Vec.new<Field>()
+    for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify, .Sort, .Group, .Shelf] { v.push(f) }
+    v
+}
+
+/// What the settings panel offers over an open book, or over the library.
+pub fn panel_fields(reading: bool) -> Vec<Field> {
+    let v = Vec.new<Field>()
+    if reading { for f in [Field.Theme, .Highlight, .Pages, .PageTurn, .Spacing, .Margins, .Justify] { v.push(f) } }
+    else { for f in [Field.Theme, .Sort, .Group, .Shelf] { v.push(f) } }
+    v
+}
+
+pub fn Field.key(f: Field) -> str {
+    match f {
+        .Theme => "theme", .Highlight => "highlight", .Pages => "pages", .PageTurn => "page_turn"
+        .Spacing => "line_spacing", .Margins => "margins", .Justify => "justify"
+        .Sort => "sort", .Group => "group", .Shelf => "shelf"
+    }
+}
+
+pub fn Field.label(f: Field) -> str {
+    match f {
+        .Theme => "Theme", .Highlight => "Highlight", .Pages => "Pages", .PageTurn => "Page turn"
+        .Spacing => "Line spacing", .Margins => "Margins", .Justify => "Justified"
+        .Sort => "Sort by", .Group => "Group by", .Shelf => "Shelf"
+    }
+}
+
+pub fn Field.names(f: Field) -> Vec<str> {
+    let all = match f {
+        .Theme => "System Paper Sepia Night"
+        .Highlight => "Theme Yellow Green Blue Pink Purple"
+        .Pages => "Auto One Two"
+        .PageTurn => "Curl Slide None"
+        .Spacing => "Tight Normal Loose"
+        .Margins => "Narrow Normal Wide"
+        .Justify => "On Off"
+        .Sort => "Author Title Recent Added"
+        .Group => "None Author Series Format"
+        .Shelf => "Wood Plain"
+    }
+    let v = Vec.new<str>()
+    for n in all.split(" ") { v.push(n.clone()) }
+    v
+}
+
+/// What a setting is until the reader changes it, by its place in `names`.
+priv fn Field.default(f: Field) -> u64 { if f == Field.Spacing || f == Field.Margins { 1u64 } else { 0u64 } }
+
+@derive(Eq)
+pub struct Settings {
+    pub font: str
+    pub text_size: u32
+    /// `system`, or an installed family, for everything but the book text.
+    pub interface_font: str
+    pub interface_size: u32
+    /// A `#rrggbb` highlight typed into the file; wins over the named one.
+    pub custom_highlight: Option<u32>
+    /// Chosen name for each field, by its place in `fields()`.
+    picks: Vec<u64>
+}
+
+pub fn Settings.new() -> Settings {
+    let picks = Vec.new<u64>()
+    for f in fields() { picks.push(f.default()) }
+    Settings { font: DEFAULT_FONT, text_size: DEFAULT_SIZE, interface_font: SYSTEM_FONT, interface_size: DEFAULT_INTERFACE, custom_highlight: .None, picks }
+}
+
+priv fn slot(f: Field) -> u64 {
+    let i = 0u64
+    for g in fields() { if g == f { return i }; i = i + 1u64 }
+    0u64
+}
+
+pub fn Settings.pick(s: Settings, f: Field) -> u64 { s.picks[slot(f)] }
+
+pub fn Settings.set(mut s: Settings, f: Field, ix: u64) {
+    if ix >= f.names().len() { return }
+    s.picks[slot(f)] = ix
+    if f == Field.Highlight { s.custom_highlight = .None }
+}
+
+/// The next choice in the list, wrapping around: what a single key press does.
+pub fn Settings.cycle(mut s: Settings, f: Field) { s.set(f, (s.pick(f) + 1u64) % f.names().len()) }
+
+pub fn Settings.resize(mut s: Settings, by: i32) {
+    let v = s.text_size.to_i32() + by
+    s.text_size = std.num.min(std.num.max(v, MIN_SIZE.to_i32()), MAX_SIZE.to_i32()).to_u32()
+}
+
+/// `by` steps of 5%.
+pub fn Settings.resize_interface(mut s: Settings, by: i32) {
+    let v = s.interface_size.to_i32() + by * 5i32
+    s.interface_size = std.num.min(std.num.max(v, MIN_INTERFACE.to_i32()), MAX_INTERFACE.to_i32()).to_u32()
+}
+
+pub fn Settings.theme(s: Settings) -> redwell.theme.Choice {
+    let names = Field.Theme.names()
+    redwell.theme.Choice.parse(names[s.pick(.Theme)])
+}
+
+pub fn Settings.turn(s: Settings) -> Turn {
+    match s.pick(.PageTurn) { 0u64 => .Curl, 1u64 => .Slide, _ => .None }
+}
+
+/// Pages side by side in a window `w` points wide, where `spread` is the least width that shows
+/// two well-shaped pages.
+pub fn Settings.pages(s: Settings, w: f32, spread: f32) -> u64 {
+    match s.pick(.Pages) {
+        0u64 => if w >= spread && w >= 680.0 { 2u64 } else { 1u64 }
+        1u64 => 1u64
+        // Two very thin pages would hold a word or two per line.
+        _ => if w >= 680.0 { 2u64 } else { 1u64 }
+    }
+}
+
+/// Line height as a multiple of the text size.
+pub fn Settings.line_ratio(s: Settings) -> f32 {
+    match s.pick(.Spacing) { 0u64 => 1.3, 1u64 => 1.45, _ => 1.7 }
+}
+
+/// Side margin as a share of the page width.
+pub fn Settings.margin_ratio(s: Settings) -> f32 {
+    match s.pick(.Margins) { 0u64 => 0.06, 1u64 => 0.09, _ => 0.14 }
+}
+
+pub fn Settings.justified(s: Settings) -> bool { s.pick(.Justify) == 0u64 }
+
+/// Color of highlight choice `ix`; choice 0 is the theme's `own`.
+pub fn highlight_choice(ix: u64, own: u32) -> u32 {
+    match ix {
+        0u64 => own
+        1u64 => 0xf5c518u32
+        2u64 => 0x5dbb63u32
+        3u64 => 0x4a9ff0u32
+        4u64 => 0xf0719bu32
+        _ => 0xa77be8u32
+    }
+}
+
+/// The colors to draw with: the chosen theme, with the chosen highlight.
+pub fn Settings.colors(s: Settings, theme_path: str) -> redwell.theme.Theme needs { std.sys.Fs } {
+    let t = redwell.theme.load(s.theme(), theme_path)
+    t.highlight = s.custom_highlight ?? highlight_choice(s.pick(.Highlight), t.highlight)
+    t
+}
+
+priv fn split_line(line: str) -> Option<(str, str)> {
+    let l = line.trim()
+    if l.is_empty() || l.starts_with("#") { return .None }
+    let .Some(i) = (try l.find("=")).ok() else { return .None }
+    .Some((l[0..i].trim().clone(), l[i + 1u64..l.len()].trim().clone()))
+}
+
+/// Unknown keys and values are ignored, so a typo leaves that setting at its default.
+pub fn Settings.parse(text: str) -> Settings {
+    let s = Settings.new()
+    for line in text.lines() {
+        let .Some(kv) = split_line(line) else { continue }
+        if kv.0 == "font" { if !kv.1.is_empty() { s.font = kv.1.clone() }; continue }
+        if kv.0 == "text_size" {
+            let n = try { std.num.parse_u64(kv.1)? } catch { _ => DEFAULT_SIZE.to_u64() }
+            s.text_size = std.num.min(n, 100u64).to_u32()
+            s.resize(0i32)
+            continue
+        }
+        if kv.0 == "interface_font" { if !kv.1.is_empty() { s.interface_font = kv.1.clone() }; continue }
+        if kv.0 == "interface_size" {
+            let n = try { std.num.parse_u64(kv.1)? } catch { _ => DEFAULT_INTERFACE.to_u64() }
+            s.interface_size = std.num.min(n, 1000u64).to_u32()
+            s.resize_interface(0i32)
+            continue
+        }
+        for f in fields() {
+            if f.key() != kv.0 { continue }
+            let i = 0u64
+            for n in f.names() {
+                if n.lower() == kv.1.lower() { s.set(f, i) }
+                i = i + 1u64
+            }
+            if f == Field.Highlight { s.custom_highlight = redwell.theme.parse_color(kv.1) }
+        }
+    }
+    s
+}
+
+priv fn value(s: Settings, key: str) -> Option<str> {
+    if key == "font" { return .Some(s.font.clone()) }
+    if key == "text_size" { return .Some("${s.text_size}") }
+    if key == "interface_font" { return .Some(s.interface_font.clone()) }
+    if key == "interface_size" { return .Some("${s.interface_size}") }
+    for f in fields() {
+        if f.key() != key { continue }
+        if f == Field.Highlight && s.custom_highlight is .Some(c) { return .Some(redwell.theme.color_text(c)) }
+        let names = f.names()
+        return .Some(names[s.pick(f)].lower())
+    }
+    .None
+}
+
+/// `old` with every setting brought up to date. Comments and unknown lines stay as they are.
+pub fn Settings.render(s: Settings, old: str) -> str {
+    let out = ""
+    let seen = Vec.new<str>()
+    for line in old.lines() {
+        let kept = line.clone()
+        if split_line(line) is .Some(kv) {
+            if value(s, kv.0) is .Some(v) {
+                kept = "${kv.0} = ${v}"
+                seen.push(kv.0.clone())
+            }
+        }
+        out = "${out}${kept}\n"
+    }
+    let keys = Vec.new<str>()
+    keys.push("font")
+    keys.push("text_size")
+    keys.push("interface_font")
+    keys.push("interface_size")
+    for f in fields() { keys.push(f.key()) }
+    for k in keys {
+        let have = false
+        for x in seen { if x == k { have = true } }
+        if !have && value(s, k) is .Some(v) { out = "${out}${k} = ${v}\n" }
+    }
+    out
+}
+
+pub fn file_path() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.config_dir() ?? ".", "redwell/settings.txt")
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } {
+    let body: Option<str> = try { std.sys.Fs.read_text(path)? }
+    body ?? ""
+}
+
+/// Writes the settings and returns the file's new text. A read-only file is left alone and the
+/// change lasts until the app closes.
+pub fn Settings.save(s: Settings, path: str) -> str needs { std.sys.Fs } {
+    let old = read_file(path)
+    let body = s.render(if old.is_empty() { "# Red Well reading settings. Edits apply while the app is open.\n" } else { old })
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(body)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, bytes)?
+        body
+    } catch { _ => old }
+}
+
+test "settings survive a round trip and hand edits" {
+    let s = Settings.parse("# mine\nfont = Literata\ntext_size=99\ninterface_size = 20\npage_turn = NONE\nhighlight = #10aB20\npages = bogus\nother = 1\n")
+    assert s.font == "Literata"
+    assert s.text_size == MAX_SIZE
+    assert s.interface_size == MIN_INTERFACE
+    assert s.interface_font == SYSTEM_FONT
+    assert s.turn() == Turn.None
+    assert s.custom_highlight == .Some(0x10ab20u32)
+    assert s.pages(1200.0, 900.0) == 2u64
+    assert s.pages(1200.0, 1300.0) == 1u64
+    s.set(.Pages, 1u64)
+    let body = s.render("# mine\nother = 1\npages = two\n")
+    assert body.starts_with("# mine\nother = 1\npages = one\n")
+    assert body.contains("highlight = #10ab20\n")
+    assert Settings.parse(body) == s
+    s.set(.Highlight, 2u64)
+    assert s.custom_highlight is .None
+}

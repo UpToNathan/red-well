@@ -1,0 +1,491 @@
+namespace redwell.epub
+
+/// A place that links can lead to.
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub sec: u32
+    pub blk: u32
+    pub off: u32
+}
+
+pub struct Epub {
+    pub title: str
+    pub author: str
+    pub sections: Vec<redwell.text.Section>
+    priv file: zip.Archive
+    /// Named places, by `path#id`, and the start of each section by `path#`.
+    priv marks: Map<str, Target>
+}
+
+@derive(Copy, Eq, Show)
+pub enum EpubError { Io, BadZip, NoRootfile, BadXml, MissingPart }
+
+priv fn zip_err(_e: zip.Error) -> EpubError { .BadZip }
+
+priv fn part(a: zip.Archive, path: str) -> Vec<u8> fails { EpubError } {
+    if a.find(path) is .None { fail .MissingPart }
+    try { a.bytes(path, zip.Options.default())? } catch { _ => fail .BadZip }
+}
+
+/// Scans `data`, calling `on` for every token. `on` returns true to stop early.
+priv fn scan(data: Vec<u8>, on: |xml.Token, [u8]| -> bool) fails { EpubError } {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let done = false
+    while !done {
+        let step = try { s.next()? } catch { _ => fail .BadXml }
+        match step {
+            .Token { token } => { if on(token, s.buffer()) { done = true } }
+            .NeedMore => { done = true }
+            .Eof => { done = true }
+        }
+    }
+}
+
+priv fn is_start(t: xml.Token) -> bool { t.kind is .StartTag || t.kind is .EmptyTag }
+
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37u8 && i + 2u64 < s.len() + 0u64 {
+            let hi = hex_val(s.byte(i + 1u64))
+            let lo = hex_val(s.byte(i + 2u64))
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte(hi * 16u8 + lo)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else { 255u8 }
+}
+
+/// Resolves `href` (relative to the OPF's directory) to an archive path.
+priv fn resolve(opf_dir: str, href: str) -> str {
+    let h = percent_decode(href)
+    let cut = h.find("#") ?? h.len()
+    let h2 = h[0..cut].clone()
+    if opf_dir.is_empty() { std.path.normalize(h2) } else { std.path.normalize(std.path.join(opf_dir, h2)) }
+}
+
+priv fn rootfile_path(a: zip.Archive) -> str fails { EpubError } {
+    let data = part(a, "META-INF/container.xml")?
+    let found = ""
+    scan(data, { t, buf =>
+        if is_start(t) && t.named(buf, "rootfile") && found.is_empty() {
+            if t.attr(buf, "full-path") is .Some(at) { found = at.value(buf) }
+        }
+        !found.is_empty()
+    })?
+    if found.is_empty() { fail .NoRootfile }
+    found
+}
+
+priv struct Opf {
+    title: str
+    author: str
+    spine: Vec<str>
+    /// Path of the table of contents (NCX), or empty.
+    ncx: str
+}
+
+priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
+    let data = part(a, opf_path)?
+    let dir = std.path.parent(opf_path) ?? ""
+    let manifest = Map.new<str, str>()
+    let spine_ids = Vec.new<str>()
+    let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "" }
+    let want = 0u8   // 1 = reading dc:title, 2 = reading dc:creator
+    scan(data, { t, buf =>
+        if t.kind is .StartTag && t.named(buf, "title") && opf.title.is_empty() { want = 1u8 }
+        else if t.kind is .StartTag && t.named(buf, "creator") && opf.author.is_empty() { want = 2u8 }
+        else if t.kind is .Text && want != 0u8 {
+            let txt = xml.decode(t.content(buf)).trim().clone()
+            if want == 1u8 { opf.title = txt } else { opf.author = txt }
+            want = 0u8
+        } else if t.kind is .EndTag { want = 0u8 }
+        else if is_start(t) && t.named(buf, "item") {
+            if t.attr(buf, "id") is .Some(idv) {
+                if t.attr(buf, "href") is .Some(hv) {
+                    manifest.insert(idv.value(buf), hv.value(buf))
+                    if t.attr(buf, "media-type") is .Some(mt) && mt.value(buf) == "application/x-dtbncx+xml" { opf.ncx = resolve(dir, hv.value(buf)) }
+                }
+            }
+        } else if is_start(t) && t.named(buf, "itemref") {
+            let linear = if t.attr(buf, "linear") is .Some(lv) { lv.value(buf) } else { "yes" }
+            if linear != "no" {
+                if t.attr(buf, "idref") is .Some(rv) { spine_ids.push(rv.value(buf)) }
+            }
+        }
+        false
+    })?
+    for id in spine_ids {
+        match manifest.lookup(id) {
+            .Some(href) => { opf.spine.push(resolve(dir, href)) }
+            .None => {}
+        }
+    }
+    opf
+}
+
+/// Chapter names by file, from the book's table of contents. The first name for a file wins.
+priv fn read_ncx(a: zip.Archive, path: str) -> Map<str, str> fails { EpubError } {
+    let names = Map.new<str, str>()
+    let data = part(a, path)?
+    let dir = std.path.parent(path) ?? ""
+    let label = ""
+    let in_label = false
+    scan(data, { t, buf =>
+        if t.named(buf, "navLabel") {
+            in_label = t.kind is .StartTag
+            if in_label { label = "" }
+        } else if t.kind is .Text {
+            if in_label { label.push(xml.decode(t.content(buf))) }
+        } else if is_start(t) && t.named(buf, "content") {
+            if t.attr(buf, "src") is .Some(src) {
+                let file = resolve(dir, src.value(buf))
+                if names.lookup(file) is .None { names.insert(file, collapse(label)) }
+            }
+        }
+        false
+    })?
+    names
+}
+
+priv fn is_block_tag(t: xml.Token, buf: [u8]) -> bool {
+    t.named(buf, "p") || t.named(buf, "div") || t.named(buf, "li") || t.named(buf, "blockquote")
+    || t.named(buf, "section") || t.named(buf, "tr") || t.named(buf, "pre") || t.named(buf, "figcaption")
+    || is_heading(t, buf)
+}
+
+priv fn is_heading(t: xml.Token, buf: [u8]) -> bool {
+    t.named(buf, "h1") || t.named(buf, "h2") || t.named(buf, "h3") || t.named(buf, "h4")
+    || t.named(buf, "h5") || t.named(buf, "h6")
+}
+
+priv fn is_skipped(t: xml.Token, buf: [u8]) -> bool {
+    t.named(buf, "script") || t.named(buf, "style") || t.named(buf, "head") || t.named(buf, "title")
+}
+
+/// Collapses runs of ASCII whitespace to one space and trims the ends.
+priv fn collapse(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_space = false
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            pending_space = true
+        } else {
+            if pending_space && !out.is_empty() { out.push_byte(32u8) }
+            pending_space = false
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => s.trim().clone() }
+}
+
+/// How the text inside an element looks.
+@derive(Copy)
+priv struct Look { style: u8, align: redwell.text.Align, link: u64 }
+
+/// The block being put together.
+priv struct Draft {
+    text: std.bytes.Bytes
+    /// Whitespace seen since the last letter.
+    space: bool
+    spans: Vec<redwell.text.Span>
+    align: redwell.text.Align
+    /// Space above, in lines.
+    above: f32
+    /// Pictures met in the middle of the text; they follow it.
+    pictures: Vec<redwell.text.Block>
+}
+
+priv fn Draft.new() -> Draft {
+    Draft { text: std.bytes.Bytes.new(), space: false, spans: Vec.new<redwell.text.Span>(), align: .Natural, above: 0.0, pictures: Vec.new<redwell.text.Block>() }
+}
+
+/// Adds text, with every run of whitespace as one space and none at the ends.
+priv fn Draft.add(mut d: Draft, s: str, look: Look, href: str) {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { d.space = true; i = i + 1u64; continue }
+        if d.text.is_empty() { d.align = look.align } else if d.space { d.text.push_byte(32u8) }
+        d.space = false
+        let from = d.text.len().to_u32()
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+            d.text.push_byte(b)
+            i = i + 1u64
+        }
+        if look.style == 0u8 { continue }
+        let to = d.text.len().to_u32()
+        let k = d.spans.len()
+        // The same look across a space is one stretch.
+        if k > 0u64 && d.spans[k - 1u64].look == look.style && d.spans[k - 1u64].href == href && d.spans[k - 1u64].be + 1u32 >= from { d.spans[k - 1u64].be = to }
+        else { d.spans.push(redwell.text.Span { bs: from, be: to, look: look.style, href: href.clone() }) }
+    }
+}
+
+/// What reading one document needs from the rest of the book.
+priv struct Reading {
+    file: zip.Archive
+    /// Style sheets already read, and where each path is among them.
+    sheets: Vec<Map<str, Rule>>
+    sheet_at: Map<str, u64>
+    marks: Map<str, Target>
+}
+
+priv fn attribute(t: xml.Token, buf: [u8], name: str) -> str { if t.attr(buf, name) is .Some(a) { a.value(buf) } else { "" } }
+
+/// The rule for an element: its tag, then its classes, then its own `style`.
+priv fn rule_for(t: xml.Token, buf: [u8], all: Vec<Map<str, Rule>>, used: Vec<u64>) -> Rule {
+    let tag = std.text.from_utf8_lossy(t.local(buf))
+    let r = Rule {}
+    if t.named(buf, "i") || t.named(buf, "em") || t.named(buf, "cite") { r.on = redwell.text.ITALIC }
+    else if t.named(buf, "b") || t.named(buf, "strong") { r.on = redwell.text.BOLD }
+    else if t.named(buf, "sup") { r.on = redwell.text.RAISED }
+    else if t.named(buf, "center") { r.align = .Some(redwell.text.Align.Center) }
+    for k in used { if all[k].lookup(tag) is .Some(x) { r = r.over(x) } }
+    let names = attribute(t, buf, "class")
+    if !names.is_empty() {
+        for name in names.split(" ") {
+            if name.is_empty() { continue }
+            for k in used {
+                if all[k].lookup(".${name}") is .Some(x) { r = r.over(x) }
+                if all[k].lookup("${tag}.${name}") is .Some(x) { r = r.over(x) }
+            }
+        }
+    }
+    let own = attribute(t, buf, "style")
+    if own.is_empty() { r } else { r.over(read_rule(own)) }
+}
+
+/// Where `href`, written in the document at `path`, leads: a web address as it is, or `path#id`.
+priv fn link_target(path: str, href: str) -> str {
+    if href.is_empty() { return "" }
+    if href.starts_with("http:") || href.starts_with("https:") || href.starts_with("mailto:") { return href.clone() }
+    let cut = href.find("#") ?? href.len()
+    let file = if cut == 0u64 { path.clone() } else { resolve(std.path.parent(path) ?? "", href[0..cut].clone()) }
+    let id = if cut < href.len() { percent_decode(href[cut + 1u64..href.len()].clone()) } else { "" }
+    "${file}#${id}"
+}
+
+/// A picture the document shows, or `.None` when the book does not hold it in a form that can be
+/// drawn. Specks used as spacing are left out.
+priv fn picture_block(file: zip.Archive, path: str, t: xml.Token, buf: [u8], look: Look, r: Rule, href: str) -> Option<redwell.text.Block> {
+    let src = attribute(t, buf, if t.named(buf, "img") { "src" } else { "href" })
+    if src.is_empty() || src.starts_with("data:") || src.starts_with("http") { return .None }
+    let at = resolve(std.path.parent(path) ?? "", src)
+    let raw: Option<Vec<u8>> = try { part(file, at)? }
+    let .Some(bytes) = raw else { return .None }
+    let .Some(head) = image.probe(bytes, image.Caps.default()) else { return .None }
+    if head.w < 5u32 || head.h < 5u32 { return .None }
+    let b = redwell.text.Block.plain(.Picture, "")
+    b.align = look.align
+    b.picture = .Some(redwell.text.Picture { path: at, alt: collapse(attribute(t, buf, "alt")), w: head.w, h: head.h, share: r.share, href: href.clone() })
+    .Some(b)
+}
+
+/// Ends the block being put together, if it holds anything. `above` is the space over the last
+/// paragraph: an open space only means something when the one before had none.
+priv fn finish(mut d: Draft, mut blocks: Vec<redwell.text.Block>, kind: redwell.text.BlockKind, mut above: f32) {
+    if !d.text.is_empty() {
+        let text = try { d.text.to_str()? } catch { _ => "" }
+        blocks.push(redwell.text.Block { kind, text, spans: d.spans.clone(), align: d.align, gap: d.above >= 0.9 && above < 0.9, picture: .None })
+        above = d.above
+    }
+    for p in d.pictures { blocks.push(p.clone()) }
+    d = Draft.new()
+}
+
+/// Reads the document at `path`, section `sec` of the book.
+priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Vec<redwell.text.Block> fails { EpubError } {
+    let blocks = Vec.new<redwell.text.Block>()
+    let used = Vec.new<u64>()
+    let links = Vec.new<str>()
+    links.push("")
+    let open = Vec.new<Look>()
+    let look = Look { style: 0u8, align: .Natural, link: 0u64 }
+    let d = Draft.new()
+    let kind = redwell.text.BlockKind.Paragraph
+    let above = 0.0f32
+    let skip = 0u32
+    rd.marks.insert("${path}#", Target { sec, blk: 0u32, off: 0u32 })
+    scan(data, { t, buf =>
+        if t.kind is .Text {
+            if skip == 0u32 { d.add(xml.decode(t.content(buf)), look, links[look.link]) }
+            return false
+        }
+        if t.kind is .StartTag && is_skipped(t, buf) { skip = skip + 1u32; return false }
+        if t.kind is .EndTag && is_skipped(t, buf) { if skip > 0u32 { skip = skip - 1u32 }; return false }
+        if skip > 0u32 {
+            if is_start(t) && t.named(buf, "link") && attribute(t, buf, "href").lower().ends_with(".css") {
+                let at = resolve(std.path.parent(path) ?? "", attribute(t, buf, "href"))
+                if rd.sheet_at.lookup(at) is .None {
+                    let rules = Map.new<str, Rule>()
+                    let raw: Option<Vec<u8>> = try { part(rd.file, at)? }
+                    if raw is .Some(css) { read_css(std.text.from_utf8_lossy(css), mut rules) }
+                    rd.sheet_at.insert(at.clone(), rd.sheets.len())
+                    rd.sheets.push(rules)
+                }
+                if rd.sheet_at.lookup(at) is .Some(k) { used.push(k) }
+            }
+            return false
+        }
+        if !(t.kind is .StartTag || t.kind is .EndTag || t.kind is .EmptyTag) { return false }
+        let block = is_block_tag(t, buf)
+        if block {
+            finish(mut d, mut blocks, kind, mut above)
+            kind = if t.kind is .StartTag && is_heading(t, buf) { redwell.text.BlockKind.Heading } else { redwell.text.BlockKind.Paragraph }
+        } else if t.named(buf, "br") { d.space = true }
+        if t.kind is .EndTag {
+            if open.len() > 0u64 { look = open[open.len() - 1u64]; open.truncate(open.len() - 1u64) }
+            return false
+        }
+        let id = attribute(t, buf, "id")
+        if !id.is_empty() { rd.marks.insert("${path}#${id}", Target { sec, blk: blocks.len().to_u32(), off: d.text.len().to_u32() }) }
+        let r = rule_for(t, buf, rd.sheets, used)
+        let inner = look
+        inner.style = (look.style & (255u8 ^ r.off)) | r.on
+        if r.align is .Some(a) { inner.align = a }
+        if t.named(buf, "a") {
+            let to = link_target(path, attribute(t, buf, "href"))
+            if !to.is_empty() { inner.link = links.len(); inner.style = inner.style | redwell.text.LINK; links.push(to) }
+        }
+        if block { d.above = std.num.max<f32>(d.above, r.above ?? 0.0) }
+        if (t.named(buf, "img") || t.named(buf, "image")) && picture_block(rd.file, path, t, buf, look, r, links[look.link]) is .Some(p) {
+            let tiny = if p.picture is .Some(x) { x.w <= 40u32 && x.h <= 40u32 } else { false }
+            if d.text.is_empty() { blocks.push(p) }
+            // A symbol in the middle of a sentence stays there, as a small square.
+            else if tiny { d.add(" ▪ ", look, "") }
+            else { d.pictures.push(p) }
+        }
+        if t.kind is .StartTag { open.push(look); look = inner }
+        false
+    })?
+    finish(mut d, mut blocks, kind, mut above)
+    blocks
+}
+
+/// Opens an EPUB and extracts its reading order as blocks of text and pictures.
+pub fn Epub.open(path: str) -> Epub needs { std.sys.Fs } fails { EpubError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
+    let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
+    let opf_path = rootfile_path(a)?
+    let opf = read_opf(a, opf_path)?
+    let sections = Vec.new<redwell.text.Section>()
+    // Without a readable table of contents, a section is named by its first heading.
+    let names = try { read_ncx(a, opf.ncx)? } catch { _ => Map.new<str, str>() }
+    let rd = Reading { file: move a, sheets: Vec.new<Map<str, Rule>>(), sheet_at: Map.new<str, u64>(), marks: Map.new<str, Target>() }
+    for p in opf.spine {
+        // A missing or unreadable spine item is skipped rather than failing the whole book.
+        let body = try { part(rd.file, p)? }
+        match body {
+            .Ok(bytes) => {
+                let blocks = try { read_document(mut rd, p, sections.len().to_u32(), bytes)? }
+                match blocks {
+                    .Ok(bl) => {
+                        let title = names.lookup(p) ?? ""
+                        for b in bl { if title.is_empty() && b.kind is .Heading { title = b.text.clone() } }
+                        sections.push(redwell.text.Section { path: p.clone(), title, blocks: bl })
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let Reading { file, marks, .. } = move rd
+    Epub { title: opf.title, author: opf.author, sections, file, marks }
+}
+
+/// The bytes of an image in the book (`Picture.path`), or empty.
+pub fn Epub.image(e: Epub, path: str) -> Vec<u8> {
+    let r: Option<Vec<u8>> = try { part(e.file, path)? }
+    r ?? Vec.new<u8>()
+}
+
+/// The place a link inside the book leads to. A name the book does not have leads to the start of
+/// its document.
+pub fn Epub.find(e: Epub, href: str) -> Option<Target> {
+    let at = if e.marks.lookup(href) is .Some(t) { t } else {
+        let cut = href.find("#") ?? 0u64
+        if cut == 0u64 { return .None }
+        let .Some(t) = e.marks.lookup(href[0..cut + 1u64].clone()) else { return .None }
+        t
+    }
+    let n = e.sections[at.sec.to_u64()].blocks.len()
+    if n == 0u64 { return .None }
+    // A mark after the last paragraph.
+    if at.blk.to_u64() >= n { return .Some(Target { sec: at.sec, blk: (n - 1u64).to_u32(), off: 0u32 }) }
+    .Some(at)
+}
+
+/// The book's cover image (JPEG or PNG bytes), or empty. Looks for the EPUB 3 `cover-image`
+/// property, then the EPUB 2 `<meta name="cover">` item.
+pub fn cover_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let r: Option<Vec<u8>> = try { find_cover(path)? }
+    match r { .Some(b) => b, .None => Vec.new<u8>() }
+}
+
+priv fn find_cover(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EpubError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
+    let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
+    let opf_path = rootfile_path(a)?
+    let data = part(a, opf_path)?
+    let dir = std.path.parent(opf_path) ?? ""
+    let by_id = Map.new<str, str>()
+    let meta_id = ""
+    let href = ""
+    scan(data, { t, buf =>
+        if is_start(t) && t.named(buf, "meta") {
+            if t.attr(buf, "name") is .Some(n) && n.value(buf) == "cover" {
+                if t.attr(buf, "content") is .Some(c) { meta_id = c.value(buf) }
+            }
+        } else if is_start(t) && t.named(buf, "item") {
+            let h = if t.attr(buf, "href") is .Some(hv) { hv.value(buf) } else { "" }
+            if t.attr(buf, "id") is .Some(i) { by_id.insert(i.value(buf), h.clone()) }
+            if t.attr(buf, "properties") is .Some(p) && p.value(buf).contains("cover-image") { href = h.clone() }
+        }
+        false
+    })?
+    if href.is_empty() { href = by_id.lookup(meta_id) ?? "" }
+    if href.is_empty() { fail .MissingPart }
+    part(a, resolve(dir, href))?
+}
+
+test "italics, links and pictures" {
+    let a = zip.Archive.new()
+    let rd = Reading { file: a, sheets: Vec.new<Map<str, Rule>>(), sheet_at: Map.new<str, u64>(), marks: Map.new<str, Target>() }
+    let html = "<html><head><title>no</title></head><body><h1>One</h1><p id='p1'>He said <i>go\n now</i>. See <a href='b.xhtml#n2'><b>note</b></a><sup>1</sup></p><p style='text-align:center'>* * *</p></body></html>"
+    let r: Option<Vec<redwell.text.Block>> = try { read_document(mut rd, "t/a.xhtml", 0u32, std.bytes.of_str(html))? }
+    let .Some(b) = r else { assert false; return }
+    assert b.len() == 3u64
+    assert b[1].text == "He said go now. See note1"
+    assert b[1].spans.len() == 3u64
+    assert b[1].spans[0].look == redwell.text.ITALIC
+    assert b[1].text[b[1].spans[0].bs.to_u64()..b[1].spans[0].be.to_u64()] == "go now"
+    assert b[1].spans[1].look == redwell.text.BOLD | redwell.text.LINK
+    assert b[1].link_at(20u32) == "t/b.xhtml#n2"
+    assert b[1].spans[2].look == redwell.text.RAISED
+    assert b[2].align is .Center
+    assert rd.marks.lookup("t/a.xhtml#p1") is .Some(t) && t.blk == 1u32
+}

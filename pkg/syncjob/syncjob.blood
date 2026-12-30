@@ -1,0 +1,475 @@
+/// Builds a map from the book's words to their time in the audiobook.
+///   - resumable: every transcribed piece is cached;
+///   - incremental: a usable partial map is written every few windows, so the apps can highlight
+///     the finished part while the rest is still being processed.
+///
+/// Pipeline per window: decode ~24 s -> find the pauses -> cut there into pieces of about 3 s -> Hex
+/// transcribes the pieces, a few at once -> words are timed by the pauses in their piece. Then (all
+/// pieces so far) robust alignment to the EPUB text + interpolation.
+namespace redwell.syncjob
+
+/// The files of one book's sync, under `<state dir>/redwell/sync/`.
+pub struct Files {
+    pub map: str
+    pub heard: str
+    /// Start of the names of the sound files Hex is given.
+    pub piece: str
+    pub lock: str
+    /// Why the last run stopped early; absent when it did not.
+    pub problem: str
+}
+
+pub fn files(key: str) -> Files needs { std.sys.Env } {
+    let base = "${redwell.library.state_dir()}/sync/${key}"
+    Files { map: "${base}.map.json", heard: "${base}.heard.tsv", piece: "${base}.piece", lock: "${base}.lock", problem: "${base}.problem.txt" }
+}
+
+/// True while the file `sync/paused` exists in the state folder: nothing is synced then.
+pub fn paused() -> bool needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.exists("${redwell.library.state_dir()}/sync/paused") ?? false
+}
+
+/// Starts the background worker for a book, detached and at low priority. The worker itself
+/// refuses to run twice for the same book, so calling this again is harmless.
+pub fn start_worker(item: redwell.library.Item) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if paused() { return false }
+    let me: Option<str> = try { std.sys.Process.self_path()? }
+    let .Some(exe) = me else { return false }
+    let worker = std.path.join(std.path.parent(exe) ?? ".", "redwell-sync")
+    if !(std.sys.Fs.exists(worker) ?? false) { return false }
+    let cmd = std.sys.command("nice")
+    for a in ["-n", "15", worker, item.key.clone(), item.audio.clone(), item.text.clone()] { cmd.args.push(a.clone()) }
+    run_alone(cmd)
+}
+
+/// Starts a program that keeps running by itself. False when it could not be started.
+pub fn run_alone(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+        })?
+        let r = std.sys.IoChild.detach(move child)
+        match move r {
+            .Ok(_) => true
+            .Err(e) => {
+                // Only Windows can refuse to let go; do not leave a half-owned process behind.
+                let std.sys.IoDetachError { child: c, error: _ } = move e
+                std.sys.IoChild.abort(move c)
+                false
+            }
+        }
+    } catch { _ => false }
+}
+
+/// Everything heard so far, piece by piece. A piece with no text was silent.
+priv struct Pieces {
+    /// Where the piece ends, in ms from the start of the audiobook.
+    to: Vec<u64>
+    runs: Vec<Vec<redwell.sync.Speech>>
+    text: Vec<str>
+}
+
+priv fn Pieces.reached(p: Pieces) -> u64 { if p.to.len() > 0u64 { p.to[p.to.len() - 1u64] } else { 0u64 } }
+
+/// Longest piece given to Hex, unless the narrator does not pause for longer than this.
+const PIECE_MS: u64 = 3000u64
+const FRAME_MS: u64 = 20u64
+
+priv struct BookWords {
+    norm: Vec<str>
+    sec: Vec<u32>
+    blk: Vec<u32>
+    bs: Vec<u32>
+    be: Vec<u32>
+}
+
+priv fn load_pieces(path: str) -> Pieces needs { std.sys.Fs } {
+    let p = Pieces { to: Vec.new<u64>(), runs: Vec.new<Vec<redwell.sync.Speech>>(), text: Vec.new<str>() }
+    let raw: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(body) = raw else { return p }
+    for line in body.lines() {
+        let f = line.split("\t")
+        if f.len() >= 3u64 {
+            let end: Option<u64> = try { std.num.parse_u64(f[0])? }
+            let .Some(to) = end else { return p }
+            let runs = Vec.new<redwell.sync.Speech>()
+            for pair in f[1].split(",") {
+                let ends = pair.split("-")
+                if ends.len() == 2u64 {
+                    let a: Option<u64> = try { std.num.parse_u64(ends[0])? }
+                    let b: Option<u64> = try { std.num.parse_u64(ends[1])? }
+                    if a is .Some(x) && b is .Some(y) { runs.push(redwell.sync.Speech { from: x, to: y }) }
+                }
+            }
+            p.to.push(to)
+            p.runs.push(move runs)
+            p.text.push(f[2].clone())
+        }
+    }
+    p
+}
+
+priv fn save_pieces(path: str, p: Pieces) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < p.to.len() {
+        out.push_u64(p.to[i])
+        out.push_str("\t")
+        let k = 0u64
+        for r in p.runs[i] {
+            if k > 0u64 { out.push_str(",") }
+            out.push_u64(r.from); out.push_str("-"); out.push_u64(r.to)
+            k = k + 1u64
+        }
+        out.push_str("\t")
+        out.push_str(p.text[i].replace("\t", " ").replace("\n", " "))
+        out.push_str("\n")
+        i = i + 1u64
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+/// What Hex heard, or `.None` when Hex could not run or gave no transcript line at all (silence
+/// gives an empty one).
+priv fn transcribe(wav_path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("hex")
+    cmd.args.push("--transcribe-wav")
+    cmd.args.push(wav_path.clone())
+    let r = try { std.sys.Process.run_status(cmd)? }
+    match r {
+        .Err(_) => .None
+        .Ok(out) => {
+            let text: Option<str> = .None
+            for line in out.stdout.lines() {
+                if line.starts_with("transcript:") { text = .Some(line[11..line.len()].trim().clone()) }
+            }
+            text
+        }
+    }
+}
+
+/// How many pieces may be transcribed at the same time, over all books.
+const TURNS: u64 = 3u64
+
+/// Transcribes one piece. All jobs take turns here, so however many books are being synced, the
+/// computer only ever does `TURNS` transcriptions at a time.
+priv fn transcribe_in_turn(wav_path: str, dir: str, at: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let k = 0u64
+    while k < TURNS {
+        let free = std.sys.Fs.open(std.path.join(dir, "turn-${k}.lock"), .ReadWriteCreate)?
+        if (try { std.sys.Fs.lock(free, .ExclusiveNonBlocking)? }) is .Ok(_) {
+            let heard = transcribe(wav_path)
+            std.sys.Fs.close(move free)?
+            return heard
+        }
+        std.sys.Fs.close(move free)?
+        k = k + 1u64
+    }
+    // All busy: queue for one of them, a different one for each piece.
+    let turn = std.sys.Fs.open(std.path.join(dir, "turn-${at % TURNS}.lock"), .ReadWriteCreate)?
+    let waited = try { std.sys.Fs.lock(turn, .Exclusive)? }
+    let text = transcribe(wav_path)
+    std.sys.Fs.close(move turn)?
+    match waited { .Ok(_) => text, .Err(_) => text }
+}
+
+priv fn book_words(epub: redwell.epub.Epub) -> BookWords {
+    let bw = BookWords { norm: Vec.new<str>(), sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>() }
+    let si = 0u32
+    for sec in epub.sections {
+        let bi = 0u32
+        for blk in sec.blocks {
+            for t in redwell.sync.tokenize(blk.text) {
+                bw.norm.push(t.norm.clone())
+                bw.sec.push(si)
+                bw.blk.push(bi)
+                bw.bs.push(t.start.to_u32())
+                bw.be.push(t.end.to_u32())
+            }
+            bi = bi + 1u32
+        }
+        si = si + 1u32
+    }
+    bw
+}
+
+priv fn hms(ms: u64) -> str {
+    let s = ms / 1000u64
+    "${s / 3600u64}:${(s / 60u64) % 60u64}:${s % 60u64}"
+}
+
+/// Aligns everything heard so far to the book text and returns the sync map.
+priv fn build_map(p: Pieces, bw: BookWords, total: u64) -> redwell.sync.SyncMap {
+    let asr_norm = Vec.new<str>()
+    let asr_s = Vec.new<i64>()
+    let asr_e = Vec.new<i64>()
+    let w = 0u64
+    while w < p.to.len() {
+        let words = redwell.sync.heard_words(p.text[w])
+        let at = redwell.sync.time_words(words, p.runs[w])
+        let i = 0u64
+        while i < at.len() {
+            asr_norm.push(words[i].norm.clone())
+            asr_s.push(at[i].from.to_i64())
+            asr_e.push(at[i].to.to_i64())
+            i = i + 1u64
+        }
+        w = w + 1u64
+    }
+    let n = bw.norm.len()
+    let link = redwell.sync.align_words(asr_norm, bw.norm)
+    let t0 = Vec.filled<i64>(n, -1i64)
+    let t1 = Vec.filled<i64>(n, -1i64)
+    let k = 0u64
+    while k < link.len() {
+        if link[k] >= 0i64 {
+            t0[link[k].to_u64()] = asr_s[k]
+            t1[link[k].to_u64()] = asr_e[k]
+        }
+        k = k + 1u64
+    }
+    // Interpolate between two timed neighbours, unless the stretch is implausibly dense (text
+    // that was never spoken, e.g. a footnote).
+    let j = 0u64
+    while j < n {
+        if t0[j] < 0i64 {
+            let run_start = j
+            while j < n && t0[j] < 0i64 { j = j + 1u64 }
+            let run_end = j
+            if run_start > 0u64 && run_end < n && t0[run_start - 1u64] >= 0i64 {
+                let from = t1[run_start - 1u64]
+                let to = t0[run_end]
+                let words = run_end - run_start
+                let span = if to > from { (to - from).to_u64() } else { 0u64 }
+                if span >= words * 90u64 || words <= 2u64 {
+                    let chars = 0u64
+                    let q = run_start
+                    while q < run_end { chars = chars + bw.norm[q].len() + 1u64; q = q + 1u64 }
+                    let acc = 0u64
+                    q = run_start
+                    while q < run_end {
+                        t0[q] = from + (span * acc / chars).to_i64()
+                        acc = acc + bw.norm[q].len() + 1u64
+                        t1[q] = from + (span * acc / chars).to_i64()
+                        q = q + 1u64
+                    }
+                }
+            }
+        } else {
+            j = j + 1u64
+        }
+    }
+    let m = redwell.sync.SyncMap.new()
+    m.upto_ms = p.reached()
+    m.total_ms = total
+    j = 0u64
+    while j < n {
+        if t0[j] >= 0i64 { m.push(bw.sec[j], bw.blk[j], bw.bs[j], bw.be[j], t0[j], t1[j]) }
+        j = j + 1u64
+    }
+    m
+}
+
+/// Exit code when Hex itself does not work, so trying other books is pointless.
+const HEX_FAILED: u8 = 3u8
+
+/// Place of a book in the queue: the first line of the order that is its author, or that its title
+/// starts with. Books on no line come last.
+priv fn rank(order: Vec<str>, item: redwell.library.Item) -> u64 {
+    let author = item.author.lower()
+    let title = item.title.lower()
+    let i = 0u64
+    while i < order.len() {
+        if author == order[i] || title.starts_with(order[i]) { return i }
+        i = i + 1u64
+    }
+    order.len()
+}
+
+/// Syncs every book that has both audio and text, in the order of `sync-order.txt`. Several of
+/// these can run at once: each takes the first book nobody else is working on. The library is read
+/// again before each book, so new books and a changed order count straight away.
+pub fn run_library() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let tried = Vec.new<str>()
+    loop {
+        if paused() { return 0u8 }
+        let order = redwell.library.sync_order()
+        let items = redwell.library.scan(redwell.library.load_folders())
+        let pick: Option<u64> = .None
+        let best = 0u64
+        let i = 0u64
+        while i < items.len() {
+            if !items[i].audio.is_empty() && !items[i].text.is_empty() && !tried.contains(items[i].key) {
+                let r = rank(order, items[i])
+                if pick is .None || r < best { pick = .Some(i); best = r }
+            }
+            i = i + 1u64
+        }
+        let .Some(p) = pick else { return 0u8 }
+        tried.push(items[p].key.clone())
+        if run(items[p].key, items[p].audio, items[p].text, 0u64) == HEX_FAILED { return HEX_FAILED }
+    }
+}
+
+/// Runs (or resumes) the job. `minutes` limits it to the start of the book; 0 means all of it.
+pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let f = files(key)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(f.lock) ?? ".")?
+        let lock = std.sys.Fs.open(f.lock, .ReadWriteCreate)?
+        let held = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? }
+        let code = match held {
+            .Ok(_) => { std.sys.Fs.remove(f.problem) ?? (); run_locked(f, m4b, epub_path, minutes) }
+            .Err(_) => {
+                std.sys.Stdio.eprintln("redwell-sync: already running for this book")
+                0u8
+            }
+        }
+        std.sys.Fs.close(move lock)?
+        code
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("redwell-sync: cannot write ${f.lock}")
+            1u8
+        }
+    }
+}
+
+priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    try {
+        sync_inner(f, m4b, epub_path, minutes)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("redwell-sync: failed (could not read or write the book files)")
+            1u8
+        }
+    }
+}
+
+priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
+    let book = redwell.core.Audiobook.open(m4b)?
+    let epub = redwell.epub.Epub.open(epub_path)?
+    let bw = book_words(epub)
+    let total = book.duration_ms
+    let limit = if minutes > 0u64 && minutes * 60000u64 < total { minutes * 60000u64 } else { total }
+    let heard = load_pieces(f.heard)
+    let t = heard.reached()
+    if t >= limit && (std.sys.Fs.exists(f.map) ?? false) { return 0u8 }
+    // An older map that reaches further stays until this one has caught up with it.
+    let older = redwell.sync.SyncMap.parse(std.sys.Fs.read_text(f.map) ?? "").upto_ms
+    if t > 0u64 { std.sys.Stdio.eprintln("resuming at ${hms(t)} (${heard.to.len()} pieces cached)") }
+    std.sys.Stdio.eprintln("${book.title}: syncing ${hms(t)} .. ${hms(limit)}")
+
+    let since_map = 0u64
+    let dir = std.path.parent(f.piece) ?? "."
+    while t < limit {
+        if minutes == 0u64 && paused() { break }
+        let reach = if t + 24000u64 < limit { t + 24000u64 } else { limit }
+        let pcm = book.decode_range(t, reach)?
+        let loud = redwell.core.loudness_of_pcm(pcm, book.rate, book.channels, FRAME_MS.to_u32())
+        let runs = redwell.sync.speech_runs(loud, FRAME_MS)
+        let cut = if reach < limit { window_end(loud, runs, reach - t) } else { reach - t }
+        let kept = Vec.new<redwell.sync.Speech>()
+        for r in runs {
+            if r.from + 60u64 < cut { kept.push(redwell.sync.Speech { from: r.from, to: std.num.min(r.to, cut) }) }
+        }
+        let ends = redwell.sync.cut_pieces(kept, PIECE_MS)
+        let jobs = Vec.new<Job>()
+        let first = 0u64
+        for end in ends {
+            let path = "${f.piece}-${jobs.len()}.wav"
+            let sound = with_margin(pcm, kept[first].from, kept[end - 1u64].to, book.rate, book.channels)
+            std.sys.Fs.write(path, redwell.core.wav_s16_from_f32(sound, book.rate, book.channels))?
+            jobs.push(Job { path, dir: dir.clone(), at: jobs.len() })
+            first = end
+        }
+        let texts = std.tasks.par_map(jobs, { j => transcribe_in_turn(j.path, j.dir, j.at) ?? .None })
+        for j in jobs { std.sys.Fs.remove(j.path) ?? () }
+        // Nothing of this window is saved if any piece failed: the next run picks up from here.
+        for x in texts {
+            if x is .None {
+                save_pieces(f.heard, heard)?
+                let _ = redwell.library.write_file(f.problem, "Hex could not transcribe this book, so linking has stopped.\n")
+                return HEX_FAILED
+            }
+        }
+        first = 0u64
+        let i = 0u64
+        while i < ends.len() {
+            let own = Vec.new<redwell.sync.Speech>()
+            while first < ends[i] {
+                own.push(redwell.sync.Speech { from: t + kept[first].from, to: t + kept[first].to })
+                first = first + 1u64
+            }
+            // The last piece reaches to the end of the window.
+            heard.to.push(if i + 1u64 == ends.len() { t + cut } else { t + kept[first - 1u64].to })
+            heard.runs.push(move own)
+            heard.text.push(match texts[i] { .Some(x) => x.clone(), .None => "" })
+            i = i + 1u64
+        }
+        if ends.len() == 0u64 {
+            heard.to.push(t + cut)
+            heard.runs.push(Vec.new<redwell.sync.Speech>())
+            heard.text.push("")
+        }
+        t = t + cut
+        since_map = since_map + 1u64
+        std.sys.Stdio.eprintln("${hms(t)} / ${hms(limit)}")
+        // Aligning takes longer the more has been heard, so it also happens less often.
+        if since_map >= 10u64 && since_map * 20000u64 >= t / 20u64 {
+            save_pieces(f.heard, heard)?
+            if t > older { std.sys.Fs.write(f.map, build_map(heard, bw, total).to_json())? }
+            since_map = 0u64
+        }
+    }
+    save_pieces(f.heard, heard)?
+    if t < limit && t <= older { return 0u8 }
+    let m = build_map(heard, bw, total)
+    std.sys.Fs.write(f.map, m.to_json())?
+    std.sys.Stdio.eprintln("done: ${m.len()} book words timed -> ${f.map}")
+    0u8
+}
+
+/// One piece waiting to be transcribed.
+priv struct Job {
+    path: str
+    dir: str
+    at: u64
+}
+
+/// Where to end a window of `long` ms: in the widest pause of its last part, or, when the narrator
+/// does not pause there, at its quietest moment.
+priv fn window_end(loud: [u16], runs: [redwell.sync.Speech], long: u64) -> u64 {
+    let cut = 0u64
+    let widest = 0u64
+    let i = 0u64
+    while i < runs.len() {
+        let next = if i + 1u64 < runs.len() { runs[i + 1u64].from } else { long }
+        // The last run can end a moment past the window.
+        let gap = if next > runs[i].to { next - runs[i].to } else { 0u64 }
+        if runs[i].to >= 14000u64 && gap > widest { cut = runs[i].to + gap / 2u64; widest = gap }
+        i = i + 1u64
+    }
+    if cut > 0u64 { return cut }
+    let best = 16000u64 / FRAME_MS
+    i = best
+    while i < loud.len() {
+        if loud[i] < loud[best] { best = i }
+        i = i + 1u64
+    }
+    std.num.min(best * FRAME_MS, long)
+}
+
+/// The sound from `from` to `to` ms with a little of what is around it, and silence at both ends:
+/// Hex drops words that touch the edge of a recording.
+priv fn with_margin(pcm: Vec<u8>, from: u64, to: u64, rate: u32, channels: u32) -> Vec<u8> {
+    let frame = channels.to_u64() * 4u64
+    let a = (if from > 100u64 { from - 100u64 } else { 0u64 }) * rate.to_u64() / 1000u64 * frame
+    let b = std.num.min((to + 100u64) * rate.to_u64() / 1000u64 * frame, pcm.len())
+    let still = Vec.filled<u8>(150u64 * rate.to_u64() / 1000u64 * frame, 0u8)
+    let out = Vec.new<u8>()
+    out.push_bytes(still)
+    out.push_bytes(pcm[a..b])
+    out.push_bytes(still)
+    out
+}

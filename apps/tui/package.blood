@@ -1,0 +1,21 @@
+/// Red Well terminal app: a view over the shared session.
+Package {
+    name: "redwell-tui"
+    version: "0.1.0"
+    src: "."
+    entry: "redwell.tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "redwell.audio", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "redwell.layout" }
+        Dep { name: "redwell.text" }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.session", caps: [.Fs, .Env, .Process], allow_ffi: true }
+        Dep { name: "redwell.settings", caps: [.Fs, .Env] }
+        Dep { name: "redwell.theme", caps: [.Fs, .Env] }
+    ]
+}

@@ -1,0 +1,10 @@
+/// Red Well layout: breaks a section into pages of placed words. Units are whatever `measure`
+/// returns, so the desktop app (points) and the terminal app (cells) share it. Pure Blood, no I/O.
+Package {
+    name: "redwell.layout"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "redwell.text" }
+    ]
+}

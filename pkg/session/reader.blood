@@ -1,0 +1,260 @@
+/// The open page. Keeps the current section's pages for the current page size and moves between
+/// them. A "view" shows `step` pages side by side (1, or 2 for a spread).
+namespace redwell.session
+
+pub struct Reader {
+    pub sec: u64
+    pub pages: Vec<redwell.layout.Page>
+    /// First page of the view; a multiple of `step`.
+    pub page: u64
+    pub step: u64
+    /// Which link on the pages showing the keyboard is on.
+    pub link: Option<u64> = .None
+    spec: redwell.layout.Spec
+    ready: bool
+}
+
+pub fn Reader.new() -> Reader {
+    Reader {
+        sec: 0u64, pages: Vec.new<redwell.layout.Page>(), page: 0u64, step: 1u64, ready: false
+        spec: redwell.layout.Spec { width: 0.0, height: 0.0, line_h: 1.0, indent: 0.0, para_gap: 0.0, heading_line_h: 1.0, heading_gap: 0.0, space: 1.0 }
+    }
+}
+
+priv fn section_len(s: Session) -> u64 { if s.has_text() { s.text[0].sections.len() } else { 0u64 } }
+
+priv fn load(mut r: Reader, s: Session, sec: u64, measure: |view str, u8| -> f32) {
+    r.pages = redwell.layout.paginate(s.text[0].sections[sec], r.spec, measure)
+    r.sec = sec
+    r.link = .None
+    r.ready = true
+}
+
+/// Shows the page holding the session's place, re-flowing only when the section or page size
+/// changed. True when a different page is now showing.
+pub fn Reader.fit(mut r: Reader, s: Session, spec: redwell.layout.Spec, step: u64, measure: |view str, u8| -> f32) -> bool {
+    if section_len(s) == 0u64 { return false }
+    let was_sec = r.sec
+    let was_page = r.page
+    let first = !r.ready
+    let sec = s.place.sec.to_u64()
+    if first || r.sec != sec || r.spec != spec || r.step != step {
+        r.spec = spec
+        r.step = step
+        load(mut r, s, sec, measure)
+    }
+    let p = redwell.layout.page_of(r.pages, s.place.blk, s.place.off)
+    r.page = p - p % step
+    if r.page != was_page { r.link = .None }
+    !first && (r.sec != was_sec || r.page != was_page)
+}
+
+/// Lays the section out again at the next `fit`: for changes `Spec` cannot show, like a new font.
+pub fn Reader.refit(mut r: Reader) { r.ready = false }
+
+/// First text position shown on page `p`.
+priv fn page_place(r: Reader, p: u64) -> Place {
+    if p < r.pages.len() && r.pages[p].words.len() > 0u64 {
+        let w = r.pages[p].words[0]
+        return Place { sec: r.sec.to_u32(), blk: w.blk, off: w.bs }
+    }
+    Place { sec: r.sec.to_u32() }
+}
+
+/// Turns the page by hand (`dir` 1 or -1), crossing into the next or previous section. Stops the
+/// page from following the voice until playback is started again or the reader returns to it.
+/// False at either end of the book.
+pub fn Reader.turn(mut r: Reader, mut s: Session, dir: i64, measure: |view str, u8| -> f32) -> bool {
+    if !r.ready { return false }
+    if dir > 0i64 {
+        if r.page + r.step < r.pages.len() {
+            r.page = r.page + r.step
+        } else {
+            let n = r.sec + 1u64
+            while n < section_len(s) && s.text[0].sections[n].blocks.len() == 0u64 { n = n + 1u64 }
+            if n >= section_len(s) { return false }
+            load(mut r, s, n, measure)
+            r.page = 0u64
+        }
+    } else {
+        if r.page >= r.step {
+            r.page = r.page - r.step
+        } else {
+            let n = r.sec
+            loop {
+                if n == 0u64 { return false }
+                n = n - 1u64
+                if s.text[0].sections[n].blocks.len() > 0u64 { break }
+            }
+            load(mut r, s, n, measure)
+            let last = r.pages.len() - 1u64
+            r.page = last - last % r.step
+        }
+    }
+    r.link = .None
+    s.place = page_place(r, r.page)
+    s.follow = false
+    s.note = ""
+    true
+}
+
+/// A link on the pages showing.
+pub struct Link {
+    pub blk: u32
+    pub bs: u32
+    pub be: u32
+    pub href: str
+}
+
+/// Every link on the pages showing, in reading order.
+pub fn Reader.links(r: Reader, s: Session) -> Vec<Link> {
+    let out = Vec.new<Link>()
+    if !r.ready { return out }
+    let blocks = s.text[0].sections[r.sec].blocks
+    let p = r.page
+    while p < r.pages.len() && p < r.page + r.step {
+        for w in r.pages[p].words {
+            if !w.picture && !redwell.text.has(w.look, redwell.text.LINK) { continue }
+            let href = blocks[w.blk.to_u64()].link_at(w.bs)
+            if href.is_empty() { continue }
+            let k = out.len()
+            // The words of one link together.
+            if k > 0u64 && !w.picture && out[k - 1u64].blk == w.blk && out[k - 1u64].href == href && out[k - 1u64].be + 1u32 >= w.bs { out[k - 1u64].be = w.be }
+            else { out.push(Link { blk: w.blk, bs: w.bs, be: w.be, href }) }
+        }
+        p = p + 1u64
+    }
+    out
+}
+
+/// Moves the keyboard to the next link (`dir` 1) or the one before (-1), around the ends.
+pub fn Reader.step_link(mut r: Reader, mut s: Session, dir: i64) {
+    let n = r.links(s).len()
+    if n == 0u64 { s.note = "No links on this page."; return }
+    r.link = .Some(match r.link {
+        .None => if dir > 0i64 { 0u64 } else { n - 1u64 }
+        .Some(k) => if dir > 0i64 { (k + 1u64) % n } else { (k + n - 1u64) % n }
+    })
+    s.note = ""
+}
+
+/// The link the keyboard is on.
+pub fn Reader.chosen(r: Reader, s: Session) -> Option<Link> {
+    let .Some(k) = r.link else { return .None }
+    let all = r.links(s)
+    if k < all.len() { .Some(all[k].clone()) } else { .None }
+}
+
+/// How the pages now showing relate to the narration.
+@derive(Copy, Eq)
+pub enum Narration {
+    /// No link between text and voice here: no audio, or the sync has not come this far.
+    Unknown
+    /// Some of it is read aloud, from this timed word on.
+    Here { word: u64 }
+    /// None of it is read aloud (a title page, say); the voice next picks up at this timed word.
+    Later { word: u64 }
+    /// The narration ended before this page.
+    Over
+}
+
+pub fn Reader.narration(r: Reader, s: Session) -> Narration {
+    if !s.has_audio() || !s.has_text() || s.map.len() == 0u64 || !r.ready { return .Unknown }
+    let from = page_place(r, r.page)
+    let .Some(i) = s.map.find(from.sec, from.blk, from.off) else {
+        return if s.needs_sync() { .Unknown } else { .Over }
+    }
+    if s.map.sec[i] == from.sec {
+        // The last word showing decides whether the timed word is on these pages.
+        let p = r.page + r.step
+        while p > r.page {
+            p = p - 1u64
+            if p >= r.pages.len() || r.pages[p].words.len() == 0u64 { continue }
+            let w = r.pages[p].words[r.pages[p].words.len() - 1u64]
+            if s.map.blk[i] < w.blk || (s.map.blk[i] == w.blk && s.map.bs[i] < w.be) { return .Here { word: i } }
+            break
+        }
+    }
+    .Later { word: i }
+}
+
+/// Starts the voice at the top of the page now showing, or, when the narrator does not read this
+/// page, at the next words that are read; the page then follows.
+pub fn Reader.listen_here(r: Reader, mut s: Session) needs { redwell.audio.AudioSink } {
+    match r.narration(s) {
+        .Here { word } | .Later { word } => { s.listen_at(word) }
+        .Over => { s.note = "The narration ends before this page." }
+        .Unknown => { if s.has_audio() { s.note = "This part is not linked to the voice yet." } }
+    }
+}
+
+/// One line of the table of contents: a section of the text, or a chapter when there is no text.
+pub struct Entry {
+    pub ix: u64
+    pub title: str
+}
+
+pub fn Session.contents(s: Session) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    let i = 0u64
+    if s.has_text() {
+        for sec in s.text[0].sections {
+            if !sec.title.is_empty() { out.push(Entry { ix: i, title: sec.title.clone() }) }
+            i = i + 1u64
+        }
+    } else if s.has_audio() {
+        for c in s.audio[0].chapters {
+            out.push(Entry { ix: i, title: c.title.clone() })
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// Which line of `entries` holds the current place.
+pub fn Session.contents_here(s: Session, entries: Vec<Entry>) -> u64 needs { redwell.audio.AudioSink } {
+    let now = if s.has_text() { s.place.sec.to_u64() } else { s.chapter(s.position_ms()) }
+    let hit = 0u64
+    let i = 0u64
+    for e in entries {
+        if e.ix <= now { hit = i }
+        i = i + 1u64
+    }
+    hit
+}
+
+/// Goes to a line of the table of contents.
+pub fn Session.open_entry(mut s: Session, e: Entry) needs { redwell.audio.AudioSink } {
+    if s.has_text() { s.go_to_section(e.ix) }
+    else if s.has_audio() && e.ix < s.audio[0].chapters.len() { s.seek_ms(s.audio[0].chapters[e.ix].start_ms) }
+}
+
+/// Goes to a section (table of contents).
+pub fn Session.go_to_section(mut s: Session, sec: u64) {
+    if sec < section_len(s) {
+        s.place = Place { sec: sec.to_u32() }
+        s.follow = false
+    }
+}
+
+/// Returns to the voice after paging away.
+pub fn Session.return_to_voice(mut s: Session) needs { redwell.audio.AudioSink } {
+    s.follow = true
+    if s.spoken() is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
+}
+
+/// How far through the text the current place is, 0..1 (by block count, cheap and stable).
+pub fn Session.text_fraction(s: Session) -> f32 {
+    if !s.has_text() { return 0.0 }
+    let total = 0u64
+    let before = 0u64
+    let i = 0u64
+    for sec in s.text[0].sections {
+        let n = sec.blocks.len()
+        if i < s.place.sec.to_u64() { before = before + n }
+        else if i == s.place.sec.to_u64() { before = before + s.place.blk.to_u64() }
+        total = total + n
+        i = i + 1u64
+    }
+    if total == 0u64 { 0.0 } else { before.to_f32() / total.to_f32() }
+}

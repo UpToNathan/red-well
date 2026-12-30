@@ -1,0 +1,839 @@
+/// Fast Fourier Transform (FFT / IFFT / RFFT / IRFFT) for arbitrary lengths `N >= 1`.
+///
+/// Scaling contract:
+/// - Forward: `X[k] = sum_{n=0}^{N-1} x[n] * exp(-2*pi*i * k * n / N)` (unnormalized).
+/// - Inverse: `x[n] = (1 / N) * sum_{k=0}^{N-1} X[k] * exp(+2*pi*i * k * n / N)`.
+///
+/// Strategy selection:
+/// - `N == 1`: identity.
+/// - `N = 2^k`: iterative in-place radix-2 Cooley-Tukey.
+/// - `N = 2^a * 3^b * 5^c` (5-smooth): iterative Stockham auto-sort mixed-radix (2, 3, 5).
+/// - All other `N >= 7`: Bluestein chirp-z convolution over a power-of-2 radix-2 FFT of length
+///   `next_pow2(2 * N - 1)`.
+namespace media.dsp
+
+// Radix-3 forward twiddle: W_3 = -0.5 - i * sqrt(3) / 2.
+priv const TR_R3_C: f64 = -0.5
+priv const TR_R3_S: f64 = -0.86602540378443864676372317075294
+
+// Radix-5 forward twiddles: W_5^1 = c1 + i * s1, W_5^2 = c2 + i * s2.
+priv const TR_R5_C1: f64 = 0.30901699437494742410229341718282
+priv const TR_R5_C2: f64 = -0.80901699437494742410229341718282
+priv const TR_R5_S1: f64 = -0.95105651629515357211643933337938
+priv const TR_R5_S2: f64 = -0.58778525229247312916870595463907
+
+// Execution strategy for a compiled `FftPlan`.
+@derive(Copy, Eq, Show)
+priv enum TrFftKind {
+    Trivial
+    Radix2
+    MixedRadix
+    Bluestein
+}
+
+/// Reusable precomputed FFT plan for a fixed transform length `N >= 1`.
+pub struct FftPlan {
+    priv n: u64
+    priv kind: TrFftKind
+    priv radices: Vec<u8>
+    priv twiddles: Vec<Complex>
+    priv stage_tw: Vec<Complex>
+    priv stage_tw_re: Vec<f64>
+    priv stage_tw_im: Vec<f64>
+    priv bitrev: Vec<u32>
+    priv chirp: Vec<Complex>
+    priv kernel_fft: Vec<Complex>
+    priv bluestein_len: u64
+}
+
+/// Returns true when `n` is a positive power of two.
+priv fn tr_is_pow2(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+/// Returns the smallest power of two `>= n`, failing `.LimitExceeded` on overflow.
+priv fn tr_next_pow2(n: u64) -> u64 fails { media.core.Error } {
+    if n <= 1 {
+        return 1
+    }
+    let m: u64 = 1
+    while m < n {
+        if m >= 9_223_372_036_854_775_808u64 {
+            fail .LimitExceeded
+        }
+        m <<= 1
+    }
+    m
+}
+
+/// Computes `(a * b) % m` without `u64` overflow using 128-bit widening multiplication.
+priv fn tr_mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+    let w = std.u64.mul_wide(a % m, b % m)
+    let qr = try { std.u64.div_rem_wide(w, m)? } catch {
+        std.DivByZero | std.Overflow => return 0
+    }
+    qr.1
+}
+
+/// Builds a forward twiddle table `exp(-2*pi*i * k / n)` of length `count`.
+priv fn tr_make_twiddles(n: u64, count: u64) -> Vec<Complex> {
+    let tw = Vec.with_capacity<Complex>(count)
+    let nf = n.to_f64()
+    for k in 0..count {
+        let angle = -TAU * k.to_f64() / nf
+        tw.push(Complex.from_polar(1.0, angle))
+    }
+    tw
+}
+
+/// Builds flat per-stage sequential twiddles (`stage_tw[half + k] = exp(-2*pi*i * k / (2 * half))`)
+/// of length `n` for a power-of-2 radix-2 FFT.
+priv fn tr_make_stage_twiddles(n: u64, twiddles: [Complex]) -> Vec<Complex> {
+    let st = Vec.filled<Complex>(n, Complex.one())
+    let half: u64 = 1
+    while half < n {
+        let step = n / (half << 1)
+        for k in 0..half {
+            st[half + k] = twiddles[k * step]
+        }
+        half <<= 1
+    }
+    st
+}
+
+/// Builds split real/imaginary per-stage sequential twiddles from `stage_tw` for SIMD radix-2/4.
+priv fn tr_split_stage_twiddles(stage_tw: [Complex]) -> (Vec<f64>, Vec<f64>) {
+    let n = stage_tw.len()
+    let re = Vec.with_capacity<f64>(n)
+    let im = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        re.push(stage_tw[i].re)
+        im.push(stage_tw[i].im)
+    }
+    (move re, move im)
+}
+
+/// Builds flat `(i, j)` bit-reversal swap pairs with `i < j < n` for a power-of-2 FFT.
+priv fn tr_make_bitrev_pairs(n: u64) -> Vec<u32> {
+    let pairs: Vec<u32> = []
+    if n <= 2 || n > std.u32.MAX.to_u64() {
+        return pairs
+    }
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            pairs.push(i.to_u32())
+            pairs.push(j.to_u32())
+        }
+    }
+    pairs
+}
+
+/// Maximum complex length handled with stack scratch in `tr_plan_forward_into` and `MdctPlan`
+/// (covers AAC 64/512, Opus CELT 60/120/240/480, AC-3 64/128, MP3 3/9).
+priv const TR_STACK_FFT_MAX: u64 = 512
+
+/// Fast iterative in-place forward radix-2 FFT using precomputed bit-reversal pairs, fused
+/// size-2+4 initial pass, and sequential per-stage twiddles.
+// Proof: entry guard confirms `n >= 2`, power-of-two `n`, `stage_tw.len() >= n`, and even `bitrev.len()`.
+// `FftPlan.new` emits bit-reversal pairs strictly `< n`, and each stage checks `start + size <= n`.
+@overflow(wrap)
+priv fn tr_radix2_forward_fast(mut data: [Complex], stage_tw: [Complex], bitrev: [u32]) {
+    let n = data.len()
+    if n <= 1 || (n & (n - 1)) != 0 || stage_tw.len() < n {
+        return
+    }
+    if n > 2 {
+        let blen = bitrev.len()
+        if blen > 0 && (blen & 1) == 0 {
+            let bi: u64 = 0
+            while bi + 1 < blen {
+                let a = bitrev[bi].to_u64()
+                let b = bitrev[bi + 1].to_u64()
+                let tmp = data[a]
+                data[a] = data[b]
+                data[b] = tmp
+                bi += 2
+            }
+        } else if n > std.u32.MAX.to_u64() {
+            let j: u64 = 0
+            for i in 1..n {
+                let bit = n >> 1
+                while (j & bit) != 0 {
+                    j ^= bit
+                    bit >>= 1
+                }
+                j ^= bit
+                if i < j {
+                    let tmp = data[i]
+                    data[i] = data[j]
+                    data[j] = tmp
+                }
+            }
+        }
+    }
+    if n == 2 {
+        let u0 = data[0]
+        let v0 = data[1]
+        data[0] = Complex { re: u0.re + v0.re, im: u0.im + v0.im }
+        data[1] = Complex { re: u0.re - v0.re, im: u0.im - v0.im }
+        return
+    }
+    // Fused size-2 and size-4 pass (uses W_4^1 = -i directly without loading twiddles).
+    let s0: u64 = 0
+    while s0 + 4 <= n {
+        let x0 = data[s0]
+        let x1 = data[s0 + 1]
+        let x2 = data[s0 + 2]
+        let x3 = data[s0 + 3]
+        let a0_r = x0.re + x1.re; let a0_i = x0.im + x1.im
+        let a1_r = x0.re - x1.re; let a1_i = x0.im - x1.im
+        let a2_r = x2.re + x3.re; let a2_i = x2.im + x3.im
+        let a3_r = x2.re - x3.re; let a3_i = x2.im - x3.im
+        // a3 * (-i) = (a3.im, -a3.re)
+        data[s0] = Complex { re: a0_r + a2_r, im: a0_i + a2_i }
+        data[s0 + 2] = Complex { re: a0_r - a2_r, im: a0_i - a2_i }
+        data[s0 + 1] = Complex { re: a1_r + a3_i, im: a1_i - a3_r }
+        data[s0 + 3] = Complex { re: a1_r - a3_i, im: a1_i + a3_r }
+        s0 += 4
+    }
+    // Remaining stages: half = 4, 8, ..., n / 2 (all even >= 4).
+    let half: u64 = 4
+    while half < n {
+        let size = half << 1
+        let tw = stage_tw[half..(half + half)]
+        let start: u64 = 0
+        while start + size <= n {
+            let u0 = data[start]
+            let v0 = data[start + half]
+            data[start] = Complex { re: u0.re + v0.re, im: u0.im + v0.im }
+            data[start + half] = Complex { re: u0.re - v0.re, im: u0.im - v0.im }
+            let w1 = tw[1]
+            let u1 = data[start + 1]
+            let v1 = data[start + 1 + half]
+            let t1_r = v1.re * w1.re - v1.im * w1.im
+            let t1_i = v1.re * w1.im + v1.im * w1.re
+            data[start + 1] = Complex { re: u1.re + t1_r, im: u1.im + t1_i }
+            data[start + 1 + half] = Complex { re: u1.re - t1_r, im: u1.im - t1_i }
+            let k: u64 = 2
+            while k + 2 <= half {
+                let wa = tw[k]
+                let wb = tw[k + 1]
+                let ua = data[start + k]
+                let va = data[start + k + half]
+                let ub = data[start + k + 1]
+                let vb = data[start + k + 1 + half]
+                let ta_r = va.re * wa.re - va.im * wa.im
+                let ta_i = va.re * wa.im + va.im * wa.re
+                let tb_r = vb.re * wb.re - vb.im * wb.im
+                let tb_i = vb.re * wb.im + vb.im * wb.re
+                data[start + k] = Complex { re: ua.re + ta_r, im: ua.im + ta_i }
+                data[start + k + half] = Complex { re: ua.re - ta_r, im: ua.im - ta_i }
+                data[start + k + 1] = Complex { re: ub.re + tb_r, im: ub.im + tb_i }
+                data[start + k + 1 + half] = Complex { re: ub.re - tb_r, im: ub.im - tb_i }
+                k += 2
+            }
+            start += size
+        }
+        half = size
+    }
+}
+
+/// Iterative in-place forward radix-2 Cooley-Tukey FFT on a power-of-2 slice `data`.
+/// `twiddles` must hold `exp(-2*pi*i * k / n)` for `0 <= k < n / 2` (or be empty for `n <= 1`).
+// Proof: `n = data.len()` is a power-of-2 allocation of 16-byte `Complex` elements (`n <= 2^60`),
+// so `half < n`, `start + k + half < n`, `start + size <= n`, and `k * step < n / 2` cannot overflow `u64`.
+@overflow(wrap)
+priv fn tr_radix2_forward(mut data: [Complex], twiddles: [Complex]) {
+    let n = data.len()
+    if n <= 1 || twiddles.len() < (n >> 1) {
+        return
+    }
+    let st = tr_make_stage_twiddles(n, twiddles)
+    let br = tr_make_bitrev_pairs(n)
+    tr_radix2_forward_fast(mut data, st.view_of(), br.view_of())
+}
+
+/// Iterative in-place forward radix-2 Cooley-Tukey FFT computing twiddles on the fly (zero alloc).
+priv fn tr_radix2_forward_notw(mut data: [Complex]) {
+    let n = data.len()
+    if n <= 1 {
+        return
+    }
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+    let size: u64 = 2
+    while size <= n {
+        let half = size >> 1
+        let size_f = size.to_f64()
+        for k in 0..half {
+            let w = if k == 0 {
+                Complex.one()
+            } else {
+                Complex.from_polar(1.0, -TAU * k.to_f64() / size_f)
+            }
+            let start = k
+            while start < n {
+                let u = data[start]
+                let v = data[start + half]
+                let t = if k == 0 { v } else { Complex.mul(v, w) }
+                data[start] = Complex.add(u, t)
+                data[start + half] = Complex.sub(u, t)
+                start += size
+            }
+        }
+        size <<= 1
+    }
+}
+
+/// One Stockham mixed-radix stage from `src[0..n]` into `dst[0..n]` with `k == 0` hoisted out
+/// of the inner loop and inline scalar `Complex` arithmetic.
+// Proof: entry guard checks `n > 0`, `src.len() >= n`, `dst.len() >= n`, `twiddles.len() >= n`,
+// `m > 0`, `q > 0`, and `m * r * q == n`, so all indexed offsets stay strictly in `[0, n)`.
+@overflow(wrap)
+priv fn tr_stockham_stage(src_all: [Complex], mut dst_all: [Complex], n: u64, r: u64, m: u64, tw_all: [Complex]) {
+    if n == 0 || m == 0 || r == 0 || src_all.len() < n || dst_all.len() < n || tw_all.len() < n {
+        return
+    }
+    let rq = n / m
+    let q = rq / r
+    if q == 0 || m * rq != n || r * q != rq {
+        return
+    }
+    let src = src_all[0..n]
+    let tw = tw_all[0..n]
+    if r == 2 {
+        // k == 0 (unit twiddle).
+        let j0: u64 = 0
+        while j0 < q {
+            let a0 = src[j0]
+            let a1 = src[q + j0]
+            dst_all[j0] = Complex { re: a0.re + a1.re, im: a0.im + a1.im }
+            dst_all[m * q + j0] = Complex { re: a0.re - a1.re, im: a0.im - a1.im }
+            j0 += 1
+        }
+        for k in 1..m {
+            let w1 = tw[k * q]
+            let wr = w1.re; let wi = w1.im
+            let sb = k * rq
+            let d0 = k * q
+            let d1 = (k + m) * q
+            for j in 0..q {
+                let a0 = src[sb + j]
+                let a1 = src[sb + q + j]
+                let tr = a1.re * wr - a1.im * wi
+                let ti = a1.re * wi + a1.im * wr
+                dst_all[d0 + j] = Complex { re: a0.re + tr, im: a0.im + ti }
+                dst_all[d1 + j] = Complex { re: a0.re - tr, im: a0.im - ti }
+            }
+        }
+    } else if r == 3 {
+        let q2 = q << 1
+        let d1_0 = m * q
+        let d2_0 = d1_0 << 1
+        for j in 0..q {
+            let a0 = src[j]; let t1 = src[q + j]; let t2 = src[q2 + j]
+            let sr = t1.re + t2.re; let si = t1.im + t2.im
+            let dr = t1.re - t2.re; let di = t1.im - t2.im
+            let m1r = a0.re + sr * TR_R3_C; let m1i = a0.im + si * TR_R3_C
+            let m2r = -TR_R3_S * di; let m2i = TR_R3_S * dr
+            dst_all[j] = Complex { re: a0.re + sr, im: a0.im + si }
+            dst_all[d1_0 + j] = Complex { re: m1r + m2r, im: m1i + m2i }
+            dst_all[d2_0 + j] = Complex { re: m1r - m2r, im: m1i - m2i }
+        }
+        for k in 1..m {
+            let w1 = tw[k * q]; let w2 = tw[2 * k * q]
+            let sb = k * rq
+            let d0 = k * q; let d1 = (k + m) * q; let d2 = (k + 2 * m) * q
+            for j in 0..q {
+                let a0 = src[sb + j]; let a1 = src[sb + q + j]; let a2 = src[sb + q2 + j]
+                let t1r = a1.re * w1.re - a1.im * w1.im; let t1i = a1.re * w1.im + a1.im * w1.re
+                let t2r = a2.re * w2.re - a2.im * w2.im; let t2i = a2.re * w2.im + a2.im * w2.re
+                let sr = t1r + t2r; let si = t1i + t2i
+                let dr = t1r - t2r; let di = t1i - t2i
+                let m1r = a0.re + sr * TR_R3_C; let m1i = a0.im + si * TR_R3_C
+                let m2r = -TR_R3_S * di; let m2i = TR_R3_S * dr
+                dst_all[d0 + j] = Complex { re: a0.re + sr, im: a0.im + si }
+                dst_all[d1 + j] = Complex { re: m1r + m2r, im: m1i + m2i }
+                dst_all[d2 + j] = Complex { re: m1r - m2r, im: m1i - m2i }
+            }
+        }
+    } else {
+        let q2 = q * 2; let q3 = q * 3; let q4 = q * 4
+        let mq = m * q
+        for j in 0..q {
+            let a0 = src[j]; let t1 = src[q + j]; let t2 = src[q2 + j]; let t3 = src[q3 + j]; let t4 = src[q4 + j]
+            let u1r = t1.re + t4.re; let u1i = t1.im + t4.im
+            let u2r = t2.re + t3.re; let u2i = t2.im + t3.im
+            let v1r = t1.re - t4.re; let v1i = t1.im - t4.im
+            let v2r = t2.re - t3.re; let v2i = t2.im - t3.im
+            let r1r = a0.re + TR_R5_C1 * u1r + TR_R5_C2 * u2r
+            let r1i = a0.im + TR_R5_C1 * u1i + TR_R5_C2 * u2i
+            let r2r = a0.re + TR_R5_C2 * u1r + TR_R5_C1 * u2r
+            let r2i = a0.im + TR_R5_C2 * u1i + TR_R5_C1 * u2i
+            let p1r = -(TR_R5_S1 * v1i + TR_R5_S2 * v2i)
+            let p1i = TR_R5_S1 * v1r + TR_R5_S2 * v2r
+            let p2r = -(TR_R5_S2 * v1i - TR_R5_S1 * v2i)
+            let p2i = TR_R5_S2 * v1r - TR_R5_S1 * v2r
+            dst_all[j] = Complex { re: a0.re + u1r + u2r, im: a0.im + u1i + u2i }
+            dst_all[mq + j] = Complex { re: r1r + p1r, im: r1i + p1i }
+            dst_all[2 * mq + j] = Complex { re: r2r + p2r, im: r2i + p2i }
+            dst_all[3 * mq + j] = Complex { re: r2r - p2r, im: r2i - p2i }
+            dst_all[4 * mq + j] = Complex { re: r1r - p1r, im: r1i - p1i }
+        }
+        for k in 1..m {
+            let w1 = tw[k * q]; let w2 = tw[2 * k * q]; let w3 = tw[3 * k * q]; let w4 = tw[4 * k * q]
+            let sb = k * rq
+            let d0 = k * q; let d1 = d0 + mq; let d2 = d1 + mq; let d3 = d2 + mq; let d4 = d3 + mq
+            for j in 0..q {
+                let a0 = src[sb + j]; let a1 = src[sb + q + j]; let a2 = src[sb + q2 + j]
+                let a3 = src[sb + q3 + j]; let a4 = src[sb + q4 + j]
+                let t1r = a1.re * w1.re - a1.im * w1.im; let t1i = a1.re * w1.im + a1.im * w1.re
+                let t2r = a2.re * w2.re - a2.im * w2.im; let t2i = a2.re * w2.im + a2.im * w2.re
+                let t3r = a3.re * w3.re - a3.im * w3.im; let t3i = a3.re * w3.im + a3.im * w3.re
+                let t4r = a4.re * w4.re - a4.im * w4.im; let t4i = a4.re * w4.im + a4.im * w4.re
+                let u1r = t1r + t4r; let u1i = t1i + t4i
+                let u2r = t2r + t3r; let u2i = t2i + t3i
+                let v1r = t1r - t4r; let v1i = t1i - t4i
+                let v2r = t2r - t3r; let v2i = t2i - t3i
+                let r1r = a0.re + TR_R5_C1 * u1r + TR_R5_C2 * u2r
+                let r1i = a0.im + TR_R5_C1 * u1i + TR_R5_C2 * u2i
+                let r2r = a0.re + TR_R5_C2 * u1r + TR_R5_C1 * u2r
+                let r2i = a0.im + TR_R5_C2 * u1i + TR_R5_C1 * u2i
+                let p1r = -(TR_R5_S1 * v1i + TR_R5_S2 * v2i)
+                let p1i = TR_R5_S1 * v1r + TR_R5_S2 * v2r
+                let p2r = -(TR_R5_S2 * v1i - TR_R5_S1 * v2i)
+                let p2i = TR_R5_S2 * v1r - TR_R5_S1 * v2r
+                dst_all[d0 + j] = Complex { re: a0.re + u1r + u2r, im: a0.im + u1i + u2i }
+                dst_all[d1 + j] = Complex { re: r1r + p1r, im: r1i + p1i }
+                dst_all[d2 + j] = Complex { re: r2r + p2r, im: r2i + p2i }
+                dst_all[d3 + j] = Complex { re: r2r - p2r, im: r2i - p2i }
+                dst_all[d4 + j] = Complex { re: r1r - p1r, im: r1i - p1i }
+            }
+        }
+    }
+}
+
+/// Runs Stockham mixed-radix FFT ping-ponging between `a[0..n]` (holding input) and `b[0..n]`.
+/// Returns `true` when the final result resides in `a`, `false` when it resides in `b`.
+priv fn tr_stockham_pingpong(mut a: [Complex], mut b: [Complex], n: u64, radices: [u8], twiddles: [Complex]) -> bool {
+    let m: u64 = 1
+    let in_a = true
+    for r_u8 in radices {
+        let r = r_u8.to_u64()
+        if in_a {
+            tr_stockham_stage(a, mut b, n, r, m, twiddles)
+        } else {
+            tr_stockham_stage(b, mut a, n, r, m, twiddles)
+        }
+        m *= r
+        in_a = !in_a
+    }
+    in_a
+}
+
+/// Executes a precomputed forward (unnormalized) DFT in place on `inout[0..plan.n]`, avoiding
+/// heap allocation for `.Radix2` and for `.MixedRadix` with `plan.n <= TR_STACK_FFT_MAX`.
+priv fn tr_plan_forward_inplace(plan: FftPlan, mut inout: [Complex]) {
+    let n = plan.n
+    if n <= 1 || inout.len() < n {
+        return
+    }
+    match plan.kind {
+        .Trivial => {}
+        .Radix2 => {
+            if n >= 8 {
+                tr_radix2_aos_f64x4_simd(
+                    mut inout[0..n],
+                    plan.stage_tw_re.view_of(),
+                    plan.stage_tw_im.view_of(),
+                    plan.bitrev.view_of(),
+                )
+            } else {
+                tr_radix2_forward_fast(mut inout[0..n], plan.stage_tw.view_of(), plan.bitrev.view_of())
+            }
+        }
+        .MixedRadix => {
+            if n <= TR_STACK_FFT_MAX {
+                let scratch: [Complex; 512] = [Complex.zero(); 512]
+                let in_a = tr_stockham_pingpong(mut inout, mut scratch, n, plan.radices.view_of(), plan.twiddles.view_of())
+                if !in_a {
+                    for i in 0..n {
+                        inout[i] = scratch[i]
+                    }
+                }
+            } else {
+                let scratch = tr_zeros_complex(n)
+                let ss = scratch.view_of_mut()
+                let in_a = tr_stockham_pingpong(mut inout, mut ss, n, plan.radices.view_of(), plan.twiddles.view_of())
+                if !in_a {
+                    for i in 0..n {
+                        inout[i] = scratch[i]
+                    }
+                }
+            }
+        }
+        .Bluestein => {
+            let m = plan.bluestein_len
+            let buf = tr_zeros_complex(m)
+            for i in 0..n {
+                buf[i] = Complex.mul(inout[i], plan.chirp[i])
+            }
+            let bs1 = buf.slice_mut(0, m)
+            tr_radix2_forward_fast(mut bs1, plan.stage_tw.view_of(), plan.bitrev.view_of())
+            for i in 0..m {
+                buf[i] = Complex.conj(Complex.mul(buf[i], plan.kernel_fft[i]))
+            }
+            let bs2 = buf.slice_mut(0, m)
+            tr_radix2_forward_fast(mut bs2, plan.stage_tw.view_of(), plan.bitrev.view_of())
+            let inv_m = 1.0 / m.to_f64()
+            for k in 0..n {
+                let c = Complex.scale(Complex.conj(buf[k]), inv_m)
+                inout[k] = Complex.mul(c, plan.chirp[k])
+            }
+        }
+    }
+}
+
+/// Executes a precomputed forward (unnormalized) DFT on `input`.
+priv fn tr_plan_forward(plan: FftPlan, input: [Complex]) -> Vec<Complex> {
+    let n = plan.n
+    match plan.kind {
+        .Trivial => {
+            let out = Vec.with_capacity<Complex>(1)
+            out.push(input[0])
+            out
+        }
+        .Radix2 => {
+            let out = Vec.with_capacity<Complex>(n)
+            for x in input {
+                out.push(x)
+            }
+            let os = out.slice_mut(0, n)
+            if n >= 8 {
+                tr_radix2_aos_f64x4_simd(
+                    mut os,
+                    plan.stage_tw_re.view_of(),
+                    plan.stage_tw_im.view_of(),
+                    plan.bitrev.view_of(),
+                )
+            } else {
+                tr_radix2_forward_fast(mut os, plan.stage_tw.view_of(), plan.bitrev.view_of())
+            }
+            out
+        }
+        .MixedRadix => {
+            let out = Vec.with_capacity<Complex>(n)
+            for x in input {
+                out.push(x)
+            }
+            let os = out.slice_mut(0, n)
+            tr_plan_forward_inplace(plan, mut os)
+            out
+        }
+        .Bluestein => {
+            let m = plan.bluestein_len
+            let buf = tr_zeros_complex(m)
+            for i in 0..n {
+                buf[i] = Complex.mul(input[i], plan.chirp[i])
+            }
+            let bs1 = buf.slice_mut(0, m)
+            tr_radix2_forward_fast(mut bs1, plan.stage_tw.view_of(), plan.bitrev.view_of())
+            // Multiply by kernel_fft and conjugate for inverse FFT via forward FFT.
+            for i in 0..m {
+                buf[i] = Complex.conj(Complex.mul(buf[i], plan.kernel_fft[i]))
+            }
+            let bs2 = buf.slice_mut(0, m)
+            tr_radix2_forward_fast(mut bs2, plan.stage_tw.view_of(), plan.bitrev.view_of())
+            let inv_m = 1.0 / m.to_f64()
+            let out = Vec.with_capacity<Complex>(n)
+            for k in 0..n {
+                let c = Complex.scale(Complex.conj(buf[k]), inv_m)
+                out.push(Complex.mul(c, plan.chirp[k]))
+            }
+            out
+        }
+    }
+}
+
+/// Creates a reusable FFT plan for `len` complex points, enforcing `limits.max_frame_bytes`
+/// (including any Bluestein power-of-2 padding) before allocating.
+/// Fails with `.InvalidArgument` when `len == 0` and `.LimitExceeded` when `len` exceeds limits.
+pub fn FftPlan.new(len: u64, limits: media.core.Limits) -> FftPlan fails { media.core.Error } {
+    if len == 0 {
+        fail .InvalidArgument
+    }
+    tr_check_elem_limit(len, 16, limits.max_frame_bytes)?
+    if len == 1 {
+        return FftPlan {
+            n: 1
+            kind: .Trivial
+            radices: []
+            twiddles: []
+            stage_tw: []
+            stage_tw_re: []
+            stage_tw_im: []
+            bitrev: []
+            chirp: []
+            kernel_fft: []
+            bluestein_len: 0
+        }
+    }
+    if tr_is_pow2(len) {
+        let tw = tr_make_twiddles(len, len >> 1)
+        let st = tr_make_stage_twiddles(len, tw.view_of())
+        let (st_re, st_im) = tr_split_stage_twiddles(st.view_of())
+        let br = tr_make_bitrev_pairs(len)
+        return FftPlan {
+            n: len
+            kind: .Radix2
+            radices: []
+            twiddles: move tw
+            stage_tw: move st
+            stage_tw_re: move st_re
+            stage_tw_im: move st_im
+            bitrev: move br
+            chirp: []
+            kernel_fft: []
+            bluestein_len: 0
+        }
+    }
+    // Attempt 5-smooth factorization (2, 3, 5) on the stack before any heap allocation.
+    let rem = len
+    let rbuf: [u8; 64] = [0u8; 64]
+    let rcount: u64 = 0
+    while rem % 5 == 0 {
+        rbuf[rcount] = 5
+        rcount += 1
+        rem /= 5
+    }
+    while rem % 3 == 0 {
+        rbuf[rcount] = 3
+        rcount += 1
+        rem /= 3
+    }
+    while rem % 2 == 0 {
+        rbuf[rcount] = 2
+        rcount += 1
+        rem /= 2
+    }
+    if rem == 1 {
+        let radices = Vec.with_capacity<u8>(rcount)
+        for i in 0..rcount {
+            radices.push(rbuf[i])
+        }
+        let tw = tr_make_twiddles(len, len)
+        return FftPlan {
+            n: len
+            kind: .MixedRadix
+            radices: move radices
+            twiddles: move tw
+            stage_tw: []
+            stage_tw_re: []
+            stage_tw_im: []
+            bitrev: []
+            chirp: []
+            kernel_fft: []
+            bluestein_len: 0
+        }
+    }
+    // Bluestein fallback: m = next_pow2(2 * len - 1).
+    let two_n = try { len.checked_mul(2)? } catch {
+        std.Overflow => fail media.core.Error.LimitExceeded
+    }
+    let m = tr_next_pow2(two_n - 1)?
+    tr_check_elem_limit(m, 16, limits.max_frame_bytes)?
+    let tw = tr_make_twiddles(m, m >> 1)
+    let st = tr_make_stage_twiddles(m, tw.view_of())
+    let (st_re, st_im) = tr_split_stage_twiddles(st.view_of())
+    let br = tr_make_bitrev_pairs(m)
+    let chirp = Vec.with_capacity<Complex>(len)
+    let nf = len.to_f64()
+    for i in 0..len {
+        let sq = tr_mul_mod_u64(i, i, two_n)
+        let angle = -PI * sq.to_f64() / nf
+        chirp.push(Complex.from_polar(1.0, angle))
+    }
+    let kernel = tr_zeros_complex(m)
+    kernel[0] = Complex.conj(chirp[0])
+    for i in 1..len {
+        let c = Complex.conj(chirp[i])
+        kernel[i] = c
+        kernel[m - i] = c
+    }
+    let ks = kernel.slice_mut(0, m)
+    tr_radix2_forward_fast(mut ks, st.view_of(), br.view_of())
+    FftPlan {
+        n: len
+        kind: .Bluestein
+        radices: []
+        twiddles: move tw
+        stage_tw: move st
+        stage_tw_re: move st_re
+        stage_tw_im: move st_im
+        bitrev: move br
+        chirp: move chirp
+        kernel_fft: move kernel
+        bluestein_len: m
+    }
+}
+
+/// Returns the transform length of `plan`.
+pub fn FftPlan.len(plan: FftPlan) -> u64 {
+    plan.n
+}
+
+/// Executes `plan` on `input` (`input.len()` must equal `plan.len()`).
+/// Forward is unnormalized; inverse scales by `1 / N`.
+pub fn FftPlan.transform(plan: FftPlan, input: [Complex], dir: Direction) -> Vec<Complex> fails { media.core.Error } {
+    if input.len() != plan.n {
+        fail .InvalidArgument
+    }
+    match dir {
+        .Forward => tr_plan_forward(plan, input)
+        .Inverse => {
+            let n = plan.n
+            let conj_in = Vec.with_capacity<Complex>(n)
+            for x in input {
+                conj_in.push(Complex.conj(x))
+            }
+            let out = tr_plan_forward(plan, conj_in)
+            let inv_n = 1.0 / n.to_f64()
+            for i in 0..n {
+                out[i] = Complex.scale(Complex.conj(out[i]), inv_n)
+            }
+            out
+        }
+    }
+}
+
+/// Executes the forward (unnormalized) FFT on `input`.
+pub fn FftPlan.forward(plan: FftPlan, input: [Complex]) -> Vec<Complex> fails { media.core.Error } {
+    plan.transform(input, .Forward)?
+}
+
+/// Executes the inverse (`1 / N`-scaled) FFT on `input`.
+pub fn FftPlan.inverse(plan: FftPlan, input: [Complex]) -> Vec<Complex> fails { media.core.Error } {
+    plan.transform(input, .Inverse)?
+}
+
+/// Executes the forward (unnormalized) FFT on `input` into caller-provided `out` (`len == plan.len()`),
+/// performing zero heap allocations for power-of-2 and 5-smooth sizes `<= 512`.
+pub fn FftPlan.forward_into(plan: FftPlan, input: [Complex], mut out: [Complex]) fails { media.core.Error } {
+    let n = plan.n
+    if input.len() != n || out.len() < n {
+        fail .InvalidArgument
+    }
+    for i in 0..n {
+        out[i] = input[i]
+    }
+    tr_plan_forward_inplace(plan, mut out[0..n])
+}
+
+/// Executes the inverse (`1 / N`-scaled) FFT on `input` into caller-provided `out` (`len == plan.len()`),
+/// performing zero heap allocations for power-of-2 and 5-smooth sizes `<= 512`.
+pub fn FftPlan.inverse_into(plan: FftPlan, input: [Complex], mut out: [Complex]) fails { media.core.Error } {
+    let n = plan.n
+    if input.len() != n || out.len() < n {
+        fail .InvalidArgument
+    }
+    for i in 0..n {
+        out[i] = Complex.conj(input[i])
+    }
+    tr_plan_forward_inplace(plan, mut out[0..n])
+    let inv_n = 1.0 / n.to_f64()
+    for i in 0..n {
+        let c = out[i]
+        out[i] = Complex { re: c.re * inv_n, im: -c.im * inv_n }
+    }
+}
+
+/// Executes a one-shot FFT or IFFT enforcing explicit `limits`.
+pub fn fft_with_limits(input: [Complex], dir: Direction, limits: media.core.Limits) -> Vec<Complex> fails { media.core.Error } {
+    let plan = FftPlan.new(input.len(), limits)?
+    plan.transform(input, dir)?
+}
+
+/// Computes the forward (unnormalized) FFT of `input` using `media.core.Limits.default()`.
+pub fn fft(input: [Complex]) -> Vec<Complex> fails { media.core.Error } {
+    fft_with_limits(input, .Forward, media.core.Limits.default())?
+}
+
+/// Computes the inverse (`1 / N`-scaled) FFT of `input` using `media.core.Limits.default()`.
+pub fn ifft(input: [Complex]) -> Vec<Complex> fails { media.core.Error } {
+    fft_with_limits(input, .Inverse, media.core.Limits.default())?
+}
+
+/// Computes the forward FFT of a real-valued slice, returning the `N / 2 + 1` non-redundant
+/// Hermitian-symmetric bins `X[0..=N/2]`.
+pub fn rfft_with_limits(input: [f64], limits: media.core.Limits) -> Vec<Complex> fails { media.core.Error } {
+    let n = input.len()
+    let plan = FftPlan.new(n, limits)?
+    let cx = Vec.with_capacity<Complex>(n)
+    for x in input {
+        cx.push(Complex.new(x, 0.0))
+    }
+    let full = plan.forward(cx)?
+    let keep = (n >> 1) + 1
+    full.truncate(keep)
+    full
+}
+
+/// Computes the forward real FFT using `media.core.Limits.default()`, returning `N / 2 + 1` bins.
+pub fn rfft(input: [f64]) -> Vec<Complex> fails { media.core.Error } {
+    rfft_with_limits(input, media.core.Limits.default())?
+}
+
+/// Computes the inverse real FFT of `output_len` samples from its `output_len / 2 + 1`
+/// non-negative-frequency bins, mirroring Hermitian symmetry and scaling by `1 / output_len`.
+pub fn irfft_with_limits(spectrum: [Complex], output_len: u64, limits: media.core.Limits) -> Vec<f64> fails { media.core.Error } {
+    if output_len == 0 {
+        fail .InvalidArgument
+    }
+    let need = (output_len >> 1) + 1
+    if spectrum.len() != need {
+        fail .InvalidArgument
+    }
+    let plan = FftPlan.new(output_len, limits)?
+    let full = tr_zeros_complex(output_len)
+    full[0] = Complex.new(spectrum[0].re, 0.0)
+    for k in 1..need {
+        let bin = spectrum[k]
+        full[k] = bin
+        let mirror = output_len - k
+        if mirror != k {
+            full[mirror] = Complex.conj(bin)
+        } else {
+            full[k] = Complex.new(bin.re, 0.0)
+        }
+    }
+    let time = plan.inverse(full)?
+    let out = Vec.with_capacity<f64>(output_len)
+    for z in time {
+        out.push(z.re)
+    }
+    out
+}
+
+/// Computes the inverse real FFT using `media.core.Limits.default()`.
+pub fn irfft(spectrum: [Complex], output_len: u64) -> Vec<f64> fails { media.core.Error } {
+    irfft_with_limits(spectrum, output_len, media.core.Limits.default())?
+}

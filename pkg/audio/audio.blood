@@ -1,0 +1,59 @@
+/// Audio output for Red Well. Samples are interleaved little-endian float32 PCM.
+namespace redwell.audio
+
+@derive(Copy, Eq, Show)
+pub struct AudioError {
+    /// Backend error code (negative), 0 never appears.
+    pub code: i32
+}
+
+/// A single output stream. The app's `main` provides a layer (`AudioSink.Pulse`); the stream is
+/// opened by `start` and closed when the layer ends. (Only `main` may provide FFI-backed layers.)
+pub service AudioSink {
+    /// Opens the output stream in this format, closing any earlier one (the clock restarts at 0).
+    /// `fails` if there is no audio server.
+    fn start(rate: u32, channels: u32) fails { AudioError }
+    /// Queues PCM, blocking while the buffer is full. Returns the bytes accepted.
+    fn write(bytes: [u8]) -> u64
+    fn set_paused(paused: bool)
+    /// Drops queued audio that is not yet audible (seek). Synchronous.
+    fn flush()
+    /// Blocks until everything written has been played.
+    fn drain()
+    /// Frames audibly played so far: the highlight clock.
+    fn frames_played() -> u64
+    /// Bytes queued but not yet handed to the audio server (write only while this is small to avoid blocking).
+    fn queued_bytes() -> u64
+}
+
+/// Native calls implemented in `linux/audio_pulse.c`.
+extern service PulseSys {
+    fn open(rate: u32, channels: u32, latency_ms: u32) -> i32 = "redwell_audio_open"
+    fn write(bytes: [u8]) -> u64 = "redwell_audio_write"
+    fn set_paused(paused: u32) = "redwell_audio_set_paused"
+    fn flush() = "redwell_audio_flush"
+    fn drain() = "redwell_audio_drain"
+    fn frames_played() -> u64 = "redwell_audio_frames_played"
+    fn queued_bytes() -> u64 = "redwell_audio_queued_bytes"
+    fn close() = "redwell_audio_close"
+}
+
+priv fn open_checked(rate: u32, channels: u32, latency_ms: u32) needs { PulseSys } fails { AudioError } {
+    let rc: i32 = PulseSys.open(rate, channels, latency_ms)
+    if rc != 0 { fail AudioError { code: rc } }
+}
+
+priv fn close_stream() needs { PulseSys } {
+    PulseSys.close()
+}
+
+pub layer AudioSink.Pulse(latency_ms: u32): AudioSink needs { PulseSys } {
+    defer close_stream()
+    fn start(rate: u32, channels: u32) fails { AudioError } { open_checked(rate, channels, latency_ms)? }
+    fn write(bytes: [u8]) -> u64 { PulseSys.write(bytes) }
+    fn set_paused(paused: bool) { PulseSys.set_paused(if paused { 1u32 } else { 0u32 }) }
+    fn flush() { PulseSys.flush() }
+    fn drain() { PulseSys.drain() }
+    fn frames_played() -> u64 { PulseSys.frames_played() }
+    fn queued_bytes() -> u64 { PulseSys.queued_bytes() }
+}

@@ -1,0 +1,9 @@
+.blood/
+build/
+.devenv*
+.direnv
+*.exe
+*.o
+*.sync.json
+target/
+/redwell

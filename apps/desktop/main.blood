@@ -1,0 +1,380 @@
+/// `redwell [folder or file ...]`: the desktop app. A folder is added to the library; a
+/// book is opened.
+/// `redwell --shot out.png WxH [step ...]` draws off-screen instead (steps: open=TITLE, next,
+/// `record=DIR` saves every later moment as 60 numbered frames a second, `WxH@2` at double size,
+/// `voice=MS` shows the narration running from there. More steps: next,
+/// prev, half, section=N, link, goback, play=SECONDS, autoturn, contents, seek=MS, settings), for checking the look without a display.
+namespace redwell.desktop
+
+priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.Size { w: s.w, h: s.h }, min: .Some(ui.Size { w: 360.0, h: 360.0 }) }
+    let theme = if s.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    sh.window_with(ui.app.MAIN, "Red Well", ui.app.WindowSpec { kind, theme, capacity: 2048u64 })
+    sh.on_quit(.Quit)
+    if s.film_ns > 0u64 { return }
+    sh.every("tick", std.time.millis(if s.book.len() > 0u64 { 30i64 } else { 500i64 }), .Tick)
+    if s.turning.len() > 0u64 || moving(s) { sh.every("frame", std.time.millis(8i64), .Frame) }
+    if s.next_cover < s.items.len() { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+}
+
+/// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
+/// covers. Runs after every pass, so `update` and `draw` stay simple.
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.now_ns = if s.film_ns > 0u64 { s.film_ns } else { r.now_ns() }
+    if s.turning.len() == 0u64 && !moving(s) { s.last_ns = s.now_ns }
+    if r.window(ui.app.MAIN) is .Some(info) {
+        if info.w > 1.0 { s.w = info.w; s.h = info.h }
+    }
+    if s.loaded_font != s.settings.font {
+        let family = book_family(s.settings.font, s.families)
+        r.font(FACE_BOOK, family, 0u8)
+        r.font(FACE_BOOK_BOLD, family, 3u8)
+        // A family name only finds upright faces, so the slanted ones are named by file.
+        r.font(FACE_BOOK_ITALIC, slanted(family, "italic"), 0u8)
+        r.font(FACE_BOOK_BOLD_ITALIC, slanted(family, "bold:italic"), 3u8)
+        s.loaded_font = s.settings.font.clone()
+        s.reader.refit()
+    }
+    if s.loaded_ui != s.settings.interface_font {
+        let family = interface_family(s.settings.interface_font)
+        r.font(FACE_UI, family, 0u8)
+        r.font(FACE_UI_MEDIUM, family, 1u8)
+        r.font(FACE_UI_STRONG, family, 2u8)
+        s.loaded_ui = s.settings.interface_font.clone()
+    }
+    if s.book.len() == 0u64 { arrange(mut s) }
+    let changed = false
+    if s.loaded_scale != s.settings.interface_size {
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            let _ = win.set_ui_scale(s.settings.interface_size.to_u64() * 10u64)
+            s.loaded_scale = s.settings.interface_size
+            changed = true
+        }
+    }
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        let reading = s.book.len() > 0u64
+        if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
+        // Covers already loaded before the books changed places.
+        while !reading && s.next_cover < s.order.len() && s.covers[s.order[s.next_cover]].tried { s.next_cover = s.next_cover + 1u64 }
+        // On the shelf, one cover per pass; with a book open, only that book's.
+        if (!reading && s.next_cover < s.order.len()) || (reading && !s.covers[s.open_ix].tried) {
+            let i = if reading { s.open_ix } else { s.order[s.next_cover] }
+            if !reading { s.next_cover = s.next_cover + 1u64 }
+            s.covers[i].tried = true
+            if s.covers[i].image.is_none() && load_thumb(s.items[i]) is .Some(t) {
+                s.covers[i].image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
+                s.covers[i].w = t.w.to_f32()
+                s.covers[i].h = t.h.to_f32()
+                changed = true
+            }
+        }
+        if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
+            for id in s.art.strips { win.release_image(id) }
+            s.art = CoverArt { book: s.open_ix + 1u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }
+            if load_cover(s.items[s.open_ix]) is .Some(t) {
+                let i = 0u64
+                while i < STRIPS {
+                    s.art.strips.push(win.upload_image(strip_pixels(t, i), strip_at(t.w.to_u64(), i + 1u64) - strip_at(t.w.to_u64(), i), t.h.to_u64()))
+                    i = i + 1u64
+                }
+                s.art.ratio = t.h.to_f32() / t.w.to_f32()
+            } else { s.front.clear() }
+            // Loading takes a moment; the animation starts after it, not in the middle.
+            s.last_ns = 0u64
+            changed = true
+        }
+        if s.book.len() > 0u64 && s.book[0].has_text() && s.turning.len() == 0u64 {
+            changed = flow(win, mut s) || changed
+            // Drawings are in the page's colors, so another theme needs them again.
+            let owner = "${s.open_ix} ${s.theme.background} ${s.theme.foreground}"
+            if s.pics_for != owner { drop_pictures(mut win, mut s); s.pics_for = owner }
+            changed = load_pictures(mut win, mut s) || changed
+        }
+    }
+    if s.book.len() == 0u64 {
+        let was = s.shelf_for
+        fit_shelf(mut s)
+        changed = changed || was != s.shelf_for
+    }
+    if changed { r.invalidate(ui.app.MAIN) }
+}
+
+/// Width of a word, remembered: most words in a section repeat.
+priv fn word_width(win: ui.Window, pt: f32, mut widths: Map<str, f32>, t: view str, look: u8) -> f32 needs { ui.WindowHost } {
+    let shape = look & (255u8 ^ redwell.text.LINK)
+    if shape != 0u8 { return win.measure_text(t, pt * scale_of(shape), face_of(shape), "") }
+    if widths.lookup(t) is .Some(w) { return w }
+    let w = win.measure_text(t, pt, FACE_BOOK, "")
+    widths.insert(t.to_owned(), w)
+    w
+}
+
+priv fn tall(win: ui.Window, pt: f32, face: u8) -> Tall needs { ui.WindowHost } {
+    match win.font_metrics(pt, face) {
+        .Some(m) => Tall { natural: m.ascent + m.descent, ascent: m.ascent, cap: m.cap_height }
+        .None => Tall { natural: pt * 1.23, ascent: pt * 0.95, cap: pt * 0.7 }
+    }
+}
+
+/// Lays out the current section if needed and starts a turn when the page should change.
+priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
+    let pt = s.font_pt
+    s.tall.clear()
+    for face in [FACE_BOOK, FACE_BOOK_BOLD, FACE_BOOK_ITALIC, FACE_BOOK_BOLD_ITALIC] { s.tall.push(tall(win, pt, face)) }
+    let g = geometry(s)
+    let spec = page_spec(s, g, win.measure_text(" ", pt, FACE_BOOK, ""))
+    let widths = Map.new<str, f32>()
+    let before = view_leaf(s)
+    let had = s.reader.pages.len() > 0u64
+    let dir = 0i64
+    let dragging = false
+    if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing {
+        dir = if s.reader.sec > before.sec || (s.reader.sec == before.sec && s.reader.page > before.first) { 1i64 } else { -1i64 }
+    } else if s.want_turn != 0i64 {
+        dragging = s.want_turn == 2i64 || s.want_turn == -2i64
+        let d = if s.want_turn > 0i64 { 1i64 } else { -1i64 }
+        before = view_leaf(s)
+        if s.reader.turn(mut s.book[0], d, { t, h => word_width(win, pt, mut widths, t, h) }) { dir = d }
+        else if d < 0i64 { swing(mut s, false); s.want_turn = 0i64; return true }
+    }
+    s.want_turn = 0i64
+    if dir == 0i64 { return !had }
+    if s.settings.turn() == redwell.settings.Turn.None || s.front.len() > 0u64 { return true }
+    let after = view_leaf(s)
+    s.last_ns = s.now_ns
+    let t = if dir > 0i64 {
+        Turning { early: move before, late: move after, u: 0.0, target: 1.0, dragging, dir }
+    } else {
+        Turning { early: move after, late: move before, u: 1.0, target: 0.0, dragging, dir }
+    }
+    s.turning.push(move t)
+    true
+}
+
+/// What a command prints, or nothing when it is missing or fails.
+priv fn said(name: str, args: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(name)
+    for a in args.split(" ") { cmd.args.push(a.clone()) }
+    try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
+}
+
+priv fn every_family() -> Map<str, bool> needs { std.sys.Process } {
+    let have = Map.new<str, bool>()
+    for line in said("fc-list", ": family").lines() { have.insert(line[0..(line.find(",") ?? line.len())].trim(), true) }
+    have
+}
+
+/// The family for everything but the book. `system` is the font the desktop is set to; when that
+/// one is not installed, a face made for small sizes, because the plain default is often DejaVu
+/// Sans, which is very wide.
+priv fn interface_family(name: str) -> str needs { std.sys.Process } {
+    if name != redwell.settings.SYSTEM_FONT { return name.clone() }
+    let have = every_family()
+    // Prints 'Family Name 11', quotes included.
+    let set = said("gsettings", "get org.gnome.desktop.interface font-name").trim().replace("'", "")
+    let family = ""
+    let words = set.split(" ")
+    let i = 0u64
+    while i + 1u64 < words.len() { family = if i == 0u64 { words[i].clone() } else { "${family} ${words[i]}" }; i = i + 1u64 }
+    if have.lookup(family) is .Some(_) { return family }
+    for f in "Adwaita Sans|Inter|Cantarell|Bellona Sans|Noto Sans|Source Sans 3|Roboto|Ubuntu|Open Sans|Liberation Sans".split("|") {
+        if have.lookup(f) is .Some(_) { return f.clone() }
+    }
+    "sans-serif"
+}
+
+/// The file of a family's italic, or the family itself when it has none.
+priv fn slanted(family: str, style: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    for a in ["-f", "%{family}|%{file}", "${family}:${style}"] { cmd.args.push(a.clone()) }
+    let out = try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
+    let cut = out.find("|") ?? 0u64
+    if cut > 0u64 && out[0..cut].contains(family) { out[cut + 1u64..out.len()].clone() } else { family.clone() }
+}
+
+/// The family to set the book in: the chosen one, or the first one offered when it is missing.
+priv fn book_family(name: str, offered: Vec<str>) -> str needs { std.sys.Process } {
+    if every_family().lookup(name) is .None && offered.len() > 0u64 { offered[0].clone() } else { name.clone() }
+}
+
+/// Typefaces that suit long reading; the installed ones are offered in the settings panel. Any
+/// other installed family works too when named in the settings file.
+priv fn installed_families(current: str) -> Vec<str> needs { std.sys.Process } {
+    let have = every_family()
+    let known = "Bellona Serif|TeX Gyre Pagella|TeX Gyre Schola|TeX Gyre Bonum|TeX Gyre Termes|Literata|Bookerly|EB Garamond|Libertinus Serif|Source Serif 4|Crimson Pro|Merriweather|Charter|Georgia|Noto Serif|DejaVu Serif|Liberation Serif|Bellona Sans|Inter|Noto Sans|DejaVu Sans|Atkinson Hyperlegible|OpenDyslexic"
+    let out = Vec.new<str>()
+    if have.lookup(current) is .Some(_) && !"|${known}|".contains("|${current}|") { out.push(current.clone()) }
+    for name in known.split("|") {
+        if out.len() < 14u64 && have.lookup(name) is .Some(_) { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowHost } {
+    let face = FACE_SAMPLE
+    for name in s.families {
+        r.font(face, name, 0u8)
+        face = face + 1u8
+    }
+}
+
+priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let more = r.next(mut s, declare, draw, update)
+    if more { settle(mut r, mut s) }
+    more
+}
+
+priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
+
+/// Runs passes for `ms` of real time.
+priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let end = r.now_ns() + ms * 1000000u64
+    let n = 0u64
+    while (r.now_ns() < end || n < 6u64) && n < 100000u64 {
+        if !pass(mut r, mut s) { return }
+        n = n + 1u64
+    }
+}
+
+/// Where a recording goes and how far it is.
+struct Tape { dir: str, frames: u64, voice: Option<u64> }
+
+/// Records `ms` of the app at exactly 60 frames a second, however long each frame takes to draw.
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let left = ms * 60u64 / 1000u64
+    while left > 0u64 {
+        s.film_ns = s.film_ns + 16666667u64
+        if tape.voice is .Some(at) && s.book.len() > 0u64 {
+            s.book[0].pretend_at(at)
+            tape.voice = .Some(at + if tape.frames % 3u64 == 0u64 { 16u64 } else { 17u64 })
+        }
+        let _ = r.send(mut s, ui.app.MAIN, .Frame, update)
+        if !pass(mut r, mut s) { return }
+        let name = "${1000000u64 + tape.frames}"
+        let out = std.path.join(tape.dir, "${name[1..7]}.png")
+        let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.screenshot(out) }
+        tape.frames = tape.frames + 1u64
+        left = left - 1u64
+    }
+}
+
+priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let double = args[2].ends_with("@2")
+    if double { s.sharp = 2.0 }
+    let size = args[2].replace("@2", "").split("x")
+    if size.len() == 2u64 { s.w = number(size[0]).to_f32(); s.h = number(size[1]).to_f32() }
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(if double { .Retina2x } else { .Scale1x })
+    defer r.close()
+    fonts(mut r, s)
+    run_for(mut r, mut s, 50u64)
+    let tape = Tape { dir: "", frames: 0u64, voice: .None }
+    let k = 3u64
+    while k < args.len() {
+        let a = args[k]
+        if a.starts_with("record=") {
+            tape.dir = a[7..a.len()].clone()
+            let _ = try { std.sys.Fs.make_dir_all(tape.dir)?; true } catch { _ => false }
+            s.film_ns = r.now_ns()
+            r.set_idle_wait_ms(1u64)
+            k = k + 1u64
+            continue
+        }
+        if a.starts_with("voice=") { tape.voice = .Some(number(a[6..a.len()])); k = k + 1u64; continue }
+        if a == "hush" { tape.voice = .None; k = k + 1u64; continue }
+        let msg = Msg.Tick
+        let wait = 60u64
+        if a.starts_with("open=") || a.starts_with("rise=") {
+            let i = 0u64
+            for it in s.items {
+                if it.title.contains(a[5..a.len()]) { msg = .Open(i); break }
+                i = i + 1u64
+            }
+        } else if a.starts_with("wait=") { wait = number(a[5..a.len()]) }
+        else if a == "openhalf" { msg = .Turn(1i64); wait = 1u64 }
+        else if a == "next" { msg = .Turn(1i64); wait = 1200u64 }
+        else if a == "prev" { msg = .Turn(-1i64); wait = 1200u64 }
+        else if a == "half" { msg = .Turn(1i64); wait = 230u64 }
+        else if a.starts_with("play=") { msg = .PlayPause; wait = number(a[5..a.len()]) * 1000u64 }
+        else if a.starts_with("seek=") { if s.book.len() > 0u64 { s.book[0].seek_ms(number(a[5..a.len()])) } }
+        else if a.starts_with("section=") { if s.book.len() > 0u64 { s.book[0].go_to_section(number(a[8..a.len()])) }; wait = 300u64 }
+        else if a == "link" { msg = .Link(1i64) }
+        else if a == "goback" { msg = .GoBack }
+        else if a == "contents" { msg = .Contents; wait = 500u64 }
+        else if a == "settings" { msg = .Settings; wait = 500u64 }
+        else if a == "down" { msg = .Move { dx: 0i64, dy: 1i64 } }
+        else if a == "up" { msg = .Move { dx: 0i64, dy: -1i64 } }
+        else if a == "right" { msg = .Move { dx: 1i64, dy: 0i64 } }
+        else if a == "enter" { msg = .Enter }
+        else if a == "sort" { msg = .Cycle(.Sort) }
+        else if a == "group" { msg = .Cycle(.Group) }
+        else if a == "help" { msg = .Help }
+        else if a == "covers" {
+            // Until every cover is on its shelf.
+            let end = r.now_ns() + 20000000000u64
+            while r.now_ns() < end && s.next_cover < s.order.len() { if !pass(mut r, mut s) { return 1u8 } }
+            wait = 100u64
+        }
+        else if a == "autoturn" {
+            // Plays until the voice turns the page by itself, then stops halfway through the turn.
+            let _ = r.send(mut s, ui.app.MAIN, .PlayPause, update)
+            let end = r.now_ns() + 40000000000u64
+            while r.now_ns() < end && s.turning.len() == 0u64 { if !pass(mut r, mut s) { return 1u8 } }
+            wait = 180u64
+        }
+        let _ = r.send(mut s, ui.app.MAIN, msg, update)
+        // Shots start from open pages; `rise=TITLE` keeps the cover.
+        if a.starts_with("open=") { s.front.clear() }
+        if tape.dir.is_empty() { run_for(mut r, mut s, wait) } else { roll(mut r, mut s, mut tape, wait) }
+        k = k + 1u64
+    }
+    let ok = false
+    let out = args[1].clone()
+    let _ = r.with_window(ui.app.MAIN) { mut win => ok = win.screenshot(out) }
+    if s.book.len() > 0u64 {
+        std.sys.Stdio.eprintln("section ${s.reader.sec} page ${s.reader.page}/${s.reader.pages.len()} at ${s.book[0].position_ms()} ms, ${s.book[0].map.len()} words linked, turning ${s.turning.len()} ${s.book[0].error}")
+    }
+    if ok { 0u8 } else { std.sys.Stdio.eprintln("redwell: could not capture"); 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, ui.WindowHost, redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32)
+    } {
+        let args = std.os.args()
+        let shot = args.len() >= 3u64 && args[0] == "--shot"
+        let begin = redwell.library.start(if shot { Vec.new<str>() } else { args.clone() })
+        for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
+        let theme_path = redwell.theme.file_path()
+        // Off-screen shots can use their own settings file, so checking a look never changes yours.
+        let settings_path = std.sys.Env.var("REDWELL_SETTINGS") ?? redwell.settings.file_path()
+        let settings_text = redwell.settings.read_file(settings_path)
+        let items = begin.items.clone()
+        let covers = Vec.new<Cover>()
+        for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, tried: false }) }
+        let s = App {
+            items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), pick: 0u64, keys: false
+            toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
+            reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+            drag_before: redwell.session.Place {}, drag_follow: true, contents: false, trial: shot, scrub: .None
+            settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
+            families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.paper(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
+            w: 1180.0, h: 820.0
+            now_ns: 0u64, last_ns: 0u64, film_ns: 0u64
+        }
+        apply_settings(mut s)
+        s.families = installed_families(s.settings.font)
+        if shot { return shoot(mut s, args) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        fonts(mut r, s)
+        if begin.open is .Some(i) { open_book(mut s, i) }
+        let more = pass(mut r, mut s) && pass(mut r, mut s)
+        if more && r.window(ui.app.MAIN) is .None {
+            std.sys.Stdio.eprintln("redwell: could not open a window (no display, or no Vulkan driver). redwell-tui works in a terminal.")
+            return 1u8
+        }
+        while more && pass(mut r, mut s) {}
+        close_book(mut s)
+        0u8
+    }
+}

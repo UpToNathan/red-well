@@ -1,0 +1,79 @@
+/// Fits a book's pictures to the page they are on.
+namespace redwell.theme
+
+priv fn over_white(c: u8, a: u8) -> u32 { (c.to_u32() * a.to_u32() + 255u32 * (255u32 - a.to_u32())) / 255u32 }
+
+/// Whether a picture is black on white, like a chapter title or an emblem, not a photograph: no
+/// color, and either white all around its edge, or almost nothing between black and white.
+priv fn is_drawing(rgba: Vec<u8>, w: u64, h: u64) -> bool {
+    let edge = 0u64
+    let white = 0u64
+    let colored = 0u64
+    let seen = 0u64
+    let plain = 0u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let i = (y * w + x) * 4u64
+            let r = over_white(rgba[i], rgba[i + 3u64])
+            let g = over_white(rgba[i + 1u64], rgba[i + 3u64])
+            let b = over_white(rgba[i + 2u64], rgba[i + 3u64])
+            let hi = std.num.max(r, std.num.max(g, b))
+            let lo = std.num.min(r, std.num.min(g, b))
+            if hi - lo > 24u32 { colored = colored + 1u64 }
+            if lo > 200u32 || hi < 56u32 { plain = plain + 1u64 }
+            seen = seen + 1u64
+            if x == 0u64 || y == 0u64 || x + 1u64 == w || y + 1u64 == h {
+                edge = edge + 1u64
+                if lo > 228u32 { white = white + 1u64 }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    edge > 0u64 && colored * 100u64 <= seen && (white * 100u64 >= edge * 94u64 || (white * 100u64 >= edge * 30u64 && plain * 100u64 >= seen * 72u64))
+}
+
+/// Redraws a drawing in the page's own ink on its own paper, so it is not a white box on a dark
+/// page. With `clear`, the paper is left see-through. Photographs, maps and anything in color stay
+/// as they are. True when it changed something.
+pub fn Theme.ink(t: Theme, mut rgba: Vec<u8>, w: u64, h: u64, clear: bool = false) -> bool {
+    if rgba.len() != w * h * 4u64 || !is_drawing(rgba, w, h) { return false }
+    let i = 0u64
+    while i < rgba.len() {
+        let a = rgba[i + 3u64]
+        let l = (over_white(rgba[i], a) * 77u32 + over_white(rgba[i + 1u64], a) * 150u32 + over_white(rgba[i + 2u64], a) * 29u32) / 256u32
+        // Nearly white is paper: scans and JPEG leave a faint haze there.
+        let k = std.num.min(l * 255u32 / 246u32, 255u32)
+        let c = 0u64
+        while c < 3u64 {
+            let shift = 16u32 - c.to_u32() * 8u32
+            let paper = (t.background >> shift) & 255u32
+            let pen = (t.foreground >> shift) & 255u32
+            rgba[i + c] = if clear { pen.to_u8() } else { ((paper * k + pen * (255u32 - k)) / 255u32).to_u8() }
+            c = c + 1u64
+        }
+        rgba[i + 3u64] = if clear { (255u32 - k).to_u8() } else { 255u8 }
+        i = i + 4u64
+    }
+    true
+}
+
+test "a drawing takes the page's colors and a photograph does not" {
+    let t = paper()
+    let px = Vec.new<u8>()
+    let i = 0u64
+    while i < 25u64 {
+        let v = if i == 12u64 { 0u8 } else { 255u8 }
+        for c in [v, v, v, 255u8] { px.push(c) }
+        i = i + 1u64
+    }
+    assert t.ink(mut px, 5u64, 5u64)
+    assert px[48].to_u32() == (t.foreground >> 16u32) & 255u32
+    assert px[0].to_u32() == (t.background >> 16u32) & 255u32
+    let photo = Vec.new<u8>()
+    i = 0u64
+    while i < 25u64 { for c in [90u8, 90u8, 90u8, 255u8] { photo.push(c) }; i = i + 1u64 }
+    assert !t.ink(mut photo, 5u64, 5u64)
+}

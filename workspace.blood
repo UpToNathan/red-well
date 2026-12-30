@@ -1,0 +1,7 @@
+/// Red Well workspace.
+/// `pkg/media/**`: MP4 and AAC code.
+/// `pkg/audio`: audio output (`AudioSink`, Linux Pulse backend).
+/// `pkg/core`: audiobook engine. `apps/*`: binaries.
+Workspace {
+    members: ["pkg/**", "apps/*"]
+}

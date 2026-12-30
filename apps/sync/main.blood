@@ -1,0 +1,19 @@
+/// `redwell-sync --library` syncs everything in the order of sync-order.txt.
+/// `redwell-sync <key> <book.m4b> <book.epub> [--minutes N]`. The apps start this by themselves.
+namespace redwell.syncworker
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1u64 && args[0] == "--library" { return redwell.syncjob.run_library() }
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: redwell-sync --library | <key> <book.m4b> <book.epub> [--minutes N]")
+            return 2
+        }
+        let minutes = 0u64
+        if args.len() >= 5u64 && args[3] == "--minutes" {
+            minutes = try { std.num.parse_u64(args[4])? } catch { _ => 0u64 }
+        }
+        redwell.syncjob.run(args[0], args[1], args[2], minutes)
+    }
+}

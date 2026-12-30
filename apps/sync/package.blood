@@ -1,0 +1,11 @@
+/// Red Well's background worker: links an audiobook's narration to its EPUB.
+Package {
+    name: "redwell-sync"
+    version: "0.1.0"
+    src: "."
+    entry: "redwell.syncworker.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env], allow_ffi: true }
+    ]
+}

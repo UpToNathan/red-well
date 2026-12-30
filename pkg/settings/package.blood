@@ -1,0 +1,9 @@
+/// Red Well settings: how reading looks, shared by both apps, kept in one plain text file.
+Package {
+    name: "redwell.settings"
+    src: "."
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "redwell.theme", caps: [.Fs, .Env] }
+    ]
+}

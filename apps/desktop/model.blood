@@ -1,0 +1,414 @@
+/// State and messages. Nothing here draws or measures.
+namespace redwell.desktop
+
+@derive(Copy)
+enum Msg {
+    Tick
+    Frame
+    LoadCover
+    Open(u64)
+    Back
+    PlayPause
+    Skip(i64)
+    Chapter(i64)
+    Turn(i64)
+    TextSize(i32)
+    InterfaceSize(i32)
+    Family(u64)
+    Choose { field: redwell.settings.Field, ix: u64 }
+    Cycle(redwell.settings.Field)
+    Settings
+    Contents
+    /// A line of the contents panel.
+    Entry(u64)
+    /// Arrow keys, wherever they apply: the shelf, contents or settings.
+    Move { dx: i64, dy: i64 }
+    Ends(bool)
+    Enter
+    Wheel { list: Scrolled, dy: f32 }
+    Help
+    ScrubTo { at: f32, done: bool }
+    Voice
+    /// Next or previous link on the page, and back from one.
+    Link(i64)
+    GoBack
+    /// Start the voice at this page, or at the next page that is read aloud.
+    Listen
+    /// Pointer on the page: `kind` 0 press, 1 move, 2 release, 3 cancelled. Page coordinates.
+    Page { kind: u8, x: f32, y: f32, dx: f32 }
+    Quit
+}
+
+@derive(Copy, Eq)
+enum Scrolled { Shelf, Contents, Settings, Page }
+
+struct Cover {
+    image: ui.ImageId
+    w: f32
+    h: f32
+    tried: bool
+}
+
+/// What was on screen when a page turn began.
+struct Leaf {
+    sec: u64
+    pages: Vec<redwell.layout.Page>
+    /// Page number of the first page, from 0, within its section.
+    first: u64
+}
+
+/// A page turn in progress. `u` runs 0 (not turned) to 1 (turned), always in reading direction.
+struct Turning {
+    early: Leaf
+    late: Leaf
+    u: f32
+    target: f32
+    dragging: bool
+    /// Which way the reader moved; needed to undo a drag that is let go too early.
+    dir: i64
+}
+
+struct App {
+    items: Vec<redwell.library.Item>
+    covers: Vec<Cover>
+    next_cover: u64
+    /// Library places in the order they stand on the shelves, and the shelves themselves.
+    order: Vec<u64>
+    rows: Vec<ShelfRow>
+    sections: Vec<redwell.library.Section>
+    shelf: ui.VList
+    shelf_for: ShelfFor
+    /// Goes up when the books may have to be put in another order.
+    arranged: u64
+    wood: Vec<Grain>
+    /// The place in `order` the keyboard is on.
+    pick: u64
+    /// Whether to show where the keyboard is: from the first arrow key until the next click.
+    keys: bool
+    toc: ui.VList
+    entries: Vec<redwell.session.Entry>
+    toc_pick: u64
+    tune: ui.VList
+    /// Settings row the keyboard is on: text size, then each field, then each font.
+    tune_pick: u64
+    help: bool
+    wheel: f32
+    book: Vec<redwell.session.Session>
+    open_ix: u64
+    reader: redwell.session.Reader
+    turning: Vec<Turning>
+    /// The closed or opening book; empty while the pages are open.
+    front: Vec<Front>
+    art: CoverArt
+    /// Asked for by a message, done by `settle` once text can be measured.
+    want_turn: i64
+    drag_dx: f32
+    drag_before: redwell.session.Place
+    drag_follow: bool
+    contents: bool
+    /// Set while drawing off-screen: leaves no trace of the books it opens.
+    trial: bool
+    scrub: Option<f32>
+    settings: redwell.settings.Settings
+    settings_path: str
+    /// The file as last read or written, to notice edits made outside the app.
+    settings_text: str
+    /// Whether the settings panel is open.
+    tuning: bool
+    /// Book fonts to offer, each drawn in its own face from `FACE_SAMPLE` up.
+    families: Vec<str>
+    /// The family `FACE_BOOK` currently holds.
+    loaded_font: str
+    /// The interface family and size the window currently has.
+    loaded_ui: str
+    loaded_scale: u32
+    theme: redwell.theme.Theme
+    theme_path: str
+    /// The theme's own highlight, before the setting replaces it.
+    own_highlight: u32
+    font_pt: f32
+    /// The heights of the four book faces, from `FACE_BOOK` up.
+    tall: Vec<Tall>
+    pics: Vec<Pic>
+    /// The book and colors they were made for.
+    pics_for: str
+    /// Dots per point when pictures are made; more than 1 only for sharp recordings.
+    sharp: f32
+    checked_ns: u64
+    w: f32
+    h: f32
+    now_ns: u64
+    last_ns: u64
+    /// The clock while recording frame by frame; 0 for the real one.
+    film_ns: u64
+}
+
+/// Puts `settings` into effect.
+fn apply_settings(mut s: App) needs { std.sys.Fs } {
+    // The window scales everything by the interface size; the book text keeps its own.
+    s.font_pt = s.settings.text_size.to_f32() * 100.0 / s.settings.interface_size.to_f32()
+    s.theme = s.settings.colors(s.theme_path)
+    s.own_highlight = redwell.theme.load(s.settings.theme(), s.theme_path).highlight
+}
+
+priv fn change_settings(mut s: App) needs { std.sys.Fs } {
+    s.settings_text = s.settings.save(s.settings_path)
+    apply_settings(mut s)
+}
+
+/// Picks up edits to the settings file and the theme file, about once a second.
+priv fn watch_files(mut s: App) needs { std.sys.Fs } {
+    if s.now_ns < s.checked_ns + 1000000000u64 { return }
+    s.checked_ns = s.now_ns
+    let text = redwell.settings.read_file(s.settings_path)
+    if text != s.settings_text {
+        s.settings_text = text.clone()
+        s.settings = redwell.settings.Settings.parse(text)
+    }
+    apply_settings(mut s)
+}
+
+fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if s.book.len() > 0u64 {
+        s.book[0].close()
+        s.book.clear()
+    }
+    s.turning.clear()
+    s.front.clear()
+    s.contents = false
+    s.scrub = .None
+    s.arranged = s.arranged + 1u64
+}
+
+fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if i >= s.items.len() { return }
+    close_book(mut s)
+    let b = redwell.session.Session.open(s.items[i])
+    b.trial = s.trial
+    if !s.trial { let _ = b.start_sync() }
+    s.reader = redwell.session.Reader.new()
+    if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh }) }
+    s.open_ix = i
+    s.pick = place_of(s, i)
+    s.book.push(move b)
+}
+
+/// Turn speed: a full turn takes about half a second, slowing toward the end.
+priv fn advance_turn(mut s: App) {
+    let dt = if s.now_ns > s.last_ns { (s.now_ns - s.last_ns).to_f32() / 1.0e9 } else { 0.0 }
+    s.last_ns = s.now_ns
+    advance_front(mut s, std.num.min<f32>(dt, 0.04))
+    if s.turning.len() == 0u64 || s.turning[0].dragging { return }
+    let step = std.num.min<f32>(dt, 0.05)
+    let gap = s.turning[0].target - s.turning[0].u
+    let dist = if gap < 0.0 { 0.0 - gap } else { gap }
+    let speed = std.num.min<f32>(2.6, 0.35 + dist * 5.0) * step
+    if dist <= speed {
+        // A drag that was let go early: put the reader back where it was.
+        let undone = (s.turning[0].dir > 0i64) == (s.turning[0].target < 0.5)
+        s.turning.clear()
+        if undone && s.book.len() > 0u64 {
+            s.book[0].place = s.drag_before
+            s.book[0].follow = s.drag_follow
+        }
+    } else {
+        s.turning[0].u = s.turning[0].u + (if gap < 0.0 { 0.0 - speed } else { speed })
+    }
+}
+
+priv fn on_page(mut s: App, kind: u8, x: f32, y: f32, dx: f32) needs { redwell.audio.AudioSink, std.sys.Process } {
+    let g = geometry(s)
+    if kind == 0u8 {
+        s.drag_dx = 0.0
+        s.drag_before = s.book[0].place
+        s.drag_follow = s.book[0].follow
+        return
+    }
+    if kind == 1u8 {
+        s.drag_dx = dx
+        let far = dx > 10.0 || dx < -10.0
+        if s.turning.len() == 0u64 {
+            // With turns set to instant there is nothing to drag; the page changes on release.
+            if far && s.settings.turn() != redwell.settings.Turn.None { s.want_turn = if dx < 0.0 { 2i64 } else { -2i64 } }
+        } else if s.turning[0].dragging {
+            let span = g.page_w * g.step.to_f32() * 0.9
+            let p = if s.turning[0].dir > 0i64 { (0.0 - dx) / span } else { dx / span }
+            let c = std.num.min<f32>(std.num.max<f32>(p, 0.0), 1.0)
+            s.turning[0].u = if s.turning[0].dir > 0i64 { c } else { 1.0 - c }
+        }
+        return
+    }
+    if s.turning.len() > 0u64 && s.turning[0].dragging {
+        s.turning[0].dragging = false
+        let done = if s.turning[0].dir > 0i64 { s.turning[0].u } else { 1.0 - s.turning[0].u }
+        let keep = kind == 2u8 && done > 0.18
+        s.turning[0].target = if (s.turning[0].dir > 0i64) == keep { 1.0 } else { 0.0 }
+        return
+    }
+    if kind == 2u8 && s.settings.turn() == redwell.settings.Turn.None && (s.drag_dx > 40.0 || s.drag_dx < -40.0) {
+        s.want_turn = if s.drag_dx < 0.0 { 1i64 } else { -1i64 }
+        return
+    }
+    if kind != 2u8 || s.drag_dx > 10.0 || s.drag_dx < -10.0 { return }
+    // A tap: a link is followed, any other word starts the narration there; the outer margins turn the page.
+    if x < g.pad_x { s.want_turn = -1i64; return }
+    if x > g.page_w * g.step.to_f32() - g.pad_x { s.want_turn = 1i64; return }
+    let side = if g.step == 2u64 && x > g.page_w { 1u64 } else { 0u64 }
+    let p = s.reader.page + side
+    if p >= s.reader.pages.len() { return }
+    if redwell.layout.word_at(s.reader.pages[p], x - g.page_w * side.to_f32() - g.pad_x, y - g.pad_top) is .Some(w) {
+        let href = s.book[0].text[0].sections[s.reader.sec].blocks[w.blk.to_u64()].link_at(w.bs)
+        if !href.is_empty() { s.book[0].follow_link(href); return }
+        if w.picture { return }
+        let _ = s.book[0].listen_from(s.reader.sec.to_u32(), w.blk, w.bs)
+    }
+}
+
+/// Goes to a line of the contents panel and closes it.
+priv fn open_line(mut s: App, i: u64) needs { redwell.audio.AudioSink } {
+    s.contents = false
+    if i >= s.entries.len() { return }
+    if s.book[0].has_text() && s.art.ratio > 0.0 && s.entries[i].title.lower() == "cover" {
+        if s.front.len() == 0u64 { swing(mut s, false) }
+        return
+    }
+    s.book[0].open_entry(s.entries[i])
+    if s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
+}
+
+fn step(at: u64, by: i64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let to = at.to_i64() + by
+    std.num.min(std.num.max(to, 0i64), len.to_i64() - 1i64).to_u64()
+}
+
+/// Arrow keys: along and between shelf rows, up and down a panel, or through one setting's choices.
+priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
+    if s.tuning {
+        s.tune_pick = step(s.tune_pick, dy, tune_rows(s))
+        let top = tune_top(s, s.tune_pick)
+        let tall = tune_row_h(s, s.tune_pick)
+        show_at(mut s.tune, top, tall, tune_h(s))
+        match tune_row(s, s.tune_pick) {
+            .Size => { if dx != 0i64 { s.settings.resize(dx.to_i32()); change_settings(mut s) } }
+            .Interface => { if dx != 0i64 { s.settings.resize_interface(dx.to_i32()); change_settings(mut s) } }
+            .Field(k) => {
+                let f = panel_fields(s)[k]
+                if dx != 0i64 { s.settings.set(f, step(s.settings.pick(f), dx, f.names().len())); change_settings(mut s) }
+            }
+            .Font(k) => {
+                // Fonts are a plain list: moving onto one tries it on the page.
+                if dx != 0i64 || dy != 0i64 { s.settings.font = s.families[k].clone(); change_settings(mut s) }
+            }
+        }
+    } else if s.contents {
+        s.toc_pick = step(s.toc_pick, dy, s.entries.len())
+        show_row(mut s.toc, s.toc_pick, ROW_H, panel_h(s))
+    } else if s.book.len() == 0u64 {
+        s.pick = step_shelf(s, dx, dy)
+        show_pick(mut s)
+    }
+}
+
+fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
+    if !(m is .Tick || m is .Frame || m is .LoadCover) { c.focus(ui.Id.none()) }
+    if m is .Open(_) || m is .Page { s.keys = false }
+    match m {
+        .Open(i) => { open_book(mut s, i); return }
+        .Choose { field, ix } => { s.settings.set(field, ix); change_settings(mut s); return }
+        .Cycle(field) => { s.settings.cycle(field); change_settings(mut s); return }
+        .InterfaceSize(by) => { s.settings.resize_interface(by); change_settings(mut s); return }
+        .TextSize(by) => { s.settings.resize(by); change_settings(mut s); return }
+        .Family(i) => {
+            if i < s.families.len() { s.settings.font = s.families[i].clone(); change_settings(mut s) }
+            return
+        }
+        .Settings => { s.tuning = !s.tuning; s.contents = false; s.help = false; s.tune = tune_list(s); s.tune_pick = 0u64; return }
+        .Help => { s.help = !s.help; return }
+        .Move { dx, dy } => { s.keys = true; on_move(mut s, dx, dy); return }
+        .Ends(last) => {
+            s.keys = true
+            let far = if last { 100000i64 } else { -100000i64 }
+            on_move(mut s, 0i64, far)
+            return
+        }
+        .Wheel { list, dy } => {
+            match list {
+                .Shelf => { let _ = s.shelf.scroll_by(dy) }
+                .Contents => { let _ = s.toc.scroll_by(dy) }
+                .Settings => { let _ = s.tune.scroll_by(dy) }
+                .Page => {
+                    s.wheel = s.wheel + dy
+                    if (s.wheel > 40.0 || s.wheel < -40.0) && s.turning.len() == 0u64 {
+                        if s.front.len() == 0u64 { s.want_turn = if s.wheel > 0.0 { 1i64 } else { -1i64 } }
+                        else if s.wheel > 0.0 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
+                        s.wheel = 0.0
+                    }
+                }
+            }
+            return
+        }
+        .Quit => { close_book(mut s); c.quit(); return }
+        .Tick => {
+            watch_files(mut s)
+            if s.book.len() > 0u64 {
+                s.book[0].tick()
+                if s.book[0].playing && s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
+            }
+            return
+        }
+        .Frame => { advance_turn(mut s); return }
+        .LoadCover => { return }
+        _ => {}
+    }
+    if m is .Back && s.help { s.help = false; return }
+    if m is .Back && s.tuning { s.tuning = false; return }
+    if m is .Enter && s.book.len() == 0u64 { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
+    if s.book.len() == 0u64 { return }
+    match m {
+        .Back => { if s.contents { s.contents = false } else { close_book(mut s) } }
+        .PlayPause => { let on = !s.book[0].playing; s.book[0].set_playing(on) }
+        .Skip(ms) => { s.book[0].skip_ms(ms); s.book[0].follow = true }
+        .Chapter(d) => { s.book[0].skip_chapter(d); s.book[0].follow = true }
+        .Turn(d) => {
+            if s.front.len() > 0u64 { if d > 0i64 && s.front[0].stage == Stage.Shut { swing(mut s, true) } }
+            else if s.turning.len() == 0u64 { s.want_turn = d }
+        }
+        .Contents => {
+            s.contents = !s.contents
+            s.tuning = false
+            s.help = false
+            s.entries = s.book[0].contents()
+            if s.book[0].has_text() && s.art.ratio > 0.0 && (s.entries.len() == 0u64 || s.entries[0].title.lower() != "cover") {
+                s.entries.insert(0u64, redwell.session.Entry { ix: 0u64, title: "Cover" }) ?? ()
+            }
+            s.toc_pick = s.book[0].contents_here(s.entries)
+            s.toc = uniform_list(s.entries.len(), ROW_H, panel_h(s))
+            show_row(mut s.toc, s.toc_pick, ROW_H, panel_h(s))
+        }
+        .Enter => {
+            if s.contents { open_line(mut s, s.toc_pick) }
+            else if s.front.len() > 0u64 { if s.front[0].stage == Stage.Shut { swing(mut s, true) } }
+            else if s.book[0].has_text() {
+                if s.reader.chosen(s.book[0]) is .Some(l) { s.reader.link = .None; s.book[0].follow_link(l.href) }
+                else { s.reader.listen_here(mut s.book[0]) }
+            }
+        }
+        .Listen => { s.reader.listen_here(mut s.book[0]) }
+        .Entry(i) => { open_line(mut s, i) }
+        .ScrubTo { at, done } => {
+            if done {
+                let ms = (at.to_f64() * s.book[0].duration_ms().to_f64()).to_u64()
+                s.book[0].seek_ms(ms)
+                s.book[0].follow = true
+                s.scrub = .None
+            } else { s.scrub = .Some(at) }
+        }
+        .Voice => { s.book[0].return_to_voice() }
+        .Link(d) => { if s.book[0].has_text() && s.front.len() == 0u64 { s.reader.step_link(mut s.book[0], d) } }
+        .GoBack => { let _ = s.book[0].go_back() }
+        .Page { kind, x, y, dx } => { if s.book[0].has_text() { on_page(mut s, kind, x, y, dx) } }
+        _ => {}
+    }
+}

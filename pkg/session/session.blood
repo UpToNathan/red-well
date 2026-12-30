@@ -1,0 +1,316 @@
+namespace redwell.session
+
+/// A position in the text: section, block, byte offset.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub sec: u32 = 0u32
+    pub blk: u32 = 0u32
+    pub off: u32 = 0u32
+}
+
+/// The word being read aloud.
+@derive(Copy, Eq, Show)
+pub struct Spoken {
+    pub sec: u32
+    pub blk: u32
+    pub bs: u32
+    pub be: u32
+}
+
+pub struct Session {
+    pub item: redwell.library.Item
+    /// Zero or one: absent when the book is text-only (or its audio will not open).
+    pub audio: Vec<redwell.core.Audiobook>
+    /// Zero or one: absent when the book is audio-only.
+    pub text: Vec<redwell.epub.Epub>
+    pub map: redwell.sync.SyncMap
+    pub playing: bool
+    /// Where the reader is in the text. Moves by itself only while following the narration.
+    pub place: Place
+    /// Whether the page follows the voice. Turning pages by hand pauses that.
+    pub follow: bool
+    /// Something to tell the reader once; cleared by the next thing they do.
+    pub note: str = ""
+    /// Places left by following links, the latest last.
+    pub back: Vec<Place>
+    /// Look only: saves no progress and starts no background job.
+    pub trial: bool = false
+    /// Never read before: opens closed, at its cover.
+    pub fresh: bool = false
+    /// The user has paused linking voice to text.
+    pub sync_paused: bool = false
+    pub error: str
+    priv device_open: bool
+    priv resume_ms: u64
+    priv ticks: u64
+    priv map_path: str
+    priv map_stamp: i64
+}
+
+/// Opens a book where it was left. A missing or broken half never prevents using the other.
+pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, std.sys.Env } {
+    let p = redwell.library.load_progress(item.key)
+    let s = Session {
+        item: item.clone(), audio: Vec.new<redwell.core.Audiobook>(), text: Vec.new<redwell.epub.Epub>()
+        map: redwell.sync.SyncMap.new(), playing: false
+        place: Place { sec: p.sec, blk: p.blk, off: p.off }, follow: true, error: "", back: Vec.new<Place>()
+        device_open: false, resume_ms: p.audio_ms, ticks: 0u64
+        map_path: redwell.syncjob.files(item.key).map, map_stamp: 0i64
+    }
+    if !item.audio.is_empty() {
+        let r = try { redwell.core.Audiobook.open(item.audio)? }
+        match move r {
+            .Ok(b) => { s.audio.push(move b) }
+            .Err(_) => { s.error = "This audiobook could not be opened." }
+        }
+    }
+    if !item.text.is_empty() {
+        let r = try { redwell.epub.Epub.open(item.text)? }
+        match move r {
+            .Ok(e) => { s.text.push(move e) }
+            .Err(_) => { s.error = "This EPUB could not be opened." }
+        }
+    }
+    if s.text.len() > 0u64 && s.place.sec.to_u64() >= s.text[0].sections.len() { s.place = Place {} }
+    // A book that was never read starts at its first page of text, not at a picture of the cover.
+    if s.text.len() > 0u64 && s.place == (Place {}) {
+        let n = 0u64
+        while n + 1u64 < s.text[0].sections.len() && !s.text[0].sections[n].has_words() { n = n + 1u64 }
+        s.place = Place { sec: n.to_u32() }
+        s.fresh = true
+    }
+    s.sync_paused = redwell.syncjob.paused()
+    s.reload_map()
+    s
+}
+
+pub fn Session.has_audio(s: Session) -> bool { s.audio.len() > 0u64 }
+pub fn Session.has_text(s: Session) -> bool { s.text.len() > 0u64 }
+
+/// Whether narration and text can be linked but are not fully linked yet.
+pub fn Session.needs_sync(s: Session) -> bool {
+    s.has_audio() && s.has_text() && (s.map.total_ms == 0u64 || s.map.upto_ms < s.map.total_ms)
+}
+
+/// Starts the background sync if this book needs it. Reading and listening never wait for it.
+pub fn Session.start_sync(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if s.needs_sync() { redwell.syncjob.start_worker(s.item) } else { false }
+}
+
+/// 0..100, how much of the narration is linked to the text.
+pub fn Session.sync_percent(s: Session) -> u64 {
+    if s.map.total_ms == 0u64 { 0u64 } else { s.map.upto_ms * 100u64 / s.map.total_ms }
+}
+
+/// Picks up a newer map from the background job.
+pub fn Session.reload_map(mut s: Session) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(s.map_path)? }
+    match st {
+        .Err(_) => {}
+        .Ok(info) => {
+            if info.modified.ns != s.map_stamp {
+                s.map_stamp = info.modified.ns
+                let body: Option<str> = try { std.sys.Fs.read_text(s.map_path)? }
+                if body is .Some(b) {
+                    let lens = Vec.new<Vec<u64>>()
+                    if s.has_text() {
+                        for sec in s.text[0].sections {
+                            let one = Vec.new<u64>()
+                            for blk in sec.blocks { one.push(blk.text.len()) }
+                            lens.push(one)
+                        }
+                    }
+                    s.map = redwell.sync.SyncMap.parse(b).without_strays(lens)
+                }
+            }
+        }
+    }
+}
+
+pub fn Session.duration_ms(s: Session) -> u64 {
+    if s.has_audio() { s.audio[0].duration_ms } else { 0u64 }
+}
+
+pub fn Session.position_ms(s: Session) -> u64 needs { redwell.audio.AudioSink } {
+    if !s.has_audio() { 0u64 } else if !s.device_open { s.resume_ms } else { s.audio[0].position_ms() }
+}
+
+pub fn Session.chapter(s: Session, ms: u64) -> u64 {
+    if s.has_audio() { s.audio[0].chapter_index(ms) } else { 0u64 }
+}
+
+/// The word being spoken at the current position, if that part is synced.
+pub fn Session.spoken(s: Session) -> Option<Spoken> needs { redwell.audio.AudioSink } {
+    s.spoken_at(s.position_ms())
+}
+
+priv fn Session.spoken_at(s: Session, at_ms: u64) -> Option<Spoken> {
+    if s.map.len() == 0u64 || !s.has_text() || !s.has_audio() { return .None }
+    let ms = at_ms.to_i64()
+    let .Some(i) = s.map.word_at(ms) else { return .None }
+    // Past the synced part, or in a long stretch with no matching text: show nothing.
+    if ms > s.map.t1[i] + 4000i64 { return .None }
+    let sec = s.map.sec[i]
+    let blk = s.map.blk[i]
+    if sec.to_u64() >= s.text[0].sections.len() || blk.to_u64() >= s.text[0].sections[sec.to_u64()].blocks.len() { return .None }
+    if s.map.be[i].to_u64() > s.text[0].sections[sec.to_u64()].blocks[blk.to_u64()].text.len() { return .None }
+    .Some(Spoken { sec, blk, bs: s.map.bs[i], be: s.map.be[i] })
+}
+
+/// Opens the audio device on first use, at the remembered position.
+priv fn ensure_device(mut s: Session) -> bool needs { redwell.audio.AudioSink } {
+    if s.device_open { return true }
+    let started = try { s.audio[0].start()? }
+    match started {
+        .Err(_) => { s.error = "No audio output is available."; false }
+        .Ok(_) => {
+            s.device_open = true
+            if s.resume_ms > 0u64 {
+                try { s.audio[0].seek_ms(s.resume_ms)? } catch { _ => { s.error = "Could not resume where you left off." } }
+            }
+            true
+        }
+    }
+}
+
+pub fn Session.set_playing(mut s: Session, on: bool) needs { redwell.audio.AudioSink } {
+    if !s.has_audio() { return }
+    if on && !ensure_device(mut s) { return }
+    s.playing = on
+    s.note = ""
+    if on { s.follow = true }
+    redwell.audio.AudioSink.set_paused(!on)
+}
+
+pub fn Session.seek_ms(mut s: Session, ms: u64) needs { redwell.audio.AudioSink } {
+    if !s.has_audio() { return }
+    if !s.device_open { s.resume_ms = if ms > s.duration_ms() { s.duration_ms() } else { ms }; return }
+    try { s.audio[0].seek_ms(ms)? } catch { _ => { s.error = "Could not move to that position." } }
+}
+
+pub fn Session.skip_ms(mut s: Session, delta: i64) needs { redwell.audio.AudioSink } {
+    let t = s.position_ms().to_i64() + delta
+    s.seek_ms(if t < 0i64 { 0u64 } else { t.to_u64() })
+}
+
+/// Next chapter (`dir` > 0) or previous: within 3 s of a chapter's start goes back one, later
+/// restarts the current one.
+pub fn Session.skip_chapter(mut s: Session, dir: i64) needs { redwell.audio.AudioSink } {
+    if !s.has_audio() || s.audio[0].chapters.len() == 0u64 { return }
+    let ms = s.position_ms()
+    let cur = s.chapter(ms)
+    let n = s.audio[0].chapters.len()
+    let restart = ms > s.audio[0].chapters[cur].start_ms + 3000u64 || cur == 0u64
+    let to = if dir > 0i64 { if cur + 1u64 < n { cur + 1u64 } else { cur } } else if restart { cur } else { cur - 1u64 }
+    s.seek_ms(s.audio[0].chapters[to].start_ms)
+}
+
+/// Starts listening from a place in the text. False when that place is not synced yet.
+pub fn Session.listen_from(mut s: Session, sec: u32, blk: u32, off: u32) -> bool needs { redwell.audio.AudioSink } {
+    s.note = "This part is not linked to the voice yet."
+    let .Some(i) = s.map.find(sec, blk, off) else { return false }
+    // The nearest timed word must be nearby, or we would jump somewhere surprising.
+    if s.map.sec[i] != sec || s.map.blk[i] > blk + 1u32 { return false }
+    s.listen_at(i)
+    true
+}
+
+/// Starts listening at timed word `i`, and shows its page.
+fn Session.listen_at(mut s: Session, i: u64) needs { redwell.audio.AudioSink } {
+    s.note = ""
+    s.seek_ms(s.map.t0[i].to_u64())
+    s.place = Place { sec: s.map.sec[i], blk: s.map.blk[i], off: s.map.bs[i] }
+    s.set_playing(true)
+}
+
+/// Follows a link in the text: to a place in the book, or a web address in the browser.
+pub fn Session.follow_link(mut s: Session, href: str) needs { std.sys.Process } {
+    if href.starts_with("http:") || href.starts_with("https:") || href.starts_with("mailto:") {
+        if s.trial { return }
+        let cmd = std.sys.command("xdg-open")
+        cmd.args.push(href.clone())
+        s.note = if redwell.syncjob.run_alone(cmd) { "Opened in the browser." } else { "The link could not be opened: ${href}" }
+        return
+    }
+    if !s.has_text() { return }
+    let .Some(t) = s.text[0].find(href) else { s.note = "This link leads nowhere."; return }
+    s.back.push(s.place)
+    s.place = Place { sec: t.sec, blk: t.blk, off: t.off }
+    s.follow = false
+    s.note = "Backspace goes back to where you were."
+}
+
+/// Returns to where the last link was followed. False when there is no such place.
+pub fn Session.go_back(mut s: Session) -> bool {
+    if s.back.len() == 0u64 { return false }
+    s.place = s.back[s.back.len() - 1u64]
+    s.back.truncate(s.back.len() - 1u64)
+    s.follow = false
+    s.note = ""
+    true
+}
+
+/// Moves to the page being read, when the reader is following the voice.
+priv fn Session.keep_up(mut s: Session) needs { redwell.audio.AudioSink } {
+    if !s.follow { return }
+    // A little ahead of the voice, so the next page is there when its first word is read.
+    if s.spoken_at(s.position_ms() + 350u64) is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
+}
+
+/// Looks as if it were playing at `ms`, without sound: for recording the app frame by frame.
+pub fn Session.pretend_at(mut s: Session, ms: u64) needs { redwell.audio.AudioSink } {
+    s.resume_ms = ms
+    s.playing = true
+    s.follow = true
+    s.keep_up()
+}
+
+/// Call about every 30 ms: feeds the audio device, follows the voice, saves progress, and
+/// watches for new sync results.
+pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    s.ticks = s.ticks + 1u64
+    if s.playing {
+        let r = try { s.audio[0].pump(400u32)? }
+        match r {
+            .Ok(more) => { if !more && s.audio[0].finished() { s.set_playing(false) } }
+            .Err(_) => {
+                s.error = "Playback stopped: this part of the file could not be read."
+                s.set_playing(false)
+            }
+        }
+        s.keep_up()
+    }
+    if s.ticks % 160u64 == 0u64 { s.save() }
+    if s.ticks % 100u64 == 0u64 && s.needs_sync() {
+        s.reload_map()
+        if s.error.is_empty() {
+            let why: Option<str> = try { std.sys.Fs.read_text(redwell.syncjob.files(s.item.key).problem)? }
+            if why is .Some(w) { s.error = w.trim().clone() }
+        }
+    }
+}
+
+pub fn Session.save(s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    if s.trial { return }
+    redwell.library.save_progress(s.item.key, redwell.library.Progress {
+        audio_ms: s.position_ms(), sec: s.place.sec, blk: s.place.blk, off: s.place.off
+    })
+}
+
+/// Stops playback and saves; the device is reused by the next book.
+pub fn Session.close(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    s.save()
+    if s.playing { s.set_playing(false) }
+    if s.device_open { redwell.audio.AudioSink.flush() }
+}
+
+/// `h:mm:ss`, or `m:ss` under an hour.
+pub fn clock(ms: u64) -> str {
+    let t = ms / 1000u64
+    let h = t / 3600u64
+    let m = (t / 60u64) % 60u64
+    let sec = t % 60u64
+    let ss = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    if h == 0u64 { return "${m}:${ss}" }
+    if m < 10u64 { "${h}:0${m}:${ss}" } else { "${h}:${m}:${ss}" }
+}

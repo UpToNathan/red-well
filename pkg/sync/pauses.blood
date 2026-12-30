@@ -1,0 +1,226 @@
+/// Timing words by the pauses between them. A recording is cut where the narrator pauses, so each
+/// short piece has a known start; inside a piece, the words are shared out over the runs of speech
+/// so that commas and full stops land on the pauses.
+namespace redwell.sync
+
+/// One run of speech between two pauses, in milliseconds.
+@derive(Copy, Eq)
+pub struct Speech {
+    pub from: u64
+    pub to: u64
+}
+
+/// A word as the transcript has it. `stop` says how likely a pause follows: 2 after a sentence,
+/// 1 after a comma, 0 otherwise.
+pub struct Heard {
+    pub norm: str
+    pub stop: u32
+}
+
+/// A pause is at least this many quiet frames in a row.
+const PAUSE_FRAMES: u64 = 8u64
+
+/// Quieter than this for a whole window is silence, not speech (about -60 dB).
+const SILENT: u64 = 130u64
+
+/// The runs of speech in `loud`, the loudness of each `frame_ms` of sound.
+pub fn speech_runs(loud: [u16], frame_ms: u64) -> Vec<Speech> {
+    let out = Vec.new<Speech>()
+    let n = loud.len()
+    if n == 0u64 { return out }
+    let order = loud.to_vec()
+    order.sort()
+    let floor = order[n / 20u64].to_u64()
+    let peak = order[(n * 95u64 / 100u64)].to_u64()
+    if peak < SILENT { return out }
+    let bar = floor + (peak - floor) * 12u64 / 100u64
+    let i = 0u64
+    while i < n {
+        if loud[i].to_u64() < bar { i = i + 1u64 } else {
+            let last = i
+            let quiet = 0u64
+            let k = i
+            while k < n && quiet < PAUSE_FRAMES {
+                if loud[k].to_u64() >= bar { last = k; quiet = 0u64 } else { quiet = quiet + 1u64 }
+                k = k + 1u64
+            }
+            // Clicks and breaths are shorter than any word.
+            if last - i >= 3u64 { out.push(Speech { from: i * frame_ms, to: (last + 1u64) * frame_ms }) }
+            i = k
+        }
+    }
+    out
+}
+
+/// Groups `runs` into pieces of at most `most_ms`, cutting at the widest pauses first. Returns the
+/// index after the last run of each piece. One run without a pause is never cut.
+pub fn cut_pieces(runs: [Speech], most_ms: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if runs.len() > 0u64 { cut_between(runs, 0u64, runs.len(), most_ms, mut out) }
+    out
+}
+
+priv fn cut_between(runs: [Speech], lo: u64, hi: u64, most_ms: u64, mut out: Vec<u64>) {
+    if hi - lo == 1u64 || runs[hi - 1u64].to - runs[lo].from <= most_ms { out.push(hi); return }
+    let best = lo + 1u64
+    let best_gap = -1i64
+    let k = lo + 1u64
+    while k < hi {
+        let gap = (runs[k].from - runs[k - 1u64].to).to_i64()
+        // A lone word gives the transcriber too little to go by.
+        let short = runs[k - 1u64].to - runs[lo].from <= 700u64 || runs[hi - 1u64].to - runs[k].from <= 700u64
+        let worth = if short { gap - 5000i64 } else { gap }
+        if best_gap == -1i64 || worth > best_gap { best = k; best_gap = worth }
+        k = k + 1u64
+    }
+    cut_between(runs, lo, best, most_ms, mut out)
+    cut_between(runs, best, hi, most_ms, mut out)
+}
+
+/// The words of a transcript and the pauses its punctuation suggests.
+pub fn heard_words(text: str) -> Vec<Heard> {
+    let out = Vec.new<Heard>()
+    for t in tokenize(text) {
+        let c = byte_at(text, t.end)
+        let next = byte_at(text, t.end + 1u64)
+        let stop = 0u32
+        if c == 46u8 || c == 33u8 || c == 63u8 || c == 59u8 || c == 58u8 { stop = 2u32 }
+        else if c == 44u8 || c == 34u8 || c == 226u8 { stop = 1u32 }
+        else if c == 32u8 && next >= 65u8 && next <= 90u8 && next != 73u8 { stop = 1u32 }
+        out.push(Heard { norm: t.norm.clone(), stop })
+    }
+    out
+}
+
+priv fn byte_at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0u8 } }
+
+/// When each of `words` is spoken, given the runs of speech they were heard in. Tries every way to
+/// share the words out over the runs and keeps the one where the lengths fit best and the breaks
+/// fall after punctuation.
+pub fn time_words(words: [Heard], runs: [Speech]) -> Vec<Speech> {
+    let out = Vec.new<Speech>()
+    let n = words.len()
+    let rows = runs.len()
+    if n == 0u64 || rows == 0u64 { return out }
+    // Long words take longer to say; `before[i]` is the weight of the words before word i.
+    let before = Vec.new<f64>()
+    before.push(0.0f64)
+    for w in words { before.push(before[before.len() - 1u64] + (w.norm.len() + 1u64).to_f64()) }
+    let speech = 0u64
+    for r in runs { speech = speech + (r.to - r.from) }
+    let rate = speech.to_f64() / before[n]
+    let wide = n + 1u64
+    let never = 1.0e18f64
+    let cost = Vec.filled<f64>((rows + 1u64) * wide, never)
+    let from = Vec.filled<u64>((rows + 1u64) * wide, 0u64)
+    cost[0] = 0.0f64
+    let k = 1u64
+    while k <= rows {
+        let long = (runs[k - 1u64].to - runs[k - 1u64].from).to_f64()
+        let gap = if k < rows { (runs[k].from - runs[k - 1u64].to).to_f64() } else { 0.0f64 }
+        let j = 0u64
+        while j < wide {
+            let i = 0u64
+            while i <= j {
+                let base = cost[(k - 1u64) * wide + i]
+                if base < never {
+                    let c = 0.0f64
+                    if i == j {
+                        // A run without words: a breath or a noise, so it should be short.
+                        c = 1.2f64 * std.num.min<f64>(1.0f64, long / 400.0f64) + std.num.max<f64>(0.0f64, long - 400.0f64) / 150.0f64
+                    } else {
+                        let want = (before[j] - before[i]) * rate
+                        c = (want - long) * (want - long) / (14400.0f64 + 8100.0f64 * (want + long) / 500.0f64)
+                        if j < n {
+                            let stop = words[j - 1u64].stop
+                            if stop == 0u32 { c = c + std.num.min<f64>(gap, 800.0f64) / 400.0f64 } else { c = c - 0.6f64 * stop.to_f64() }
+                        }
+                    }
+                    if base + c < cost[k * wide + j] { cost[k * wide + j] = base + c; from[k * wide + j] = i }
+                }
+                i = i + 1u64
+            }
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    // Read the best split back, last run first.
+    let first = Vec.filled<u64>(rows + 1u64, n)
+    k = rows
+    while k > 0u64 {
+        first[k - 1u64] = from[k * wide + first[k]]
+        k = k - 1u64
+    }
+    k = 0u64
+    while k < rows {
+        let a = first[k]
+        let b = first[k + 1u64]
+        let long = (runs[k].to - runs[k].from).to_f64()
+        let i = a
+        while i < b {
+            let all = before[b] - before[a]
+            out.push(Speech {
+                from: runs[k].from + ((before[i] - before[a]) / all * long).to_u64()
+                to: runs[k].from + ((before[i + 1u64] - before[a]) / all * long).to_u64()
+            })
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn tone(mut loud: Vec<u16>, frames: u64, level: u16) {
+    let i = 0u64
+    while i < frames { loud.push(level); i = i + 1u64 }
+}
+
+test "speech runs end at pauses and skip clicks" {
+    let loud = Vec.new<u16>()
+    tone(mut loud, 10u64, 20u16)
+    tone(mut loud, 50u64, 4000u16)
+    tone(mut loud, 5u64, 20u16)
+    tone(mut loud, 50u64, 4000u16)
+    tone(mut loud, 20u64, 20u16)
+    tone(mut loud, 2u64, 4000u16)
+    tone(mut loud, 20u64, 20u16)
+    tone(mut loud, 30u64, 4000u16)
+    let runs = speech_runs(loud, 20u64)
+    assert runs.len() == 2u64
+    assert runs[0] == Speech { from: 200u64, to: 2300u64 }
+    assert runs[1] == Speech { from: 3140u64, to: 3740u64 }
+}
+
+test "silence has no speech" {
+    let loud = Vec.new<u16>()
+    tone(mut loud, 100u64, 12u16)
+    assert speech_runs(loud, 20u64).len() == 0u64
+}
+
+test "pieces are cut at the widest pause" {
+    let runs = Vec.new<Speech>()
+    runs.push(Speech { from: 0u64, to: 1500u64 })
+    runs.push(Speech { from: 1700u64, to: 2900u64 })
+    runs.push(Speech { from: 3700u64, to: 5200u64 })
+    runs.push(Speech { from: 5400u64, to: 6400u64 })
+    let cuts = cut_pieces(runs, 3000u64)
+    assert cuts.len() == 2u64
+    assert cuts[0] == 2u64
+    assert cuts[1] == 4u64
+}
+
+test "words after a pause start when speech starts again" {
+    let words = heard_words("Hello there, old friend. Come in")
+    assert words[1].stop == 1u32
+    assert words[3].stop == 2u32
+    let runs = Vec.new<Speech>()
+    runs.push(Speech { from: 100u64, to: 800u64 })
+    runs.push(Speech { from: 1200u64, to: 2000u64 })
+    runs.push(Speech { from: 3000u64, to: 3500u64 })
+    let at = time_words(words, runs)
+    assert at.len() == 6u64
+    assert at[0].from == 100u64
+    assert at[2].from == 1200u64
+    assert at[4].from == 3000u64
+    assert at[5].to == 3500u64
+}

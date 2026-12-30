@@ -1,0 +1,381 @@
+/// `redwell-tui [folder or file ...]`: library, reader and player in the terminal.
+/// A folder is added to the library; a book is opened.
+namespace redwell.tui
+
+@derive(Copy)
+enum Msg { Idle }
+
+struct App {
+    items: Vec<redwell.library.Item>
+    /// The books sorted and grouped; `pick` counts through all of them.
+    shelves: Vec<redwell.library.Section>
+    pick: u64
+    /// Zero or one: the open book.
+    book: Vec<redwell.session.Session>
+    reader: redwell.session.Reader
+    settings: redwell.settings.Settings
+    settings_path: str
+    theme: redwell.theme.Theme
+    theme_path: str
+    frame: u64
+    /// The list of keys, or the contents of the open book, shown instead of the page.
+    help: bool
+    toc: bool
+    entries: Vec<redwell.session.Entry>
+    toc_pick: u64
+    rows: u64
+    /// Pictures of the open book drawn lately as blocks.
+    pics: Vec<Pic>
+    kitty: Kitty
+    /// Goes up with every book opened.
+    open: u64
+}
+
+priv fn ink(c: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(c) }
+priv fn cells(s: view str, _look: u8) -> f32 { std.text.str_width(s).to_f32() }
+
+/// Empty columns left of a book: the page sits in the middle of a wide terminal.
+fn side_margin(cols: u16) -> u16 { if cols > 80u16 { std.num.min((cols - 72u16) / 2u16, 250u16) } else { 1u16 } }
+
+priv fn page_spec(cols: u16, rows: u16, cell: f32) -> redwell.layout.Spec {
+    let w = if cols > 80u16 { 72u16 } else if cols > 12u16 { cols - 6u16 } else { cols }
+    let h = if rows > 12u16 { rows - 7u16 } else { 5u16 }
+    redwell.layout.Spec {
+        width: w.to_f32(), height: h.to_f32(), line_h: 1.0, indent: 3.0, para_gap: 0.0
+        heading_line_h: 1.0, heading_gap: 1.0, space: 1.0, justify: false, pixel: 0.11, cell
+    }
+}
+
+priv fn open_book(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, redwell.audio.AudioSink } {
+    if i >= s.items.len() { return }
+    close_book(mut s)
+    let b = redwell.session.Session.open(s.items[i])
+    let _ = b.start_sync()
+    s.reader = redwell.session.Reader.new()
+    s.open = s.open + 1u64
+    s.toc = false
+    s.book.push(move b)
+}
+
+priv fn close_book(mut s: App) needs { std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
+    if s.book.len() > 0u64 {
+        s.book[0].close()
+        s.book.clear()
+        s.pics.clear()
+    }
+}
+
+/// Puts the books in order, staying on the same book.
+priv fn arrange(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    let kept = picked(s)
+    let read = Vec.new<i64>()
+    for it in s.items { read.push(redwell.library.last_read(it.key)) }
+    s.shelves = redwell.library.arrange(s.items, read, redwell.library.Sort.at(s.settings.pick(.Sort)), redwell.library.Group.at(s.settings.pick(.Group)))
+    s.pick = 0u64
+    let k = 0u64
+    for x in s.shelves { for i in x.items { if kept is .Some(b) && b == i { s.pick = k }; k = k + 1u64 } }
+}
+
+/// The library item the cursor is on.
+priv fn picked(s: App) -> Option<u64> {
+    let k = 0u64
+    for x in s.shelves { for i in x.items { if k == s.pick { return .Some(i) }; k = k + 1u64 } }
+    .None
+}
+
+/// One line of the library: a heading, or a book with its place in the order.
+priv struct Line { title: str, item: u64, place: Option<u64> }
+
+priv fn library_lines(s: App) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    let k = 0u64
+    for x in s.shelves {
+        if !x.title.is_empty() { out.push(Line { title: "${x.title} (${x.items.len()})", item: 0u64, place: .None }) }
+        for i in x.items { out.push(Line { title: "", item: i, place: .Some(k) }); k = k + 1u64 }
+    }
+    out
+}
+
+priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
+    v.text("Red Well", .{ bold: true, foreground: ink(s.theme.primary) })
+    v.text("")
+    if s.items.len() == 0u64 {
+        v.text("No books yet. Run `redwell-tui <folder with M4B or EPUB files>` once; the folder is remembered.", .{ wrap: true, width: .Fill })
+    }
+    let room = if rows > 8u16 { (rows - 7u16).to_u64() } else { 3u64 }
+    let lines = library_lines(s)
+    let at = 0u64
+    while at < lines.len() && lines[at].place != .Some(s.pick) { at = at + 1u64 }
+    let from = if at >= room { at - room + 1u64 } else { 0u64 }
+    let i = from
+    while i < lines.len() && i < from + room {
+        if lines[i].place is .None {
+            v.text_untrusted(lines[i].title, .{ width: .Fill, bold: true, foreground: ink(s.theme.primary) })
+            i = i + 1u64
+            continue
+        }
+        let it = s.items[lines[i].item]
+        let kind = if it.audio.is_empty() { "text " } else if it.text.is_empty() { "audio" } else { "both " }
+        let line = " ${kind}  ${it.title}  ·  ${it.author} "
+        if i == at { v.text_untrusted(line, .{ width: .Fill, foreground: ink(s.theme.primary_foreground), background: ink(s.theme.primary) }) }
+        else { v.text_untrusted(line, .{ width: .Fill }) }
+        i = i + 1u64
+    }
+    v.text("")
+    v.text("↑/↓ choose   enter open   s sort   g group   ? all keys   q quit", .{ foreground: ink(s.theme.foreground_muted) })
+}
+
+/// The page, line by line, with the spoken word and the chosen link marked.
+priv fn draw_page(s: App, mut v: tui.View<Msg>, spec: redwell.layout.Spec) needs { redwell.audio.AudioSink } {
+    if s.reader.page >= s.reader.pages.len() { return }
+    let words = s.reader.pages[s.reader.page].words
+    let spoken = s.book[0].spoken()
+    let chosen = s.reader.chosen(s.book[0])
+    let blocks = s.book[0].text[0].sections[s.reader.sec].blocks
+    let row = 0u64
+    let i = 0u64
+    let pic: Option<redwell.layout.Word> = .None
+    while row < spec.height.to_u64() {
+        let y = row.to_f32()
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            let x = 0u64
+            if i < words.len() && words[i].picture && words[i].y < y + 0.5 { pic = .Some(words[i]); i = i + 1u64 }
+            if pic is .Some(w) && y < w.y + w.h - 0.5 {
+                let gap = ""
+                while x < w.x.to_u64() { gap.push(" "); x = x + 1u64 }
+                v.span(gap)
+                let line = row - w.y.to_u64()
+                if s.kitty.on { return }
+                if pic_for(s, w) is .Some(k) && s.pics[k].dots.len() > 0u64 { draw_pic_row(s.pics[k], mut v, line, s.theme.background) }
+                else if line == 0u64 && blocks[w.blk.to_u64()].picture is .Some(p) { v.span("[picture] ${p.alt}", .{ dim: true }) }
+                return
+            }
+            while i < words.len() && !words[i].picture && words[i].y < y + 0.5 {
+                let w = words[i]
+                let at = w.x.to_u64()
+                let gap = ""
+                while x < at { gap = "${gap} "; x = x + 1u64 }
+                // The spaces inside a link belong to it.
+                let inside = i > 0u64 && x > 0u64 && !words[i - 1u64].picture && words[i - 1u64].blk == w.blk && words[i - 1u64].y == w.y && !w.heading() && redwell.text.has(w.look & words[i - 1u64].look, redwell.text.LINK) && blocks[w.blk.to_u64()].link_at(w.bs) == blocks[w.blk.to_u64()].link_at(words[i - 1u64].bs)
+                if inside && chosen is .Some(c) && c.blk == w.blk && c.bs < w.bs && c.be > w.bs { v.span(gap, .{ background: ink(s.theme.primary) }) }
+                else if inside { v.span(gap, .{ foreground: ink(s.theme.primary), underline: true }) }
+                else { v.span(gap) }
+                let txt = blocks[w.blk.to_u64()].text[w.bs.to_u64()..w.be.to_u64()]
+                let now = if spoken is .Some(p) { p.sec.to_u64() == s.reader.sec && p.blk == w.blk && p.bs < w.be && p.be > w.bs } else { false }
+                let on = if chosen is .Some(c) { c.blk == w.blk && c.bs < w.be && c.be > w.bs } else { false }
+                let link = redwell.text.has(w.look, redwell.text.LINK)
+                let italic = redwell.text.has(w.look, redwell.text.ITALIC)
+                let bold = w.heading() || redwell.text.has(w.look, redwell.text.BOLD)
+                if now { v.span(txt, .{ background: ink(s.theme.highlight), foreground: ink(s.theme.background), bold: true, italic }) }
+                else if on { v.span(txt, .{ background: ink(s.theme.primary), foreground: ink(s.theme.primary_foreground), bold, italic }) }
+                else if w.heading() || link { v.span(txt, .{ foreground: ink(s.theme.primary), bold, italic, underline: link }) }
+                else { v.span(txt, .{ bold, italic }) }
+                x = at + w.w.to_u64()
+                i = i + 1u64
+            }
+        }
+        row = row + 1u64
+    }
+}
+
+priv fn draw_contents(s: App, mut v: tui.View<Msg>, room: u64) needs { redwell.audio.AudioSink } {
+    let here = s.book[0].contents_here(s.entries)
+    let from = if s.toc_pick >= room { s.toc_pick - room + 1u64 } else { 0u64 }
+    let i = from
+    while i < from + room {
+        if i >= s.entries.len() { v.text("") }
+        else if i == s.toc_pick { v.text_untrusted(" ${s.entries[i].title} ", .{ width: .Fill, foreground: ink(s.theme.primary_foreground), background: ink(s.theme.primary) }) }
+        else if i == here { v.text_untrusted(" ${s.entries[i].title} ", .{ width: .Fill, bold: true, foreground: ink(s.theme.primary) }) }
+        else { v.text_untrusted(" ${s.entries[i].title} ", .{ width: .Fill }) }
+        i = i + 1u64
+    }
+}
+
+priv fn draw_help(s: App, mut v: tui.View<Msg>) {
+    v.text("Keys", .{ bold: true, foreground: ink(s.theme.primary) })
+    v.text("")
+    let reading = "space      play or pause|← →        turn the page|enter      listen from this page, or skip to the next narrated one|, .        back or forward 15 seconds|[ ]        previous or next chapter|v          back to where the voice is|c          contents|tab        next link on the page (shift-tab: the one before)|enter      with a link chosen, follow it|backspace  back from a link|l, esc     back to the library"
+    let library = "↑ ↓        choose a book|PgUp PgDn  a screen at a time|Home End   first or last book|enter      open it|s          sort another way|g          group another way"
+    for line in (if s.book.len() > 0u64 { reading } else { library }).split("|") { v.text(line) }
+    v.text("t          next theme")
+    v.text("h          next highlight color")
+    v.text("q          quit")
+    v.text("")
+    v.text("? or esc closes this", .{ foreground: ink(s.theme.foreground_muted) })
+}
+
+priv fn bar(pos: u64, total: u64, width: u64) -> str {
+    let filled = if total == 0u64 { 0u64 } else { pos * width / total }
+    let out = ""
+    let i = 0u64
+    while i < width {
+        out.push(if i < filled { "━" } else { "─" })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs { redwell.audio.AudioSink } {
+    let spec = page_spec(cols, rows, s.kitty.cell_h / s.kitty.cell_w)
+    let muted = ink(s.theme.foreground_muted)
+    v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+        v.span(s.book[0].item.title, .{ bold: true })
+        v.span("  ${s.book[0].item.author}", .{ foreground: muted })
+    }
+    v.text("")
+    if s.toc {
+        draw_contents(s, mut v, spec.height.to_u64())
+    } else if s.book[0].has_text() {
+        let _ = s.reader.fit(s.book[0], spec, 1u64, cells)
+        if !s.kitty.on { load_pics(mut s) }
+        draw_page(s, mut v, spec)
+    } else {
+        v.text("This book has no text; listening only.", .{ foreground: muted })
+    }
+    v.text("")
+    let pos = s.book[0].position_ms()
+    let total = s.book[0].duration_ms()
+    if s.book[0].has_audio() {
+        let ci = s.book[0].chapter(pos)
+        let name = if s.book[0].audio[0].chapters.len() > 0u64 { s.book[0].audio[0].chapters[ci].title.clone() } else { "" }
+        v.text_untrusted("${if s.book[0].playing { "▶" } else { "⏸" }} ${redwell.session.clock(pos)} ${bar(pos, total, 30u64)} ${redwell.session.clock(total)}   ${name}", .{ foreground: ink(s.theme.primary) })
+    }
+    let status = ""
+    if !s.book[0].error.is_empty() { status = "${s.book[0].error}  " }
+    else if !s.book[0].note.is_empty() { status = "${s.book[0].note}  " }
+    else if s.book[0].needs_sync() { status = "Linking narration to text: ${s.book[0].sync_percent()}%  " }
+    if s.reader.narration(s.book[0]) is .Later { .. } { status = "${status}not narrated, enter skips ahead  " }
+    if !s.book[0].follow && s.book[0].playing { status = "${status}v: back to the narration  " }
+    v.text("${status}space play  ←/→ page  c contents  ? all keys", .{ foreground: muted })
+}
+
+priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    s.frame = s.frame + 1u64
+    if s.frame % 60u64 == 0u64 { 
+        s.settings = redwell.settings.Settings.parse(redwell.settings.read_file(s.settings_path))
+        s.theme = s.settings.colors(s.theme_path)
+    }
+    if s.book.len() > 0u64 { s.book[0].tick() }
+    let cols = v.width()
+    let rows = v.height()
+    s.rows = rows.to_u64()
+    let side = if s.help || s.book.len() == 0u64 { 1u16 } else { side_margin(cols) }
+    v.col(tui.Box { padding: .{ left: side.to_u8(), right: 1, top: 1, bottom: 1 }, width: .Fill, height: .Fill }) { mut v =>
+        if s.help { draw_help(s, mut v) } else if s.book.len() > 0u64 { draw_book(mut s, mut v, cols, rows) } else { draw_library(s, mut v, rows) }
+    }
+    show_pictures(mut s, cols, rows, v.now_ns)
+}
+
+priv fn hit(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+priv fn page_rows(s: App) -> i64 { if s.rows > 12u64 { (s.rows - 8u64).to_i64() } else { 4i64 } }
+
+priv fn step(at: u64, by: i64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    std.num.min(std.num.max(at.to_i64() + by, 0i64), len.to_i64() - 1i64).to_u64()
+}
+
+/// How far a key moves in a list, if it is one that does.
+priv fn list_move(ev: terminal.Event, page: i64) -> Option<i64> {
+    if hit(ev, terminal.KEY_DOWN) || hit(ev, 'j') { return .Some(1i64) }
+    if hit(ev, terminal.KEY_UP) || hit(ev, 'k') { return .Some(-1i64) }
+    if hit(ev, terminal.KEY_PAGE_DOWN) { return .Some(page) }
+    if hit(ev, terminal.KEY_PAGE_UP) { return .Some(0i64 - page) }
+    if hit(ev, terminal.KEY_HOME) { return .Some(-100000i64) }
+    if hit(ev, terminal.KEY_END) { return .Some(100000i64) }
+    .None
+}
+
+priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if hit(ev, 'q') { close_book(mut s); return .Quit }
+    if hit(ev, '?') { s.help = !s.help; return .Redraw }
+    if s.help { if hit(ev, terminal.KEY_ESCAPE) { s.help = false }; return .Redraw }
+    if hit(ev, 't') || hit(ev, 'h') {
+        s.settings.cycle(if hit(ev, 't') { redwell.settings.Field.Theme } else { .Highlight })
+        let _ = s.settings.save(s.settings_path)
+        s.theme = s.settings.colors(s.theme_path)
+        s.pics.clear()
+        return .Redraw
+    }
+    if s.book.len() == 0u64 {
+        if list_move(ev, page_rows(s)) is .Some(by) { s.pick = step(s.pick, by, s.items.len()); return .Redraw }
+        if hit(ev, terminal.KEY_ENTER) { if picked(s) is .Some(i) { open_book(mut s, i) }; return .Redraw }
+        if hit(ev, 's') || hit(ev, 'g') {
+            s.settings.cycle(if hit(ev, 's') { redwell.settings.Field.Sort } else { .Group })
+            let _ = s.settings.save(s.settings_path)
+            arrange(mut s)
+            return .Redraw
+        }
+        return .None
+    }
+    if hit(ev, 'c') {
+        s.toc = !s.toc
+        s.entries = s.book[0].contents()
+        s.toc_pick = s.book[0].contents_here(s.entries)
+        return .Redraw
+    }
+    if s.toc {
+        if hit(ev, terminal.KEY_ESCAPE) { s.toc = false; return .Redraw }
+        if list_move(ev, page_rows(s)) is .Some(by) { s.toc_pick = step(s.toc_pick, by, s.entries.len()); return .Redraw }
+        if hit(ev, terminal.KEY_ENTER) {
+            if s.toc_pick < s.entries.len() { s.book[0].open_entry(s.entries[s.toc_pick]) }
+            s.toc = false
+            return .Redraw
+        }
+    }
+    if s.book[0].has_text() {
+        if hit(ev, terminal.KEY_TAB) { s.reader.step_link(mut s.book[0], 1i64); return .Redraw }
+        if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) { s.reader.step_link(mut s.book[0], -1i64); return .Redraw }
+        if hit(ev, terminal.KEY_BACKSPACE) { let _ = s.book[0].go_back(); return .Redraw }
+        if hit(ev, terminal.KEY_ENTER) && s.reader.chosen(s.book[0]) is .Some(l) { s.reader.link = .None; s.book[0].follow_link(l.href); return .Redraw }
+    }
+    if hit(ev, terminal.KEY_ENTER) { if s.book[0].has_text() { s.reader.listen_here(mut s.book[0]) }; return .Redraw }
+    if hit(ev, 'l') || hit(ev, terminal.KEY_ESCAPE) { close_book(mut s); arrange(mut s); return .Redraw }
+    if hit(ev, ' ') { let on = !s.book[0].playing; s.book[0].set_playing(on); return .Redraw }
+    if hit(ev, terminal.KEY_RIGHT) || hit(ev, terminal.KEY_PAGE_DOWN) { let _ = s.reader.turn(mut s.book[0], 1i64, cells); return .Redraw }
+    if hit(ev, terminal.KEY_LEFT) || hit(ev, terminal.KEY_PAGE_UP) { let _ = s.reader.turn(mut s.book[0], -1i64, cells); return .Redraw }
+    if hit(ev, ',') { s.book[0].skip_ms(-15000i64); return .Redraw }
+    if hit(ev, '.') { s.book[0].skip_ms(15000i64); return .Redraw }
+    if hit(ev, '[') { s.book[0].skip_chapter(-1i64); return .Redraw }
+    if hit(ev, ']') { s.book[0].skip_chapter(1i64); return .Redraw }
+    if hit(ev, 'v') { s.book[0].return_to_voice(); return .Redraw }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32)
+    } {
+        let begin = redwell.library.start(std.os.args())
+        for u in begin.unknown { std.sys.Stdio.eprintln("redwell-tui: not a folder or a book: ${u}") }
+        if begin.unknown.len() > 0u64 { return 2u8 }
+        let theme_path = redwell.theme.file_path()
+        let settings_path = redwell.settings.file_path()
+        let settings = redwell.settings.Settings.parse(redwell.settings.read_file(settings_path))
+        let theme = settings.colors(theme_path)
+        let state = App {
+            items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
+            reader: redwell.session.Reader.new(), settings, settings_path, theme, theme_path, frame: 0u64
+            help: false, toc: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
+        }
+        arrange(mut state)
+        if begin.open is .Some(i) { open_book(mut state, i) }
+        let config = tui.RunConfig { title: "Red Well", tick_ms: 30u64 }
+        let mode = if state.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        let rt = tui.Runtime.new<Msg>(80, 24, mode, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        state.kitty.on = kitty_answers()
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg => .None },
+            { mut s, ev, _ => on_key(mut s, ev) },
+        )
+        hide_pictures(mut state.kitty)
+        if status == 0 { 0 } else { 1 }
+    }
+}

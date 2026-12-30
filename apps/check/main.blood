@@ -1,0 +1,78 @@
+/// `redwell-check FILE...`: opens each audiobook the way the apps do and prints any that fail.
+/// `redwell-check --library`: lists the library the way the apps see it.
+/// `redwell-check --books FILE.epub...`: what each book holds, and links that lead nowhere.
+/// `redwell-check --words BOOK.epub BOOK.map.json`: prints every linked word with its times in ms.
+namespace redwell.check
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1u64 && args[0] == "--library" {
+        for it in redwell.library.start(Vec.new<str>()).items {
+            let kind = if it.audio.is_empty() { "text" } else if it.text.is_empty() { "audio" } else { "both" }
+            std.sys.Stdio.eprintln("${kind}\t${it.author}\t${it.title}")
+        }
+        return 0u8
+    }
+    if args.len() > 1u64 && args[0] == "--books" { return books(args) }
+    if args.len() == 3u64 && args[0] == "--words" { return words(args[1], args[2]) }
+    let bad = 0u64
+    let n = 0u64
+    for path in args {
+        n = n + 1u64
+        let r = try { redwell.core.Audiobook.open(path)? }
+        match move r {
+            .Ok(b) => { if b.chapters.len() == 0u64 { std.sys.Stdio.eprintln("no chapters: ${path}") } }
+            .Err(e) => { bad = bad + 1u64; std.sys.Stdio.eprintln("${e}: ${path}") }
+        }
+    }
+    std.sys.Stdio.eprintln("${n} checked, ${bad} failed")
+    if bad == 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn words(epub_path: str, map_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let epub = redwell.epub.Epub.open(epub_path)?
+        let m = redwell.sync.SyncMap.parse(std.sys.Fs.read_text(map_path)?)
+        let i = 0u64
+        while i < m.len() {
+            let text = epub.sections[m.sec[i].to_u64()].blocks[m.blk[i].to_u64()].text
+            std.sys.Stdio.eprintln("${m.t0[i]}\t${m.t1[i]}\t${text[m.bs[i].to_u64()..m.be[i].to_u64()]}")
+            i = i + 1u64
+        }
+        0u8
+    } catch { _ => { std.sys.Stdio.eprintln("cannot read ${epub_path} or ${map_path}"); 1u8 } }
+}
+
+priv fn books(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bad = 0u8
+    let k = 1u64
+    while k < args.len() {
+        let path = args[k]
+        k = k + 1u64
+        let r = try { redwell.epub.Epub.open(path)? }
+        match move r {
+            .Err(e) => { bad = 1u8; std.sys.Stdio.eprintln("${e}: ${path}") }
+            .Ok(b) => {
+                let blocks = 0u64
+                let pictures = 0u64
+                let styled = 0u64
+                let links = 0u64
+                let dead = 0u64
+                for sec in b.sections {
+                    for x in sec.blocks {
+                        blocks = blocks + 1u64
+                        if x.picture is .Some(_) { pictures = pictures + 1u64 }
+                        for sp in x.spans {
+                            styled = styled + 1u64
+                            if sp.href.is_empty() { continue }
+                            links = links + 1u64
+                            if !sp.href.starts_with("http") && !sp.href.starts_with("mailto:") && b.find(sp.href) is .None { dead = dead + 1u64 }
+                        }
+                    }
+                }
+                std.sys.Stdio.eprintln("${b.title}: ${b.sections.len()} sections, ${blocks} blocks, ${pictures} pictures, ${styled} styled, ${links} links, ${dead} dead")
+            }
+        }
+    }
+    bad
+}

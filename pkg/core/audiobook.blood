@@ -1,0 +1,305 @@
+/// Audiobook engine: opens an M4B, decodes AAC, feeds an `AudioSink`, and keeps the clock.
+/// Single-threaded: call `pump` regularly (e.g. every UI tick); it never blocks on the device.
+namespace redwell.core
+
+/// One chapter of an audiobook, in milliseconds from the start of the book.
+pub struct Chapter {
+    pub title: str
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+priv struct Meta {
+    asc: Vec<u8>
+    stream: u32
+    pre: u32
+    post: u32
+    rate: u32
+    channels: u32
+    tb: media.core.Rational
+    duration_ms: u64
+    title: str
+    author: str
+    chapters: Vec<Chapter>
+    found: bool
+}
+
+pub struct Audiobook {
+    pub title: str
+    pub author: str
+    pub duration_ms: u64
+    pub chapters: Vec<Chapter>
+    pub rate: u32
+    pub channels: u32
+    priv path: str
+    /// Index only; audio bytes are read from `path` a window at a time.
+    priv dm: media.container.Mp4Demuxer
+    priv win: std.bytes.Bytes
+    priv win_at: u64
+    priv dec: media.audio.aac.Decoder
+    priv asc: Vec<u8>
+    priv stream: u32
+    priv tb: media.core.Rational
+    priv pre: u32
+    priv post: u32
+    /// Last `post` frames of decoded PCM, withheld so encoder padding is never played.
+    priv tail: Vec<u8>
+    priv eof: bool
+    /// Frames still to drop from the decoder output (after a seek).
+    priv skip: u64
+    /// Target frame awaiting the first packet after a seek.
+    priv want_start: Option<u64>
+    /// Book position (frames) corresponding to sink clock value `sink_base`.
+    priv base_frames: u64
+    priv sink_base: u64
+}
+
+priv fn tag_value(tags: Vec<media.core.Tag>, key: str) -> str {
+    let out = ""
+    for t in tags {
+        if out.is_empty() && t.key == key { out = t.value.clone() }
+    }
+    out
+}
+
+priv fn read_meta(dm: media.container.Mp4Demuxer) -> Meta fails { media.core.Error } {
+    let info = dm.info()
+    let ms_tb = media.core.Rational { num: 1, den: 1000 }
+    let m = Meta {
+        asc: Vec.new<u8>(), stream: 0u32, pre: 0u32, post: 0u32, rate: 0u32, channels: 2u32,
+        tb: media.core.Rational { num: 1, den: 44100 }, duration_ms: 0u64,
+        title: tag_value(info.tags, "title"), author: tag_value(info.tags, "artist"),
+        chapters: Vec.new<Chapter>(), found: false,
+    }
+    if m.author.is_empty() { m.author = tag_value(info.tags, "album_artist") }
+    for s in info.streams {
+        if !m.found && s.kind is .Audio {
+            m.asc = s.extradata.clone()
+            m.stream = s.index
+            m.tb = s.time_base
+            m.found = true
+            match s.params {
+                .Audio(ap) => {
+                    m.pre = ap.initial_padding
+                    m.post = ap.trailing_padding
+                    m.rate = ap.sample_rate
+                    m.channels = ap.layout.channels_checked()
+                }
+                _ => {}
+            }
+        }
+    }
+    match info.duration_us {
+        .Some(us) => { if us > 0 { m.duration_ms = (us / 1000).to_u64() } }
+        .None => {}
+    }
+    let n = 0u32
+    for c in info.chapters {
+        n = n + 1u32
+        let start = media.core.rescale_ts(c.start, c.time_base, ms_tb, .NearHalfUp)?
+        let end = media.core.rescale_ts(c.end, c.time_base, ms_tb, .NearHalfUp)?
+        let title = tag_value(c.tags, "title")
+        if title.is_empty() { title = "Chapter ${n}" }
+        m.chapters.push(Chapter { title, start_ms: start.to_u64(), end_ms: end.to_u64() })
+    }
+    m
+}
+
+/// Indexes the file through a memory map, which is dropped again before returning.
+priv fn index_file(path: str) -> media.container.Mp4Demuxer needs { std.sys.Fs } fails { media.core.Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { _ => fail .Io }
+    // The usual limits stop at about seven hours or 1 GB. Allow 100 hours; the file itself bounds
+    // the rest, since every indexed packet must lie inside it.
+    let limits = media.core.Limits { max_index_entries: 16_777_216, max_output_bytes: map.view_of().len + 1u64 }
+    let r = try { media.container.Mp4Demuxer.index_view(map.view_of(), media.container.DemuxOptions { limits })? }
+    try { map.close()? } catch { _ => {} }
+    match move r {
+        .Ok(d) => d
+        .Err(e) => fail e
+    }
+}
+
+/// How much of the file is read at a time: about half a minute of a typical audiobook.
+priv const WINDOW: u64 = 262_144
+
+/// The next packet of the audio track, or `.None` at the end of the book.
+priv fn next_packet(mut b: Audiobook) -> Option<media.core.Packet> needs { std.sys.Fs } fails { media.core.Error } {
+    loop {
+        let .Some(s) = b.dm.next_sample()? else { return .None }
+        if s.stream_index != b.stream { continue }
+        let have = b.win_at + b.win.len()
+        if s.offset < b.win_at || s.offset + s.size > have {
+            b.win.clear()
+            b.win_at = s.offset
+            let want = if s.size > WINDOW { s.size } else { WINDOW }
+            try {
+                let fd = std.sys.Fs.open(b.path, .Read)?
+                let got = try { std.sys.Fs.read_at(fd, s.offset, want, mut b.win)? }
+                std.sys.Fs.close(move fd)?
+                match got { .Ok(_) => {}, .Err(_) => fail .Io }
+            } catch { _ => fail .Io }
+            if b.win.len() < s.size { fail .Truncated }
+        }
+        let at = s.offset - b.win_at
+        let payload = Vec.with_capacity_u8(s.size)
+        payload.push_bytes(b.win.view_of()[at..at + s.size])
+        return .Some(media.core.Packet {
+            stream_index: s.stream_index
+            timing: media.core.Timestamp { pts: .Some(s.pts), dts: .Some(s.pts), duration: .None, time_base: b.tb }
+            pos: .Some(s.offset)
+            keyframe: true, corrupt: false, discard: false
+            data: move payload
+            side_data: []
+        })
+    }
+}
+
+/// Opens an M4B/M4A. Fails if the file has no decodable AAC audio stream.
+pub fn Audiobook.open(path: str) -> Audiobook needs { std.sys.Fs } fails { media.core.Error } {
+    let dm = index_file(path)?
+    let m = read_meta(dm)?
+    if !m.found { fail .Unsupported }
+    let dec = media.audio.aac.Decoder.from_asc_bytes(m.asc, media.audio.aac.DecodeOptions { initial_padding: m.pre })?
+    let rate = dec.output_sample_rate()
+    if m.duration_ms == 0 && m.chapters.len() > 0 { m.duration_ms = m.chapters[m.chapters.len() - 1].end_ms }
+    Audiobook {
+        title: m.title, author: m.author, duration_ms: m.duration_ms, chapters: m.chapters,
+        rate, channels: m.channels, path: path.clone(), dm, win: std.bytes.Bytes.new(), win_at: 0u64, dec, asc: m.asc, stream: m.stream, tb: m.tb,
+        pre: m.pre, post: m.post, tail: Vec.new<u8>(), eof: false, skip: 0u64,
+        want_start: .None, base_frames: 0u64, sink_base: 0u64,
+    }
+}
+
+/// Opens the output stream in the book's format. Call once before `pump`.
+pub fn Audiobook.start(mut b: Audiobook) needs { redwell.audio.AudioSink } fails { redwell.audio.AudioError } {
+    redwell.audio.AudioSink.start(b.rate, b.channels)?
+    b.sink_base = redwell.audio.AudioSink.frames_played()
+}
+
+priv fn interleave(f: media.core.AudioFrame, skip: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let n = f.sample_count.to_u64()
+    let ch = f.planes.len()
+    let i = skip
+    while i < n {
+        let c = 0
+        while c < ch {
+            let o = i * 4u64
+            out.push(f.planes[c][o])
+            out.push(f.planes[c][o + 1u64])
+            out.push(f.planes[c][o + 2u64])
+            out.push(f.planes[c][o + 3u64])
+            c = c + 1
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn emit(mut b: Audiobook, pcm: Vec<u8>) needs { redwell.audio.AudioSink } {
+    let fb = b.channels.to_u64() * 4u64
+    if b.post == 0 {
+        redwell.audio.AudioSink.write(pcm)
+        return
+    }
+    for x in pcm { b.tail.push(x) }
+    let keep = b.post.to_u64() * fb
+    if b.tail.len() > keep {
+        let n = b.tail.len() - keep
+        n = n - n % fb
+        if n > 0 {
+            redwell.audio.AudioSink.write(b.tail[0..n])
+            let rest = Vec.new<u8>()
+            let i = n
+            while i < b.tail.len() {
+                rest.push(b.tail[i])
+                i = i + 1u64
+            }
+            b.tail = rest
+        }
+    }
+}
+
+priv fn feed(mut b: Audiobook, pkt: media.core.Packet) needs { redwell.audio.AudioSink } fails { media.core.Error } {
+    match b.want_start {
+        .Some(target) => {
+            let pts = match pkt.timing.pts {
+                .Some(p) => p
+                .None => 0i64
+            }
+            let fp = media.core.rescale_ts(pts, b.tb, media.core.Rational { num: 1, den: b.rate.to_i64() }, .NearHalfUp)?
+            b.skip = if target > fp.to_u64() { target - fp.to_u64() } else { 0u64 }
+            b.want_start = .None
+        }
+        .None => {}
+    }
+    let frames = b.dec.decode_raw_packet(pkt)?
+    for f in frames {
+        let n = f.sample_count.to_u64()
+        if b.skip >= n {
+            b.skip = b.skip - n
+        } else {
+            let pcm = interleave(f, b.skip)
+            b.skip = 0u64
+            emit(mut b, pcm)
+        }
+    }
+}
+
+/// Decodes and queues audio until about `target_ms` of it is buffered. Never blocks on the
+/// device. Returns `false` once the whole book has been queued.
+pub fn Audiobook.pump(mut b: Audiobook, target_ms: u32) -> bool needs { redwell.audio.AudioSink, std.sys.Fs } fails { media.core.Error } {
+    let want = b.rate.to_u64() * b.channels.to_u64() * 4u64 * target_ms.to_u64() / 1000u64
+    while !b.eof && redwell.audio.AudioSink.queued_bytes() < want {
+        match next_packet(mut b)? {
+            .None => { b.eof = true }
+            .Some(pkt) => { feed(mut b, pkt)? }
+        }
+    }
+    !b.eof
+}
+
+/// True when the whole book has been queued and the device has played everything.
+pub fn Audiobook.finished(b: Audiobook) -> bool needs { redwell.audio.AudioSink } {
+    b.eof && redwell.audio.AudioSink.queued_bytes() == 0u64 && b.position_ms() >= b.duration_ms
+}
+
+/// Current playback position in milliseconds (the highlight clock).
+pub fn Audiobook.position_ms(b: Audiobook) -> u64 needs { redwell.audio.AudioSink } {
+    let played = redwell.audio.AudioSink.frames_played()
+    let since = if played > b.sink_base { played - b.sink_base } else { 0u64 }
+    let ms = (b.base_frames + since) * 1000u64 / b.rate.to_u64()
+    if b.duration_ms > 0 && ms > b.duration_ms { b.duration_ms } else { ms }
+}
+
+/// Seeks to `ms` (clamped to the book). Drops buffered audio; playback continues from there.
+pub fn Audiobook.seek_ms(mut b: Audiobook, ms: u64) needs { redwell.audio.AudioSink } fails { media.core.Error } {
+    let target_ms = if b.duration_ms > 0 && ms > b.duration_ms { b.duration_ms } else { ms }
+    let target = target_ms * b.rate.to_u64() / 1000u64
+    // Start a little early so the AAC overlap window is primed, then drop up to the target.
+    let preroll = 4096u64
+    let from = if target > preroll { target - preroll } else { 0u64 }
+    let ts = media.core.rescale_ts(from.to_i64(), media.core.Rational { num: 1, den: b.rate.to_i64() }, b.tb, .NearHalfUp)?
+    b.dm.seek(.Some(b.stream), ts, media.container.SeekFlags { backward: true })?
+    // From the very start the decoder should honor the encoder's initial padding again.
+    let pad = if from == 0 { b.pre } else { 0u32 }
+    b.dec = media.audio.aac.Decoder.from_asc_bytes(b.asc, media.audio.aac.DecodeOptions { initial_padding: pad })?
+    redwell.audio.AudioSink.flush()
+    b.tail = Vec.new<u8>()
+    b.eof = false
+    b.skip = 0u64
+    b.want_start = .Some(target)
+    b.base_frames = target
+    b.sink_base = redwell.audio.AudioSink.frames_played()
+}
+
+/// Index of the chapter containing `ms` (0 when the book has no chapters).
+pub fn Audiobook.chapter_index(b: Audiobook, ms: u64) -> u64 {
+    let idx = 0u64
+    let i = 0u64
+    while i < b.chapters.len() {
+        if b.chapters[i].start_ms <= ms { idx = i }
+        i = i + 1u64
+    }
+    idx
+}
