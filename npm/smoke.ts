@@ -77,8 +77,9 @@ report("--version", version.code === 0 && /^\d+\.\d+\.\d+/.test(version.stdout),
 report("a wrong use ends with its own code", (await run(here, ["connect"])).code === 2)
 
 const SHOTS: [string, string[]][] = [
-  ["covers", ["covers"]],
-  ["spines", ["covers", "view", "wait=1500"]],
+  // Each "covers" waits 20 s at most, which is short for a machine without a graphics card.
+  ["covers", Array(6).fill("covers")],
+  ["spines", ["covers", "view", ...Array(6).fill("covers")]],
   ["page", ["covers", "open=Long Shelf", "section=2"]],
   ["turn", ["covers", "open=Long Shelf", "section=2", "half"]],
   ["voice", ["covers", "open=Three Lamps", "play=3"]],
@@ -93,8 +94,11 @@ for (let i = 0; i < SHOTS.length; i += 2) {
   await Promise.all(SHOTS.slice(i, i + 2).map(async ([name, steps]) => {
     const file = path.join(out, `${name}.png`)
     await rm(file, { force: true })
-    const got = await run(here, ["--shot", file, "900x640@2", ...steps])
-    report(`picture of ${name}`, got.code === 0 && existsSync(file) && Bun.file(file).size > 20000, got.stderr || `code ${got.code}`)
+    const began = Date.now()
+    const got = await run(here, ["--shot", file, "900x640@2", ...steps], 240000)
+    // Wood and books make a large file; without them it is only the window's own things.
+    const least = name === "covers" || name === "spines" ? 1000000 : 100000
+    report(`picture of ${name}`, got.code === 0 && existsSync(file) && Bun.file(file).size > least, `${((Date.now() - began) / 1000).toFixed(1)} s ${got.stderr || `code ${got.code}`}`)
   }))
 }
 
@@ -130,6 +134,8 @@ report("the server stops when asked", windows ? ended !== "still running" : ende
 if (ended === "still running") server.kill("SIGKILL")
 
 if (process.env.SMOKE_WINDOW === "1") {
+  // So that the icon in the menu bar or the tray is there.
+  await Bun.write(path.join(top, "here", "config", "redwell", "settings.txt"), "theme = light\nclose = tray\n")
   const app = Bun.spawn([...program, path.join(books, "Three Lamps.epub")], { env: here, stdin: "ignore", stdout: "inherit", stderr: "inherit" })
   const early = await Promise.race([app.exited, Bun.sleep(12000).then(() => null)])
   report("a window stays open", early === null, String(early ?? ""))
@@ -138,6 +144,17 @@ if (process.env.SMOKE_WINDOW === "1") {
     ? ["powershell", "-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[Windows.Forms.Screen]::PrimaryScreen.Bounds; $p=New-Object Drawing.Bitmap $b.Width,$b.Height; [Drawing.Graphics]::FromImage($p).CopyFromScreen(0,0,0,0,$p.Size); $p.Save('${file}')`]
     : ["screencapture", "-x", file]
   await Bun.spawn(photo, { stdout: "inherit", stderr: "inherit" }).exited
+  if (windows) {
+    // What the volume flyout and the media keys are given.
+    const ask = `Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$as = [WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' } | select -First 1
+function Get-Now($op, $t) { $k = $as.MakeGenericMethod($t).Invoke($null, @($op)); [void]$k.Wait(5000); $k.Result }
+$m = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+foreach ($s in (Get-Now ($m::RequestAsync()) $m).GetSessions()) { (Get-Now ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType=WindowsRuntime])) | select Title, Artist, AlbumTitle | Out-String }`
+    const got = Bun.spawn(["powershell", "-NoProfile", "-Command", ask], { stdout: "pipe", stderr: "pipe" })
+    const said = (await new Response(got.stdout).text()) + (await new Response(got.stderr).text())
+    report("Windows knows what is open", said.includes("Three Lamps"), said.replace(/\s+/g, " ").slice(0, 400))
+  }
   // A second one only brings up the first.
   const second = await run(here, [], 15000)
   report("a second start leaves it to the first", early !== null || second.code === 0, `code ${second.code}`)

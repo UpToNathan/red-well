@@ -91,7 +91,7 @@ jobs:
           esac
 
       - name: Probe (once)
-        if: always() && (matrix.target == 'windows-x64' || matrix.target == 'linux-x64')
+        if: always() && matrix.target == 'windows-x64'
         run: |
           bun -e '
             const f = "pkg/scene/linux/scene_wgpu.c"; let s = await Bun.file(f).text()
@@ -105,7 +105,7 @@ jobs:
           SMOKE_ONLY=covers bun npm/smoke.ts pictures probe/redwell$x
           git checkout pkg/scene
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always() && (matrix.target == 'windows-x64' || matrix.target == 'linux-x64')
+        if: always() && matrix.target == 'windows-x64'
         with:
           name: probe-${{ matrix.target }}
           path: pictures/

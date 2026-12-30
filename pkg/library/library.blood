@@ -150,10 +150,15 @@ pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
     let open: Option<u64> = .None
     let i = 0u64
     while i < items.len() {
-        if open is .None && files.len() > 0u64 && (items[i].audio == files[0] || items[i].text == files[0]) { open = .Some(i) }
+        if open is .None && files.len() > 0u64 && (same_file(items[i].audio, files[0]) || same_file(items[i].text, files[0])) { open = .Some(i) }
         i = i + 1u64
     }
     Start { items: move items, open, unknown: move unknown }
+}
+
+/// Whether `path` leads to `file`, which has no links in it. A folder in library.txt may have some.
+priv fn same_file(path: str, file: str) -> bool needs { std.sys.Fs } {
+    path == file || (std.path.file_name(path) ?? "") == (std.path.file_name(file) ?? "") && (try { std.path.resolve(path)? } catch { _ => path.clone() }) == file
 }
 
 /// Finds every book under `folders` (files are accepted too), pairing audio with text: first the two

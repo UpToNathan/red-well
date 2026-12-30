@@ -201,6 +201,12 @@ static void bind_art(void) {
 
 static bool start(void) {
     WGPUInstanceDescriptor id = WGPU_INSTANCE_DESCRIPTOR_INIT;
+#ifdef _WIN32
+    // Windows' own shader compiler takes 40 s to optimize the shelves, which the card's driver does
+    // anyway. This flag is how wgpu tells it to leave that.
+    WGPUInstanceExtras quick = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Debug };
+    id.nextInChain = &quick.chain;
+#endif
     // Never let go again: NVIDIA's driver breaks other windows when an instance goes away.
     D.inst = wgpuCreateInstance(&id);
     if (!D.inst) return false;
