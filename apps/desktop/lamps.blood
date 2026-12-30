@@ -118,9 +118,11 @@ fn draw_cast(s: App, mut v: ui.View<Msg>, key: u64, at: ui.Rect, deep: f32, lit:
         if strong < 0.12 { continue }
         // Away from the spot, and down; a thick book reaches farther from the wall.
         let away = std.num.min<f32>(std.num.max<f32>(off * (0.05 + deep * 0.013), -18.0), 18.0)
-        let size = ui.Size { w: at.w + deep + SOFT * 2.0, h: at.h + SOFT }
+        // It lies on the wall and fades out over the board, ending where the book stands.
+        let top = at.y + SOFT * 0.5 - deep * RISE
+        let size = ui.Size { w: at.w + deep + SOFT * 2.0, h: at.y + at.h - top }
         let st = v.style(ui.Style { opacity: 0.88 * strong })
-        v.col_ix(key * 16u64 + i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(at.x - SOFT + away, 0.0), top: at.y - SOFT * 0.5 + 9.0 - deep * RISE } }) { mut v =>
+        v.col_ix(key * 16u64 + i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(at.x - SOFT + away, 0.0), top } }) { mut v =>
             v.image_styled("c", size, s.lamps[0].cast, st)
         }
     }

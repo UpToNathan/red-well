@@ -538,8 +538,7 @@ priv fn draw_shelf(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
         }
         let each = card(s) + ROOM + col_gap(s)
         // Shadows first, so none falls on the book beside it.
-        // They fall back, onto the wall: never over the front edge of the board.
-        v.stack("shadows", ui.Box { w: .Fill, h: .Fixed { pt: high - BOARD - SET_BACK }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.stack("shadows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let k = r.first
             while k < r.end {
                 let i = s.order[k]
