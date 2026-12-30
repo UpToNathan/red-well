@@ -124,8 +124,11 @@ const PORT = "17390"
 const server = Bun.spawn([...program, "serve", "--local", "--port", PORT, books], { env: here, stdin: "ignore", stdout: "pipe", stderr: "inherit" })
 report("a server starts", !!(await hear(server, /Only paired devices/)))
 const there = await computer("there", [])
-const pair = Bun.spawn([...program, "pair"], { env: here, stdin: "ignore", stdout: "pipe", stderr: "inherit" })
-const code = (await hear(pair, /connect (\S+) (\S+)/))?.slice(1)
+const ask = () => Bun.spawn([...program, "pair"], { env: here, stdin: "ignore", stdout: "pipe", stderr: "inherit" })
+let pair = ask()
+let code = (await hear(pair, /connect (\S+) (\S+)/))?.slice(1)
+// The server says it starts a moment before it does.
+for (let i = 0; i < 5 && !code; i++) { await Bun.sleep(1000); pair = ask(); code = (await hear(pair, /connect (\S+) (\S+)/))?.slice(1) }
 if (code) {
   const met = await run(there, ["connect", code[0], code[1]])
   report("another computer pairs with it", met.code === 0, met.stdout + met.stderr)
