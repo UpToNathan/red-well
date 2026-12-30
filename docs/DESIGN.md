@@ -65,6 +65,8 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   widths are used. Tables are shown as lines of text.
 - Windows links no voices to texts: Hex is not there. On macOS and Windows the terminal app has no media keys,
   and the player controls do not get the sentence being read.
+- On Windows the shelves are drawn through Vulkan. Without it they use Direct3D, whose shader compiler takes
+  about 20 s for them at each start; pages are there at once.
 - The terminal app draws pictures with the kitty graphics protocol, or as colored blocks where the
   terminal does not have it.
 - Highlight timing inside a window is approximate.

@@ -85,11 +85,6 @@ const SHOTS: [string, string[]][] = [
   ["voice", ["covers", "open=Three Lamps", "play=3"]],
 ]
 // Each has its own window and card, so two at a time are enough.
-if (process.env.SMOKE_ONLY) {
-  const got = await run(here, ["--shot", path.join(out, "probe.png"), "900x640@2", "covers", "wait=90000"], 150000)
-  console.log(got.code, got.stderr)
-  process.exit(0)
-}
 for (let i = 0; i < SHOTS.length; i += 2) {
   await Promise.all(SHOTS.slice(i, i + 2).map(async ([name, steps]) => {
     const file = path.join(out, `${name}.png`)
