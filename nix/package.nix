@@ -89,7 +89,10 @@ stdenv.mkDerivation {
     runHook preInstall
     install -Dm755 -t $out/bin redwell redwell-sync
     install -Dm644 ${../assets/red-well.svg} $out/share/icons/hicolor/scalable/apps/red-well.svg
-    wrapProgram $out/bin/redwell --suffix PATH : ${lib.makeBinPath [ pkgs.fontconfig pkgs.xdg-utils ]}
+    # Pictures are copied into memory the graphics card shares. glibc's choice for large copies, one
+    # instruction that goes byte by byte there, can take a second for each; plain loops do not.
+    wrapProgram $out/bin/redwell --suffix PATH : ${lib.makeBinPath [ pkgs.fontconfig pkgs.xdg-utils ]} \
+      --set-default GLIBC_TUNABLES glibc.cpu.x86_rep_movsb_threshold=0x7fffffffffff:glibc.cpu.x86_rep_stosb_threshold=0x7fffffffffff
     runHook postInstall
   '';
 

@@ -10,6 +10,8 @@ pub struct Reader {
     pub step: u64
     /// Which link on the pages showing the keyboard is on.
     pub link: Option<u64> = .None
+    /// Counts how often pages were laid out, to tell that they are others now.
+    pub laid: u64 = 0u64
     spec: redwell.layout.Spec
     ready: bool
 }
@@ -28,6 +30,7 @@ priv fn load(mut r: Reader, s: Session, sec: u64, measure: |view str, u8| -> f32
     r.sec = sec
     r.link = .None
     r.ready = true
+    r.laid = r.laid + 1u64
 }
 
 /// Shows the page holding the session's place, re-flowing only when the section or page size

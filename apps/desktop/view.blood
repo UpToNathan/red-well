@@ -575,51 +575,55 @@ fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.Aud
     bind_keys(s, mut v)
     let root = v.style(ui.Style { bg: .Some(rgb(if reading(s) { desk(s.theme) } else { s.theme.background })) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        if !reading(s) || s.sink > 0.0 || s.front.len() > 0u64 && s.front[0].stage == Stage.Rise { draw_library(s, mut v) }
-        if s.front.len() > 0u64 && s.front[0].stage == Stage.Rise { draw_front(s, mut v) }
-        else if going(s) {
-            let f = s.front[0]
-            if f.paged {
-                draw_veil(s, mut v, 1.0 - soft(std.num.min<f32>(f.u / 0.62, 1.0)))
-                draw_bars(s, mut v, 1.0 - f.u * 4.0, false)
-            }
-            // The cover comes in over the pages it closes on.
-            if f.u < LIFTS_AT && f.ajar >= 1.0 || !boards(s) { draw_spread(s, mut v, if boards(s) { 1.0 } else { 1.0 - f.u * 3.5 }) }
-            draw_front(s, mut v)
-        } else if s.low || s.sink > 0.0 {
-            draw_veil(s, mut v, 1.0 - soft(s.sink))
-            draw_bars(s, mut v, 1.0 - s.sink * 3.0, reading(s))
-            draw_spread(s, mut v, 1.0)
-            if s.low {
-                let g = geometry(s)
-                let w = g.page_w * g.step.to_f32()
-                v.row("lift", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (s.w - w) * 0.5, top: g.top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-                    v.col("hit", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v => v.space() }
-                    v.on_click(.Open(s.open_ix))
-                    v.describe_click_label("Back to ${s.book[0].item.title}")
+        // As large as everything in it was worked out for: just after the window changed its size that is
+        // the old size, for one frame, and the controls would run into each other.
+        v.stack("all", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: s.h } }) { mut v =>
+            if !reading(s) || s.sink > 0.0 || s.front.len() > 0u64 && s.front[0].stage == Stage.Rise { draw_library(s, mut v) }
+            if s.front.len() > 0u64 && s.front[0].stage == Stage.Rise { draw_front(s, mut v) }
+            else if going(s) {
+                let f = s.front[0]
+                if f.paged {
+                    draw_veil(s, mut v, 1.0 - soft(std.num.min<f32>(f.u / 0.62, 1.0)))
+                    draw_bars(s, mut v, 1.0 - f.u * 4.0, false)
                 }
-            }
-        } else if reading(s) {
-            // The bars come in as the book opens.
-            let bars = if s.front.len() > 0u64 && s.front[0].stage == Stage.Open { std.num.min<f32>(s.front[0].u * 4.0, 1.0) } else { 1.0 }
-            v.col("read", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { group_opacity: bars < 1.0, opacity: bars }) }) { mut v =>
-                draw_top(s, mut v)
-                let drop = if s.book[0].has_text() { geometry(s).top - BAR_TOP } else { 0.0 }
-                v.col("mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { top: drop } }) { mut v =>
-                    if s.book[0].has_text() && s.front.len() > 0u64 && s.front[0].stage != Stage.Settle && (!art_ready(s) || s.art.ratio > 0.0) { v.space() }
-                    else if s.book[0].has_text() { draw_pages(s, mut v) } else { draw_listening(s, mut v) }
+                // The cover comes in over the pages it closes on.
+                if f.u < LIFTS_AT && f.ajar >= 1.0 || !boards(s) { draw_spread(s, mut v, if boards(s) { 1.0 } else { 1.0 - f.u * 3.5 }) }
+                draw_front(s, mut v)
+            } else if s.low || s.sink > 0.0 {
+                draw_veil(s, mut v, 1.0 - soft(s.sink))
+                draw_bars(s, mut v, 1.0 - s.sink * 3.0, reading(s))
+                draw_spread(s, mut v, 1.0)
+                if s.low {
+                    let g = geometry(s)
+                    let w = g.page_w * g.step.to_f32()
+                    v.row("lift", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (s.w - w) * 0.5, top: g.top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                        v.col("hit", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v => v.space() }
+                        v.on_click(.Open(s.open_ix))
+                        v.describe_click_label("Back to ${s.book[0].item.title}")
+                    }
                 }
-                draw_player(s, mut v)
+            } else if reading(s) {
+                // The bars come in as the book opens.
+                let bars = if s.front.len() > 0u64 && s.front[0].stage == Stage.Open { std.num.min<f32>(s.front[0].u * 4.0, 1.0) } else { 1.0 }
+                v.col("read", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { group_opacity: bars < 1.0, opacity: bars }) }) { mut v =>
+                    draw_top(s, mut v)
+                    let drop = if s.book[0].has_text() { geometry(s).top - BAR_TOP } else { 0.0 }
+                    v.col("mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { top: drop } }) { mut v =>
+                        if s.book[0].has_text() && s.front.len() > 0u64 && s.front[0].stage != Stage.Settle && (!art_ready(s) || s.art.ratio > 0.0) { v.space() }
+                        else if s.book[0].has_text() { draw_pages(s, mut v) } else { draw_listening(s, mut v) }
+                    }
+                    draw_player(s, mut v)
+                }
+                draw_front(s, mut v)
+                draw_skip(s, mut v)
             }
-            draw_front(s, mut v)
-            draw_skip(s, mut v)
+            if reading(s) {
+                if s.contents { draw_contents(s, mut v) }
+                if s.playback { draw_playback(s, mut v) }
+            }
+            draw_picked(s, mut v)
+            if s.tuning { draw_settings(s, mut v) }
+            if s.help { draw_help(s, mut v) }
         }
-        if reading(s) {
-            if s.contents { draw_contents(s, mut v) }
-            if s.playback { draw_playback(s, mut v) }
-        }
-        draw_picked(s, mut v)
-        if s.tuning { draw_settings(s, mut v) }
-        if s.help { draw_help(s, mut v) }
     }
 }

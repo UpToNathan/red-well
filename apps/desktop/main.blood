@@ -12,6 +12,8 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if !s.hidden {
         sh.window_with(ui.app.MAIN, "Red Well", ui.app.WindowSpec { kind, theme, capacity: 2048u64 })
         sh.on_close(.Close)
+        // Before the window is drawn again, or its first frame would still be laid out for the old size.
+        sh.on_change({ i => Msg.Sized { w: i.w, h: i.h, scale: i.scale } })
     }
     sh.on_quit(.Quit)
     if s.film_ns > 0u64 { return }
@@ -35,9 +37,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.s
     s.now_ns = if s.film_ns > 0u64 { s.film_ns } else { r.now_ns() }
     if s.turning.len() == 0u64 && !moving(s) && !gliding(s) && !stirring(s) { s.last_ns = s.now_ns }
     if r.window(ui.app.MAIN) is .Some(info) {
-        if info.w > 1.0 { s.w = info.w; s.h = info.h }
+        if take_size(mut s, info.w, info.h, info.scale) { r.invalidate(ui.app.MAIN) }
         s.focused = info.focused
-        s.case.dots = info.scale * s.settings.interface_size.to_f32() / 100.0
     }
     else if s.hidden { come_back(mut s) }
     if s.hidden { return }
@@ -171,6 +172,7 @@ priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
     let widths = Map.new<str, f32>()
     let before = view_leaf(s)
     let had = s.reader.pages.len() > 0u64
+    let laid = s.reader.laid
     let dir = 0i64
     let dragging = false
     if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing {
@@ -183,7 +185,7 @@ priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
         else if d < 0i64 { swing(mut s, false); s.want_turn = 0i64; return true }
     }
     s.want_turn = 0i64
-    if dir == 0i64 { return !had }
+    if dir == 0i64 { return !had || s.reader.laid != laid }
     if s.settings.turn() == redwell.settings.Turn.None || s.front.len() > 0u64 { return true }
     let after = view_leaf(s)
     s.last_ns = s.now_ns

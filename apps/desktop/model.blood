@@ -55,6 +55,8 @@ enum Msg {
     Close
     Hide
     Desk
+    /// The window has another size, or moved to a screen with other dots.
+    Sized { w: f32, h: f32, scale: f32 }
     /// Next or previous link on the page, and back from one.
     Link(i64)
     GoBack
@@ -208,6 +210,17 @@ struct App {
     last_ns: u64
     /// The clock while recording frame by frame; 0 for the real one.
     film_ns: u64
+}
+
+/// Takes the window's size. True when it is another one than before.
+fn take_size(mut s: App, w: f32, h: f32, scale: f32) -> bool {
+    if w <= 1.0 { return false }
+    let dots = scale * s.settings.interface_size.to_f32() / 100.0
+    if w == s.w && h == s.h && dots == s.case.dots { return false }
+    s.w = w
+    s.h = h
+    s.case.dots = dots
+    true
 }
 
 /// Puts `settings` into effect.
@@ -461,7 +474,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
 
 fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
-    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Point || m is .PointAway) { c.focus(ui.Id.none()) }
+    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Point || m is .PointAway || m is .Sized) { c.focus(ui.Id.none()) }
     if m is .Open(_) || m is .Page || m is .Point { s.keys = false }
     match m {
         .Open(i) => { open_book(mut s, i); return }
@@ -522,6 +535,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
             return
         }
         .Desk => { heed(mut s, mut c); return }
+        .Sized { w, h, scale } => { take_size(mut s, w, h, scale); return }
         .Tick => {
             if s.mode.poll() { apply_settings(mut s) }
             watch_files(mut s)
