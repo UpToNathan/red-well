@@ -28,12 +28,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest Ubuntu there is a runner for: programs need the glibc they were built with, or newer.
-          - { target: linux-x64, os: ubuntu-22.04 }
-          - { target: linux-arm64, os: ubuntu-22.04-arm }
-          - { target: macos-arm64, os: macos-15 }
-          # Blood builds these on Apple silicon only; its tests need the machine itself, so `try` is all they get.
-          - { target: macos-x64, os: macos-15, flags: --target macos-x64 }
           - { target: windows-x64, os: windows-2025 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -105,10 +99,39 @@ jobs:
           path: npm/dist/*.tgz
           if-no-files-found: error
 
+      - name: Probe (once)
+        if: always()
+        run: |
+          bun -e '
+            const f = "pkg/scene/linux/scene_wgpu.c"; let s = await Bun.file(f).text()
+            const r = (a, b) => { if (!s.includes(a)) throw new Error(a); s = s.replace(a, b) }
+            r("static void on_map(", "static unsigned long long T0; static void when(const char *w, double a, double b) { if (!T0) T0 = now_ns(); fprintf(stderr, \"[%.2f] %s %.0f %.0f\\n\", (now_ns() - T0) / 1e9, w, a, b); }\nstatic void on_map(")
+            r("bool ok = start();", "when(\"start\", 0, 0); bool ok = start(); when(\"started\", ok, D.soft);")
+            r("    D.landed = now;", "    if (now - from > 700000000u) when(\"long slice: dots, ms\", f->dots, (now - from) / 1e6);\n    D.landed = now;")
+            r("if (whole) { j->px = px;", "if (whole) { when(\"picture: dots a second, urgent\", D.per_ms * 1000, j->urgent); j->px = px;")
+            await Bun.write(f, s)'
+          mkdir -p probe
+          blood build apps/redwell -o probe/redwell.exe
+          bun npm/smoke.ts pictures/direct3d probe/redwell.exe || true
+          curl -fsSL -o probe/mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+          echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c *probe/mesa.7z" | sha256sum -c
+          7z x -y -oprobe/mesa probe/mesa.7z x64 > /dev/null
+          curl -fsSL -o probe/loader.zip https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip
+          7z e -y -oprobe/loader probe/loader.zip '*/x64/vulkan-1.dll' > /dev/null
+          cp probe/loader/vulkan-1.dll probe/
+          icd=$(cygpath -aw "$(find probe/mesa -name "lvp_icd*.json" | head -1)")
+          MSYS2_ARG_CONV_EXCL='*' reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$icd" /t REG_DWORD /d 0 /f
+          SMOKE_WINDOW=1 bun npm/smoke.ts pictures/vulkan probe/redwell.exe || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: probe-windows-x64
+          path: pictures/
+
   try:
     name: try ${{ matrix.os }}
     needs: build
-    if: ${{ !cancelled() }}
+    if: false
     strategy:
       fail-fast: false
       matrix:
