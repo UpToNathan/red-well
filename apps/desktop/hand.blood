@@ -1,5 +1,5 @@
-/// Books off the shelf. One under the pointer or the arrow keys comes out to show its cover; a click
-/// or Enter takes it in hand, where it is opened or put back. While a book turns it is drawn anew for
+/// Books off the shelf. One under the pointer or the arrow keys comes out to show its cover and what can
+/// be done with it. A click or Enter picks it up, and it opens as it reaches the reader. While a book turns it is drawn anew for
 /// every step. Otherwise one picture of it is moved and scaled, which costs next to nothing.
 ///
 /// A book is never missing and never there twice: the shelf goes on showing it until its loose picture
@@ -11,6 +11,8 @@ enum Whereto {
     /// Out of the shelf a little, to be looked at.
     Out
     Hand
+    /// Open before the reader, or lying at the lower edge of the shelf: it has no picture of its own.
+    Read
     Home
 }
 
@@ -54,6 +56,13 @@ struct Loose {
     asked_ns: u64
     /// Which of the card's large covers it has, from 1.
     large: u32
+    /// Comes home from the reader, over everything else on the shelf. `held` while its covers still close.
+    high: bool
+    held: bool
+    /// How much is seen of the choice on it.
+    plate: f32
+    /// Where the zero point of its place was in the window.
+    zero: (f32, f32)
 }
 
 /// A picture of a cover that has come nearer, ready before the pointer gets there.
@@ -73,7 +82,7 @@ fn in_hand(s: App) -> Option<u64> {
 
 /// Whether anything is moving, coming in or going out.
 fn stirring(s: App) -> bool {
-    for l in s.case.loose { if l.u < 1.0 || l.home_again() || l.seen < 1.0 || (!l.next.image.is_none() && l.mix < 1.0) { return true } }
+    for l in s.case.loose { if l.to == Whereto.Read { continue }; if l.to == Whereto.Out && l.u >= 1.0 && l.plate < 1.0 { return true }; if l.u < 1.0 || l.home_again() || l.seen < 1.0 || (!l.next.image.is_none() && l.mix < 1.0) { return true } }
     for p in s.case.pieces { if p.seen < 1.0 && (p.gap || !p.image.is_none()) { return true } }
     s.case.over != s.case.rested || (s.case.whole && s.case.still.on) || s.case.reading > 0u64
 }
@@ -89,7 +98,7 @@ priv fn pose_key(p: redwell.scene.Pose, extra: u64) -> u64 {
 priv fn Loose.turning(l: Loose) -> bool { l.from.turn - l.goal.turn > 0.02 || l.goal.turn - l.from.turn > 0.02 || l.from.lean - l.goal.lean > 0.02 || l.goal.lean - l.from.lean > 0.02 }
 
 priv fn limit(v: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(v, hi), lo) }
-priv fn soft(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+fn soft(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
 priv fn slowing(t: f32) -> f32 { 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) }
 priv fn both_ends(t: f32) -> f32 { t * t * t * (t * (6.0 * t - 15.0) + 10.0) }
 
@@ -108,19 +117,28 @@ priv fn out_goal(s: App, l: Loose) -> redwell.scene.Pose {
     redwell.scene.held_at(left + w * 0.5, l.size.high * grow * 0.5, grow, l.size, 0.0 - l.home.eye.z, 1.0)
 }
 
-/// In hand it is before the reader, in the middle of the window.
+/// In hand it is where the closed book lies on the reader's desk.
 priv fn hand_goal(s: App, l: Loose) -> redwell.scene.Pose {
+    let g = geometry_for(s, l.item < s.items.len() && !s.items[l.item].audio.is_empty())
+    posed(s, l, closed_rect(g, l.size.high / std.num.max<f32>(l.size.wide, 1.0), s.w))
+}
+
+/// Facing the reader, as high as a piece of the window and in the middle of it.
+priv fn posed(s: App, l: Loose, r: ui.Rect) -> redwell.scene.Pose {
     let k = unit(s)
     let zero = zero_of(s, l.row, l.col)
-    let room = s.h - LIBRARY_HEAD - 86.0
-    let grow = std.num.min<f32>(std.num.min<f32>(440.0, room) / l.size.high, (s.w - 60.0) / l.size.wide) / k
-    let x = s.w * 0.5
-    let y = LIBRARY_HEAD + 18.0 + room * 0.5
-    redwell.scene.held_at((x - zero.0) / k, (zero.1 - y) / k, grow, l.size, 0.0 - l.home.eye.z, 1.0)
+    redwell.scene.held_at((r.x + r.w * 0.5 - zero.0) / k, (zero.1 - r.y - r.h * 0.5) / k, r.h / (l.size.high * k), l.size, 0.0 - l.home.eye.z, 1.0)
+}
+
+/// The cover of a loose book in the window.
+priv fn face_rect(s: App, l: Loose, p: redwell.scene.Pose) -> ui.Rect {
+    let zero = zero_of(s, l.row, l.col)
+    let f = framed(p, l.size, unit(s)).0
+    ui.Rect.new(zero.0 + f.x, zero.1 + f.y, f.w, f.h)
 }
 
 priv fn send(mut s: App, i: u64, to: Whereto, time: f32) {
-    let goal = match to { .Out => out_goal(s, s.case.loose[i]), .Hand => hand_goal(s, s.case.loose[i]), .Home => s.case.loose[i].home }
+    let goal = match to { .Out => out_goal(s, s.case.loose[i]), .Hand => hand_goal(s, s.case.loose[i]), .Home | .Read => s.case.loose[i].home }
     s.case.loose[i].from = s.case.loose[i].now
     s.case.loose[i].goal = goal
     s.case.loose[i].to = to
@@ -128,6 +146,8 @@ priv fn send(mut s: App, i: u64, to: Whereto, time: f32) {
     s.case.loose[i].time = time
     if to == Whereto.Hand || spines(s) { s.case.loose[i].gone = true }
     if to != Whereto.Hand { s.case.loose[i].large = 0u32 }
+    if to != Whereto.Home { s.case.loose[i].high = false }
+    s.case.loose[i].held = false
 }
 
 priv fn find_loose(s: App, item: u64) -> Option<u64> {
@@ -140,16 +160,23 @@ priv fn pull(mut s: App, item: u64) -> u64 {
     if find_loose(s, item) is .Some(i) { return i }
     let at = spot_of(s, item)
     let home = home_of(s, item)
-    s.case.loose.push(Loose { item, row: at.0, col: at.1, size: book_size(s, item), to: .Out, home, from: home, goal: home, now: home, u: 1.0, time: 1.0, gone: spines(s), seen: 0.0, shot: Shot.none(), next: Shot.none(), mix: 0.0, job: 0u32, job_shot: Shot.none(), job_w: 0u64, job_h: 0u64, job_live: false, asked_ns: 0u64, large: 0u32 })
+    s.case.loose.push(Loose { item, row: at.0, col: at.1, size: book_size(s, item), to: .Out, home, from: home, goal: home, now: home, u: 1.0, time: 1.0, gone: spines(s), seen: 0.0, shot: Shot.none(), next: Shot.none(), mix: 0.0, job: 0u32, job_shot: Shot.none(), job_w: 0u64, job_h: 0u64, job_live: false, asked_ns: 0u64, large: 0u32, high: false, held: false, plate: 0.0, zero: zero_of(s, at.0, at.1) })
     s.case.loose.len() - 1u64
 }
 
-/// Takes a book in hand.
+/// Picks a book up; `arrive` opens it when it is there.
 fn take_up(mut s: App, item: u64) {
     if in_hand(s) is .Some(_) || !s.covers[item].measured { return }
     let i = pull(mut s, item)
     s.pick = place_of(s, item)
-    send(mut s, i, .Hand, if s.case.loose[i].now.turn < 1.0 { 0.62 } else { 0.46 })
+    send(mut s, i, .Hand, if s.case.loose[i].now.turn < 1.0 { 0.62 } else { 0.5 })
+}
+
+/// The book that was picked up, when it has reached the reader and nothing is on its way home.
+fn arrived(s: App) -> Option<u64> {
+    let .Some(i) = in_hand(s) else { return .None }
+    if s.case.loose[i].u < 1.0 || s.front.len() > 0u64 { return .None }
+    .Some(s.case.loose[i].item)
 }
 
 fn put_back(mut s: App) {
@@ -161,16 +188,98 @@ fn put_back(mut s: App) {
     s.case.pointer = .None
     s.keys = false
     send(mut s, i, .Home, 0.48)
+    s.case.loose[i].high = true
+}
+
+/// The shelf is out of sight: whatever was on its way there has arrived.
+fn all_home(mut s: App) {
+    for i in 0u64..s.case.loose.len() {
+        let l = s.case.loose[i]
+        if l.to == Whereto.Hand || l.to == Whereto.Read { continue }
+        s.case.loose[i].to = .Home
+        s.case.loose[i].now = l.home
+        s.case.loose[i].u = 1.0
+        s.case.loose[i].seen = 0.0
+        s.case.loose[i].high = false
+        s.case.loose[i].held = false
+    }
+}
+
+/// The book that is out to be looked at.
+fn peeked(s: App) -> Option<u64> {
+    for i in 0u64..s.case.loose.len() { if s.case.loose[i].to == Whereto.Out { return .Some(i) } }
+    .None
+}
+
+/// Puts back the one that is looked at. It stays there until the pointer has been elsewhere.
+fn leave_be(mut s: App) {
+    let .Some(i) = peeked(s) else { return }
+    s.case.let_be = .Some(s.case.loose[i].item)
+    s.keys = false
+    s.case.rested = .None
+    send(mut s, i, .Home, if spines(s) { 0.3 } else { 0.16 })
+}
+
+/// A book is with the reader now: its place stays empty, and it is not drawn here.
+fn with_reader(mut s: App, item: u64) {
+    if s.case.broken || item >= s.covers.len() || !s.covers[item].measured || s.rows.len() == 0u64 { return }
+    let i = pull(mut s, item)
+    s.case.loose[i].to = .Read
+    s.case.loose[i].gone = true
+    s.case.loose[i].high = false
+    s.case.loose[i].held = false
+    s.case.loose[i].u = 1.0
+}
+
+/// Sends the book the reader closes home, from where its cover comes to lie in the window.
+fn fly_home(mut s: App, item: u64, from: ui.Rect) {
+    with_reader(mut s, item)
+    let .Some(i) = find_loose(s, item) else { return }
+    s.case.loose[i].now = posed(s, s.case.loose[i], from)
+    send(mut s, i, .Home, if spines(s) { 0.56 } else { 0.5 })
+    s.case.loose[i].high = true
+    s.case.loose[i].held = true
+    // Nothing comes out before the pointer moves again.
+    s.case.pointer = .None
+    s.case.over = .None
+    s.case.rested = .None
+    s.keys = false
+}
+
+/// Whether the closed book can go on as the one the shelf draws, and where that is.
+fn can_leave(s: App) -> bool {
+    let .Some(i) = find_loose(s, s.open_ix) else { return true }
+    s.case.broken || s.case.whole && !s.case.loose[i].shot.image.is_none()
+}
+fn leaving_rect(s: App) -> Option<ui.Rect> {
+    let .Some(i) = find_loose(s, s.open_ix) else { return .None }
+    .Some(face_rect(s, s.case.loose[i], s.case.loose[i].now))
 }
 
 /// Where the cover of the book in hand is in the window, for the reader to open it from.
 fn hand_rect(s: App) -> Option<ui.Rect> {
     let .Some(i) = in_hand(s) else { return .None }
-    let l = s.case.loose[i]
-    let f = l.goal.face(l.size)
-    let k = unit(s)
-    let zero = zero_of(s, l.row, l.col)
-    .Some(ui.Rect.new(zero.0 + f[0].0 * k, zero.1 - f[3].1 * k, (f[1].0 - f[0].0) * k, (f[3].1 - f[0].1) * k))
+    .Some(face_rect(s, s.case.loose[i], s.case.loose[i].goal))
+}
+
+/// The choice on a book that is out: a plate along the lower edge of its cover, and where on it the
+/// part for putting back begins.
+priv fn plate_rect(s: App, l: Loose) -> ui.Rect {
+    let r = face_rect(s, l, l.goal)
+    ui.Rect.new(r.x + 5.0, r.y + r.h - 30.0, r.w - 10.0, 25.0)
+}
+const PLATE_PART: f32 = 0.6
+priv fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// What a click at the pointer means: the book, and whether it is to be put back.
+fn clicked(s: App) -> Option<(u64, bool)> {
+    if s.case.pointer is .Some(p) { if peeked(s) is .Some(i) {
+        let l = s.case.loose[i]
+        let r = plate_rect(s, l)
+        if l.plate > 0.3 && inside(r, p.0, p.1) { return .Some((l.item, p.0 > r.x + r.w * PLATE_PART)) }
+    } }
+    if s.case.over is .Some(i) { return .Some((i, false)) }
+    .None
 }
 
 /// The book the pointer is on. Books stand close, so it goes by their real shape, and the one it is
@@ -178,6 +287,14 @@ fn hand_rect(s: App) -> Option<ui.Rect> {
 priv fn under_pointer(s: App) -> Option<u64> {
     let .Some(p) = s.case.pointer else { return .None }
     if p.1 < LIBRARY_HEAD || s.rows.len() == 0u64 { return .None }
+    if s.low {
+        // The open book lies over the shelf there.
+        let g = geometry(s)
+        let w = g.page_w * g.step.to_f32()
+        if p.1 >= g.top && p.0 >= (s.w - w) * 0.5 && p.0 < (s.w + w) * 0.5 { return .None }
+    }
+    // The choice can be reached although other books are under it.
+    if peeked(s) is .Some(i) { let l = s.case.loose[i]; if l.plate > 0.3 && s.case.over == .Some(l.item) && inside(plate_rect(s, l), p.0, p.1) { return .Some(l.item) } }
     let y = p.1 - LIBRARY_HEAD + ui.engine.points(s.shelf.offset())
     let row = 0u64
     let top = 0.0f32
@@ -192,7 +309,7 @@ priv fn under_pointer(s: App) -> Option<u64> {
     let far = 2.5f32
     for n in s.rows[row].first..s.rows[row].end {
         let i = s.order[n]
-        if !s.covers[i].measured || spines(s) && spot_of(s, i).1 != col { continue }
+        if !s.covers[i].measured || spines(s) && spot_of(s, i).1 != col || is_read(s, i) { continue }
         let d = redwell.scene.far_from(home_of(s, i).face(book_size(s, i)), x, up)
         if s.case.over == .Some(i) { d = std.num.max<f32>(d - 1.5, 0.0) - 0.01 }
         if d < far { far = d; best = .Some(i) }
@@ -200,15 +317,22 @@ priv fn under_pointer(s: App) -> Option<u64> {
     best
 }
 
+/// Whether the reader has it, open.
+priv fn is_read(s: App, item: u64) -> bool { if find_loose(s, item) is .Some(i) { s.case.loose[i].to == Whereto.Read } else { false } }
+
 /// Follows the pointer and the keys: sends books out and home.
 fn tend_hand(mut s: App) {
+    for i in 0u64..s.case.loose.len() { s.case.loose[i].zero = zero_of(s, s.case.loose[i].row, s.case.loose[i].col) }
+    s.case.scale = unit(s)
+    if s.low && !going(s) && !is_read(s, s.open_ix) { let i = s.open_ix; with_reader(mut s, i) }
     let over = if s.keys || s.tuning || s.help { Option<u64>.None } else { under_pointer(s) }
+    if over != s.case.let_be { s.case.let_be = .None } else { over = .None }
     if over != s.case.over { s.case.over = over; s.case.over_ns = s.now_ns }
     // A spine only comes out where the pointer rests, not everywhere it passes.
     let rest = if !spines(s) { 0u64 } else if over is .None { 90000000u64 } else { 45000000u64 }
     if s.case.over != s.case.rested && s.now_ns >= s.case.over_ns + rest { s.case.rested = s.case.over }
     if in_hand(s) is .Some(h) {
-        for i in 0u64..s.case.loose.len() { if i != h && s.case.loose[i].to != Whereto.Home { send(mut s, i, .Home, 0.3) } }
+        for i in 0u64..s.case.loose.len() { if i != h && s.case.loose[i].to == Whereto.Out { send(mut s, i, .Home, 0.3) } }
         return
     }
     let want = if s.tuning || s.help { Option<u64>.None } else if s.keys && s.pick < s.order.len() { Option<u64>.Some(s.order[s.pick]) } else { s.case.rested }
@@ -216,9 +340,10 @@ fn tend_hand(mut s: App) {
         if s.case.loose[i].to == Whereto.Out && want != .Some(s.case.loose[i].item) { send(mut s, i, .Home, if spines(s) { 0.3 } else { 0.16 }) }
     }
     if want is .Some(item) {
-        if !s.covers[item].measured { return }
+        if !s.covers[item].measured || is_read(s, item) { return }
         let i = pull(mut s, item)
         let l = s.case.loose[i]
+        if l.high { return }
         if l.to != Whereto.Out || l.goal.out == 0.0 { send(mut s, i, .Out, if spines(s) { 0.43 } else { 0.16 }) }
     }
 }
@@ -229,7 +354,13 @@ fn advance_hand(mut s: App, dt: f32) {
     let still = s.settings.turn() == redwell.settings.Turn.None
     for i in 0u64..s.case.loose.len() {
         let l = s.case.loose[i]
-        if l.shot.image.is_none() { continue }
+        s.case.loose[i].plate = if l.to == Whereto.Out && l.u >= 1.0 { std.num.min<f32>(l.plate + dt / 0.12, 1.0) } else { std.num.max<f32>(l.plate - dt / 0.08, 0.0) }
+        if l.shot.image.is_none() || l.to == Whereto.Read { continue }
+        if l.held {
+            s.case.loose[i].seen = std.num.min<f32>(l.seen + dt / 0.06, 1.0)
+            if going(s) && (s.front[0].u < leaves_at(s) || !can_leave(s)) { continue }
+            s.case.loose[i].held = false
+        }
         if !l.next.image.is_none() { s.case.loose[i].mix = std.num.min<f32>(l.mix + dt / 0.09, 1.0) }
         // At home it goes out over the shelf's own picture of it, once that is there.
         if l.home_again() { if !left_out(s, l.item) { s.case.loose[i].seen = std.num.max<f32>(l.seen - dt / 0.08, 0.0) }; continue }
@@ -240,8 +371,8 @@ fn advance_hand(mut s: App, dt: f32) {
         if u >= 1.0 { s.case.loose[i].now = l.goal; continue }
         let turning = l.turning()
         let back = l.goal.out < l.from.out
-        let go = if !turning { slowing(u) } else if back { both_ends(limit(u / 0.8, 0.0, 1.0)) } else { slowing(limit((u - 0.16) / 0.84, 0.0, 1.0)) * 0.55 + both_ends(limit((u - 0.1) / 0.8, 0.0, 1.0)) * 0.45 }
-        let off = if !turning { slowing(u) } else if back { soft(limit((u - 0.35) / 0.65, 0.0, 1.0)) } else { slowing(limit(u / 0.42, 0.0, 1.0)) }
+        let go = if !turning { if l.high { soft(u) } else { slowing(u) } } else if back { both_ends(limit(u / 0.8, 0.0, 1.0)) } else { slowing(limit((u - 0.16) / 0.84, 0.0, 1.0)) * 0.55 + both_ends(limit((u - 0.1) / 0.8, 0.0, 1.0)) * 0.45 }
+        let off = if !turning { go } else if back { soft(limit((u - 0.35) / 0.65, 0.0, 1.0)) } else { slowing(limit(u / 0.42, 0.0, 1.0)) }
         let lean = if turning && !back { slowing(limit(u / 0.6, 0.0, 1.0)) } else { go }
         let p = l.from.mix(l.goal, go, go, lean, off)
         if turning { p.at.z = p.at.z - 24.0 * std.f32.sin(PI * limit(if back { (u - 0.3) / 0.7 } else { u / 0.62 }, 0.0, 1.0)) }
@@ -432,7 +563,17 @@ priv fn show_next(mut win: ui.Window, mut s: App, i: u64, shot: Shot) needs { ui
 /// Asks for the picture a loose book needs next, if any. True when one was there already.
 priv fn ask_loose(mut win: ui.Window, mut s: App, i: u64) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let l = s.case.loose[i]
-    if l.home_again() { return false }
+    if l.home_again() || l.to == Whereto.Read { return false }
+    if l.held {
+        if !l.shot.image.is_none() { return false }
+        let a = ask_shot(mut s, l.item, l.row, l.col, l.size, l.now, 9u32, 3u32, 1.0, 0u32)
+        s.case.loose[i].job = a.0
+        s.case.loose[i].job_shot = a.1
+        s.case.loose[i].job_w = a.2
+        s.case.loose[i].job_h = a.3
+        s.case.loose[i].job_live = false
+        return false
+    }
     let have = if l.next.image.is_none() { l.shot.key } else { l.next.key }
     if l.u < 1.0 && l.turning() {
         let key = pose_key(l.now, 1u64)
@@ -517,49 +658,101 @@ priv fn take_large(mut s: App) -> bool needs { Reader, redwell.scene.Easel, std.
     true
 }
 
-/// The shelves moved under the books: those on their way are put back at once, and the one in hand
-/// learns where it belongs now.
+/// The shelves moved under the books: those that came out a little are put back at once, and one that
+/// is with the reader, or between there and the shelf, learns where it belongs now and flies on.
 fn resettle(mut win: ui.Window, mut s: App) needs { ui.WindowHost, redwell.scene.Easel } {
     let i = 0u64
     while i < s.case.loose.len() {
-        // A book that was closed a moment ago is still in hand, about to go home.
-        let leaving = s.case.loose[i].to == Whereto.Home && s.case.loose[i].u < 0.2 && s.case.loose[i].from.out >= 1.0
-        if (s.case.loose[i].to == Whereto.Hand || leaving) && s.case.loose[i].item < s.items.len() {
-            let item = s.case.loose[i].item
-            let at = spot_of(s, item)
-            s.case.loose[i].row = at.0
-            s.case.loose[i].col = at.1
-            s.case.loose[i].size = book_size(s, item)
-            s.case.loose[i].home = home_of(s, item)
-            let goal = hand_goal(s, s.case.loose[i])
-            s.case.loose[i].now = goal
-            s.case.loose[i].from = goal
-            s.case.loose[i].goal = if leaving { s.case.loose[i].home } else { goal }
-            s.case.loose[i].u = if leaving { 0.0 } else { 1.0 }
-            if s.case.loose[i].job != 0u32 { redwell.scene.Easel.drop(s.case.loose[i].job); s.case.loose[i].job = 0u32 }
-            s.case.loose[i].gone = true
-            i = i + 1u64
-            continue
-        }
-        drop_loose(mut win, mut s, i)
+        let l = s.case.loose[i]
+        if !(l.to == Whereto.Hand || l.to == Whereto.Read || l.high) || l.item >= s.items.len() || !s.covers[l.item].measured { drop_loose(mut win, mut s, i); continue }
+        let at = spot_of(s, l.item)
+        let k = unit(s)
+        let size = book_size(s, l.item)
+        s.case.loose[i].row = at.0
+        s.case.loose[i].col = at.1
+        s.case.loose[i].size = size
+        s.case.loose[i].home = home_of(s, l.item)
+        let zero = zero_of(s, at.0, at.1)
+        if k == s.case.scale && size.thick == l.size.thick && size.high == l.size.high && size.wide == l.size.wide {
+            // The same place in the window, from another zero point.
+            let dx = (l.zero.0 - zero.0) / k
+            let dy = (zero.1 - l.zero.1) / k
+            s.case.loose[i].now = shifted(l.now, dx, dy)
+            s.case.loose[i].from = shifted(l.from, dx, dy)
+            s.case.loose[i].goal = shifted(l.goal, dx, dy)
+        } else if l.held {
+            let from = s.front[0].from
+            s.case.loose[i].now = posed(s, s.case.loose[i], from)
+            s.case.loose[i].from = s.case.loose[i].now
+        } else if l.high { drop_loose(mut win, mut s, i); continue }
+        if l.to == Whereto.Hand {
+            s.case.loose[i].goal = hand_goal(s, s.case.loose[i])
+            if l.u >= 1.0 || k != s.case.scale { s.case.loose[i].now = s.case.loose[i].goal; s.case.loose[i].from = s.case.loose[i].goal; s.case.loose[i].u = 1.0 }
+        } else { s.case.loose[i].goal = s.case.loose[i].home }
+        s.case.loose[i].zero = zero
+        if l.job != 0u32 { redwell.scene.Easel.drop(l.job); s.case.loose[i].job = 0u32 }
+        i = i + 1u64
     }
     let k = 0u64
     while k < s.case.pieces.len() { if s.case.pieces[k].gap { drop_piece(mut win, mut s, k) } else { k = k + 1u64 } }
 }
+priv fn shifted(p: redwell.scene.Pose, dx: f32, dy: f32) -> redwell.scene.Pose {
+    let q = p
+    q.at.x = q.at.x + dx
+    q.at.y = q.at.y + dy
+    q.eye.x = q.eye.x + dx
+    q.eye.y = q.eye.y + dy
+    q
+}
 
-/// The loose books, over the shelves. Those going home are under the one that is coming out.
-fn draw_hand(s: App, mut v: ui.View<Msg>, held: bool) {
-    let over = v.style(ui.Style { opacity: 1.0 })
-    v.stack(if held { "hand" } else { "loose" }, ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+/// Which loose books are drawn: those near their place, those on the way home from the reader, or the
+/// one that was picked up.
+@derive(Copy, Eq)
+enum Flight { Near, Back, Up }
+
+priv fn flight_of(l: Loose) -> Flight { if l.to == Whereto.Hand { .Up } else if l.high { .Back } else { .Near } }
+
+/// The loose books, over the shelves. One going home is under the one that is coming out.
+fn draw_hand(s: App, mut v: ui.View<Msg>, flight: Flight) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack(match flight { .Near => "loose", .Back => "back", .Up => "up" }, ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
         for pass in [Whereto.Home, .Out, .Hand] {
             for i in 0u64..s.case.loose.len() {
                 let l = s.case.loose[i]
-                if l.to != pass || (pass == Whereto.Hand) != held || l.shot.image.is_none() { continue }
+                if l.to != pass || flight != flight_of(l) || l.shot.image.is_none() { continue }
                 let zero = zero_of(s, l.row, l.col)
                 let k = unit(s)
-                lay(mut v, l.item * 2u64, l.shot.image, over_book(l.shot, l.now, l.size, k), zero, l.seen)
-                if !l.next.image.is_none() { lay(mut v, l.item * 2u64 + 1u64, l.next.image, over_book(l.next, l.now, l.size, k), zero, l.seen * l.mix) }
+                let seen = l.seen * (if l.high && l.item == s.open_ix { taking_over(s) } else { 1.0 }) * (if l.to == Whereto.Hand { handed(s) } else { 1.0 })
+                lay(mut v, l.item * 2u64, l.shot.image, over_book(l.shot, l.now, l.size, k), zero, seen)
+                if !l.next.image.is_none() { lay(mut v, l.item * 2u64 + 1u64, l.next.image, over_book(l.next, l.now, l.size, k), zero, seen * l.mix) }
+                if l.to == Whereto.Out && l.plate > 0.0 { draw_plate(mut v, l, plate_rect(s, l)) }
             }
+        }
+    }
+}
+
+/// How much of the solid book is still seen over the flat one that opens from it.
+priv fn handed(s: App) -> f32 {
+    if !reading(s) { return 1.0 }
+    if s.book[0].has_text() && !art_ready(s) { return 1.0 }
+    if s.front.len() == 0u64 { return 0.0 }
+    match s.front[0].stage { .Open => limit(1.0 - s.front[0].u * 7.0, 0.0, 1.0), .Settle => if s.book[0].has_text() && boards(s) { 0.0 } else { 1.0 - s.front[0].u }, _ => 0.0 }
+}
+
+/// Open it, or put it back. The click itself is told apart by `clicked`.
+priv fn draw_plate(mut v: ui.View<Msg>, l: Loose, r: ui.Rect) {
+    let ink = ui.Color.from_rgb(0xf2f3f7u32, 1.0)
+    let font = ui.Font.aligned(T_SMALL, FACE_UI_MEDIUM, .Center)
+    let wide = r.w * PLATE_PART
+    let open = if v.measure_text("Open  Enter", font) <= wide - 6.0 { "Open  Enter" } else { "Open" }
+    let back = if v.measure_text("Put back  Esc", font) <= r.w - wide - 6.0 { "Put back  Esc" } else { "Esc" }
+    let base = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x14161cu32, 0.965)), radius: 7.0, group_opacity: true, opacity: l.plate, clip_children: true })
+    let word = v.style(ui.Style { color: .Some(ink), font })
+    v.row_ix(1000000u64 + l.item, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(r.x, 0.0), top: std.num.max<f32>(r.y, 0.0) } }) { mut v =>
+        v.row("plate", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, style: base }) { mut v =>
+            v.row("open", ui.Box { w: .Fixed { pt: wide - 1.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", open, word) }
+            v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 13.0 }, style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.28)) }) })
+            v.row("back", ui.Box { w: .Fixed { pt: r.w - wide }, h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", back, word) }
         }
     }
 }
@@ -574,37 +767,26 @@ priv fn lay(mut v: ui.View<Msg>, id: u64, image: ui.ImageId, r: ui.Rect, zero: (
     }
 }
 
-/// The dimmed shelf, the book in hand before it, and what can be done with it.
-fn draw_in_hand(s: App, mut v: ui.View<Msg>) {
-    let .Some(i) = in_hand(s) else { return }
-    let l = s.case.loose[i]
-    let far = if l.from.out < 0.9 { limit(l.u * 1.7, 0.0, 1.0) } else { 1.0 }
-    if l.from.turn == l.goal.turn { far = limit(l.u * 1.7, 0.0, 1.0) }
-    let ink = ui.Color.from_rgb(0xdfe3ecu32, 1.0)
-    v.stack("inhand", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
-        v.row("dim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0a0b0fu32, 0.7 * soft(far))) }) }) { mut v => v.space() }
-        v.on_click(.PutBack)
-        v.describe_click_label("Put the book back")
-        draw_hand(s, mut v, true)
-        if hand_rect(s) is .Some(r) {
-            v.row("tap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(r.x, 0.0), top: std.num.max<f32>(r.y, 0.0) } }) { mut v =>
-                v.col("hit", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v => v.space() }
-                v.on_click(.Enter)
-                v.describe_click_label("Open ${s.items[l.item].title}")
-            }
-        }
-        v.col("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
-            v.row("keys", ui.Box { w: .Hug, h: .Hug, gap: 22.0, align: .Center, style: v.style(ui.Style { opacity: soft(far) }) }) { mut v =>
-                button_in(ink, mut v, "open", "Open   Enter", T_LEAD, .Enter)
-                button_in(ink, mut v, "back", "Put back   Esc", T_LEAD, .PutBack)
-            }
+/// The book on its way to the reader: the desk comes up under it. One that still has to be fetched
+/// waits there.
+fn draw_picked(s: App, mut v: ui.View<Msg>) {
+    if !reading(s) { draw_hand(s, mut v, .Back) }
+    if in_hand(s) is .Some(i) {
+        let l = s.case.loose[i]
+        if !reading(s) {
+            // While it flies nothing under it can be clicked.
+            v.stack("under", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v => v.space() }
+            draw_veil(s, mut v, if l.shot.image.is_none() { 0.0 } else { soft(limit(l.u * 1.15, 0.0, 1.0)) })
         }
     }
-}
-
-/// The book in hand as it opens: the page's own drawing of it takes over.
-fn draw_letting_go(s: App, mut v: ui.View<Msg>) {
-    let alpha = 1.0 - s.front[0].u * 5.0
-    if alpha <= 0.0 || in_hand(s) is .None { return }
-    v.stack("going", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false, group_opacity: true, opacity: alpha }) }) { mut v => draw_hand(s, mut v, true) }
+    draw_hand(s, mut v, .Up)
+    if reading(s) { return }
+    if arrived(s) is .Some(item) {
+        let line = s.far.line(s.items)
+        let st = muted(s, mut v, T_LEAD, .Center)
+        v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 2.0, pad: ui.Insets { bottom: 10.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+            v.text("t", if line.is_empty() { "Opening ${s.items[item].title}…" } else { line }, st)
+            button_in(rgb(s.theme.foreground), mut v, "back", "Put back   Esc", T_LEAD, .PutBack)
+        }
+    }
 }

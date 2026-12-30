@@ -147,6 +147,14 @@ struct App {
     book: Vec<redwell.session.Session>
     /// Whether the shelf is on screen while `book` plays on.
     shelved: bool = false
+    /// Whether it lies open at the lower edge of the shelf then, and how far it has sunk there, 0 to 1.
+    low: bool = false
+    sink: f32 = 0.0
+    ribbon: Option<Ribbon> = Option.None
+    silk: Silk
+    /// Whether the ribbon was in the book when it was opened, and whether the voice ran a moment ago.
+    marked: bool = false
+    heard: bool = false
     open_ix: u64
     reader: redwell.session.Reader
     turning: Vec<Turning>
@@ -230,15 +238,28 @@ priv fn watch_files(mut s: App) needs { std.sys.Fs } {
 /// Whether a book is on screen, not only heard.
 fn reading(s: App) -> bool { s.book.len() > 0u64 && !s.shelved }
 
-/// Back to the shelf. A book that is being read aloud goes on; one that is silent is closed.
+/// Back to the shelf. A book that is being read aloud stays open and goes on: it sinks to the lower
+/// edge, with the shelf above it. Any other is closed at its ribbon and put back.
 priv fn leave_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
-    if s.book[0].playing {
-        s.book[0].save()
-        s.shelved = true
-        clear_page(mut s)
-    } else { close_book(mut s) }
-    // From the reader's hand back to its shelf.
-    put_back(mut s)
+    s.contents = false
+    s.playback = false
+    s.scrub = .None
+    if !s.book[0].playing || !s.book[0].has_text() || s.front.len() > 0u64 { put_away(mut s, true); return }
+    s.book[0].save()
+    s.shelved = true
+    s.low = true
+    s.arranged = s.arranged + 1u64
+    let i = s.open_ix
+    with_reader(mut s, i)
+}
+
+/// A book was chosen on the shelf: it is picked up and opens. One that lies open is closed for it.
+priv fn choose(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if i >= s.items.len() || !(in_hand(s) is .None) { return }
+    let mine = s.shelved && s.items[i].key == s.book[0].item.key
+    if s.case.broken || !s.covers[i].measured || mine && (s.low || going(s)) { open_book(mut s, i); return }
+    if s.low && !going(s) { put_away(mut s, false) }
+    take_up(mut s, i)
 }
 
 /// Puts away everything that belongs to an open page, so the shelf can be shown.
@@ -248,6 +269,11 @@ priv fn clear_page(mut s: App) {
     s.contents = false
     s.playback = false
     s.scrub = .None
+    s.low = false
+    s.sink = 0.0
+    s.ribbon = .None
+    s.marked = false
+    s.heard = false
     s.arranged = s.arranged + 1u64
 }
 
@@ -270,24 +296,44 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
         s.open_ix = i
         s.pick = place_of(s, i)
         s.covers[i].flat_tried = false
-        if s.book[0].has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: false }) }
+        let text = s.book[0].has_text()
+        let from = shelf_rect(s, i)
+        let here = !(in_hand(s) is .None)
+        if going(s) { from = leaving_rect(s) ?? from }
+        let low = s.low
+        if !low { all_home(mut s) }
+        s.front.clear()
+        s.low = false
+        if here { s.front.push(Front { stage: if text { .Open } else { .Settle }, u: 0.0, from, wait: false }) }
+        else {
+            with_reader(mut s, i)
+            // The one at the lower edge only has to be lifted.
+            if text && !low { s.front.push(Front { stage: .Rise, u: 0.0, from, wait: false }) }
+        }
         return
     }
     if !s.far.here(s.items[i]) { return }
+    let here = !(in_hand(s) is .None)
     close_book(mut s)
     let b = redwell.session.Session.open(s.items[i])
     b.trial = s.trial
     s.reader = redwell.session.Reader.new()
-    if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh && in_hand(s) is .None }) }
+    s.marked = b.has_text() && !b.fresh
+    // One that was picked up is before the reader already.
+    if here { s.front.push(Front { stage: if b.has_text() { .Open } else { .Settle }, u: 0.0, from: shelf_rect(s, i), wait: false }) }
+    else if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh }) }
     s.open_ix = i
     s.pick = place_of(s, i)
     s.book.push(move b)
+    all_home(mut s)
 }
 
 /// Opens the book the reader is waiting for once it is here.
 priv fn watch_server(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(key) = s.far.poll(s.now_ns) else { return }
     if reading(s) { return }
+    // One still on its way to the reader opens when it gets there.
+    if in_hand(s) is .Some(h) { if s.items[s.case.loose[h].item].key == key && arrived(s) is .None { return } }
     for i in 0u64..s.items.len() { if s.items[i].key == key { open_book(mut s, i); return } }
 }
 
@@ -297,6 +343,10 @@ priv fn advance_turn(mut s: App) {
     s.last_ns = s.now_ns
     advance_front(mut s, std.num.min<f32>(dt, 0.04))
     advance_hand(mut s, std.num.min<f32>(dt, 0.1))
+    advance_ribbon(mut s, std.num.min<f32>(dt, 0.05))
+    let still = s.settings.turn() == redwell.settings.Turn.None
+    let sinks = if still { 1.0f32 } else { dt / 0.5 }
+    s.sink = if s.low { std.num.min<f32>(s.sink + sinks, 1.0) } else { std.num.max<f32>(s.sink - sinks, 0.0) }
     if s.turning.len() == 0u64 || s.turning[0].dragging { return }
     let step = std.num.min<f32>(dt, 0.05)
     let gap = s.turning[0].target - s.turning[0].u
@@ -417,8 +467,8 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
         .Open(i) => { open_book(mut s, i); return }
         .TakeUp(i) => {
             // What was pointed at counts, not whose box the click fell in.
-            let on = s.case.over ?? i
-            if s.case.broken { open_book(mut s, on) } else { take_up(mut s, on) }
+            let on = clicked(s) ?? (i, false)
+            if on.1 { leave_be(mut s) } else { choose(mut s, on.0) }
             return
         }
         .PutBack => { put_back(mut s); return }
@@ -484,22 +534,30 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
             heed(mut s, mut c)
             return
         }
-        .Frame => { advance_turn(mut s); return }
+        .Frame => {
+            advance_turn(mut s)
+            if !reading(s) && s.far.opening.is_empty() { if arrived(s) is .Some(i) { open_book(mut s, i) } }
+            return
+        }
         .LoadCover => { return }
         _ => {}
     }
     if m is .Back && s.help { s.help = false; return }
     if m is .Back && s.tuning { s.tuning = false; return }
     if m is .Back && s.playback { s.playback = false; return }
-    if m is .Back && !reading(s) && !(in_hand(s) is .None) { put_back(mut s); return }
+    if m is .Back && !reading(s) {
+        if !(in_hand(s) is .None) { put_back(mut s); return }
+        if !(peeked(s) is .None) { leave_be(mut s); return }
+        // The open one at the lower edge is closed once it is paused.
+        if s.low && !going(s) && !s.book[0].playing { put_away(mut s, false); return }
+    }
     if m is .Enter && !reading(s) {
-        // First into the hand, then open.
-        if in_hand(s) is .Some(h) { let i = s.case.loose[h].item; open_book(mut s, i) }
-        else if s.pick < s.order.len() { let i = s.order[s.pick]; if s.case.broken { open_book(mut s, i) } else { take_up(mut s, i) } }
+        if peeked(s) is .Some(h) { let i = s.case.loose[h].item; choose(mut s, i) }
+        else if s.pick < s.order.len() { let i = s.order[s.pick]; choose(mut s, i) }
         return
     }
     if m is .Back { s.far.opening = "" }
-    if s.book.len() == 0u64 || m is .Back && s.shelved { return }
+    if s.book.len() == 0u64 || going(s) || m is .Back && s.shelved { return }
     match m {
         .Back => { if s.contents { s.contents = false } else { leave_book(mut s) } }
         .PlayPause => { let on = !s.book[0].playing; s.book[0].set_playing(on) }

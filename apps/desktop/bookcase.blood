@@ -79,12 +79,16 @@ struct Bookcase {
     over_ns: u64
     pointer: Option<(f32, f32)>
     rested: Option<u64>
+    /// Put back by the reader: it does not come out before the pointer was elsewhere.
+    let_be: Option<u64>
+    /// Points to a unit when books were last looked after.
+    scale: f32
     /// The graphics card cannot draw them.
     broken: bool
 }
 
 fn Bookcase.new() -> Bookcase {
-    Bookcase { faces: Vec.new<redwell.scene.Type>(), pieces: Vec.new<Piece>(), held: Vec.new<Held>(), stands: Vec.new<redwell.scene.Stand>(), loose: Vec.new<Loose>(), lifted: Vec.new<Lifted>(), large: Vec.new<Large>(), reading: 0u64, pace: 8.0, whole: false, since_ns: 0u64, still: Still { on: true, seen: 1.0, pics: Vec.new<(ui.ImageId, ui.Rect)>(), labels: Vec.new<Label>(), up: 0.0 }, view: Vec.new<(ui.ImageId, ui.Rect)>(), labels: Vec.new<Label>(), busy: false, orphans: Vec.new<u32>(), now: 0u64, dots: 1.0, over: .None, over_ns: 0u64, pointer: .None, rested: .None, broken: false }
+    Bookcase { faces: Vec.new<redwell.scene.Type>(), pieces: Vec.new<Piece>(), held: Vec.new<Held>(), stands: Vec.new<redwell.scene.Stand>(), loose: Vec.new<Loose>(), lifted: Vec.new<Lifted>(), large: Vec.new<Large>(), reading: 0u64, pace: 8.0, whole: false, since_ns: 0u64, still: Still { on: true, seen: 1.0, pics: Vec.new<(ui.ImageId, ui.Rect)>(), labels: Vec.new<Label>(), up: 0.0 }, view: Vec.new<(ui.ImageId, ui.Rect)>(), labels: Vec.new<Label>(), busy: false, orphans: Vec.new<u32>(), now: 0u64, dots: 1.0, over: .None, over_ns: 0u64, pointer: .None, rested: .None, let_be: .None, scale: 0.0, broken: false }
 }
 
 /// The window these pictures were in is gone. What the card is still at is dropped later.
@@ -103,6 +107,7 @@ fn Bookcase.forget(mut b: Bookcase) {
     b.whole = false
     b.over = .None
     b.rested = .None
+    b.let_be = .None
 }
 
 /// Whether the shelves show spines, not covers.
@@ -441,7 +446,7 @@ priv fn show_fresh(mut win: ui.Window, mut s: App, all: bool) -> bool needs { ui
 priv fn all_out(s: App, items: Vec<u64>) -> bool {
     for x in items {
         let out = false
-        for l in s.case.loose { if l.item == x && l.seen >= 1.0 && !l.shot.image.is_none() { out = true } }
+        for l in s.case.loose { if l.item == x && (l.to == Whereto.Read || l.held || l.seen >= 1.0 && !l.shot.image.is_none()) { out = true } }
         if !out { return false }
     }
     true
@@ -491,6 +496,20 @@ fn note_view(mut s: App) {
         let w = if spines(s) { std.num.min(TOGETHER, s.shelf_for.cols - std.num.min(p.part * TOGETHER, s.shelf_for.cols)).to_f32() * each } else { s.w }
         s.case.view.push((p.image, ui.Rect.new(x, LIBRARY_HEAD + row_top(s, p.row) - up, w, row_h(s, p.row))))
     }
+    // The places that are empty stay so.
+    for p in s.case.pieces {
+        if !p.gap || p.image.is_none() || p.seen < 1.0 || p.row < shown.first || p.row >= shown.end || p.row >= s.rows.len() { continue }
+        let at = gap_at(s, p.part)
+        s.case.view.push((p.image, ui.Rect.new(at.0, LIBRARY_HEAD + row_top(s, p.row) - up, at.1, row_h(s, p.row))))
+    }
+}
+
+/// Where the picture of an emptied place begins on its shelf, and how wide it is.
+fn gap_at(s: App, part: u64) -> (f32, f32) {
+    let each = s.w / s.shelf_for.cols.to_f32()
+    if spines(s) { return (part.to_f32() * each, each) }
+    let x = std.num.max<f32>(std.f32.floor(column_x(s, part) - 70.0), 0.0)
+    (x, std.num.min<f32>(s.w - x, card(s) + 150.0))
 }
 
 /// Sees to it that a picture is there or on its way. True while it is not there yet.

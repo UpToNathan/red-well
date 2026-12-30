@@ -15,6 +15,8 @@ enum Stage {
     /// Open; the inside of the cover fades into the left-hand page.
     Settle
     Close
+    /// Closing on its way back to the shelf.
+    Away
 }
 
 struct Front {
@@ -25,6 +27,9 @@ struct Front {
     from: ui.Rect
     /// Stays closed after rising: a book that was never read waits to be opened.
     wait: bool
+    /// How far it was open when it went away, 0 to 1, and whether from its page or from the lower edge.
+    ajar: f32 = 1.0
+    paged: bool = true
 }
 
 /// The open book's cover, cut into strips. `book` is its place in the library plus one.
@@ -45,6 +50,84 @@ priv fn overhang(h: f32) -> f32 { std.f32.round(std.num.min<f32>(h * 0.009, 6.0)
 priv fn fore_w(s: App, h: f32) -> f32 { std.num.max<f32>(h * 0.034 * s.art.deep, 2.0) }
 
 fn moving(s: App) -> bool { s.front.len() > 0u64 && s.front[0].stage != Stage.Shut }
+
+/// Whether the open book is on its way back to the shelf.
+fn going(s: App) -> bool { s.front.len() > 0u64 && s.front[0].stage == Stage.Away }
+
+/// Whether the cover in `art` is that of the open book.
+fn art_ready(s: App) -> bool { s.art.book == s.open_ix + 1u64 }
+fn boards(s: App) -> bool { art_ready(s) && s.art.ratio > 0.0 }
+
+/// How far the open book is from closed, 1 for open pages, and where its cover is when it is closed.
+priv fn ajar(s: App) -> (f32, ui.Rect) {
+    let g = geometry(s)
+    let shut = closed_rect(g, if boards(s) { s.art.ratio } else { 1.5 }, s.w)
+    if s.front.len() == 0u64 { return (1.0, shut) }
+    let f = s.front[0]
+    match f.stage {
+        .Rise => (0.0, risen(f, shut))
+        .Shut => (0.0, shut)
+        .Open => (ease(f.u), shut)
+        .Close => (1.0 - ease(f.u), shut)
+        .Settle | .Away => (1.0, shut)
+    }
+}
+priv fn risen(f: Front, shut: ui.Rect) -> ui.Rect {
+    let back = 1.0 - f.u
+    let t = 1.0 - back * back * back
+    ui.Rect.new(mix(f.from.x, shut.x, t), mix(f.from.y, shut.y, t), mix(f.from.w, shut.w, t), mix(f.from.h, shut.h, t))
+}
+
+/// Where the closing cover is now: from the pages it falls onto the book that flies home.
+priv fn falling(s: App) -> (ui.Rect, f32) {
+    let f = s.front[0]
+    let g = geometry(s)
+    let from = if f.ajar >= 1.0 { LIFTS_AT } else { 0.0 }
+    let t = f.ajar * (1.0 - ease(std.num.min<f32>(std.num.max<f32>((f.u - from) / (SHUT_BY - from), 0.0), 1.0)))
+    let to = leaving_rect(s) ?? closed_rect(g, if boards(s) { s.art.ratio } else { 1.5 }, s.w)
+    let spine = std.f32.round((s.w - g.page_w * g.step.to_f32()) * 0.5) + (if g.step == 2u64 { g.page_w } else { 0.0 })
+    (ui.Rect.new(mix(to.x, spine, t), mix(to.y, g.top, t), mix(to.w, g.page_w, t), mix(to.h, g.page_h, t)), t)
+}
+
+/// When a book that goes away is closed, and when it leaves for the shelf: one that has to turn waits
+/// until it is closed.
+const SHUT_BY: f32 = 0.84
+/// Until then the left-hand page fades into the inside of the cover, which is lifted next.
+const LIFTS_AT: f32 = 0.13
+fn leaves_at(s: App) -> f32 { if !boards(s) { 0.3 } else if spines(s) { 0.78 } else { 0.56 } }
+
+/// How much of the solid book is seen over the flat one it takes over from.
+fn taking_over(s: App) -> f32 {
+    if !going(s) { return 1.0 }
+    let u = s.front[0].u
+    std.num.min<f32>(std.num.max<f32>(if boards(s) { (u - SHUT_BY) / 0.09 } else { u / 0.3 }, 0.0), 1.0)
+}
+
+/// Closes the open book, at its ribbon, and sends it back to its shelf. `paged` when its page is on
+/// screen and not the shelf.
+fn put_away(mut s: App, paged: bool) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+    let goes_on = s.book[0].playing && !s.book[0].has_text()
+    if s.book[0].has_text() && s.reader.pages.len() > 0u64 { lay_ribbon(mut s, 0.0) }
+    if goes_on { s.book[0].save() } else { s.book[0].close() }
+    let from = ajar(s)
+    s.heard = false
+    s.shelved = true
+    s.turning.clear()
+    s.front.clear()
+    s.arranged = s.arranged + 1u64
+    s.front.push(Front { stage: .Away, u: 0.0, from: from.1, wait: false, ajar: from.0, paged })
+    let i = s.open_ix
+    if s.settings.turn() == redwell.settings.Turn.None { gone_away(mut s) }
+    fly_home(mut s, i, from.1)
+}
+
+/// It is back on the shelf.
+priv fn gone_away(mut s: App) {
+    s.front.clear()
+    s.low = false
+    s.sink = 0.0
+    if s.book.len() > 0u64 && !s.book[0].playing { s.book.clear(); s.shelved = false; s.ribbon = .None }
+}
 
 /// The book's own cover image at reading size, or `.None`.
 fn load_cover(item: redwell.library.Item) -> Option<Thumb> needs { std.sys.Fs, std.sys.Env } { cover_from(source_of(item)) }
@@ -93,8 +176,10 @@ fn advance_front(mut s: App, dt: f32) {
     if !moving(s) { return }
     let still = s.settings.turn() == redwell.settings.Turn.None
     let stage = s.front[0].stage
-    let time: f32 = match stage { .Rise => 0.5, .Shut => 1.0, .Open => 1.05, .Settle => 0.22, .Close => 0.85 }
+    let time: f32 = match stage { .Rise => 0.5, .Shut => 1.0, .Open => 1.05, .Settle => 0.22, .Close => 0.85, .Away => 0.72 }
     s.front[0].u = if still { 1.0 } else { s.front[0].u + dt / time }
+    // Closed, it waits for the picture it goes on as.
+    if stage == Stage.Away && !can_leave(s) { s.front[0].u = std.num.min<f32>(s.front[0].u, SHUT_BY) }
     if s.front[0].u < 1.0 { return }
     s.front[0].u = 0.0
     match stage {
@@ -102,6 +187,7 @@ fn advance_front(mut s: App, dt: f32) {
         .Open => { s.front[0].stage = .Settle }
         .Settle => { s.front.clear() }
         .Close => { s.front[0].stage = .Shut }
+        .Away => { gone_away(mut s) }
         .Shut => {}
     }
 }
@@ -112,11 +198,14 @@ priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 priv fn ease(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
 
 /// The closed book: one page wide and centered, whatever the page setting.
-priv fn shut_rect(s: App, g: Geometry) -> ui.Rect {
+priv fn shut_rect(s: App, g: Geometry) -> ui.Rect { closed_rect(g, s.art.ratio, s.w) }
+
+/// The same for a cover `ratio` times as high as wide in a window `wide`.
+fn closed_rect(g: Geometry, ratio: f32, wide: f32) -> ui.Rect {
     let h = g.page_h
-    let w = h / s.art.ratio
-    if w > g.page_w { w = g.page_w; h = w * s.art.ratio }
-    ui.Rect.new(std.f32.round((s.w - w) * 0.5), std.f32.round(g.top + (g.page_h - h) * 0.5), w, h)
+    let w = h / ratio
+    if w > g.page_w { w = g.page_w; h = w * ratio }
+    ui.Rect.new(std.f32.round((wide - w) * 0.5), std.f32.round(g.top + (g.page_h - h) * 0.5), w, h)
 }
 
 /// Draws the cover hinged on the left edge of `at`, turned by `angle` (0 closed, PI flat open).
@@ -127,11 +216,15 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
     let depth = std.num.min<f32>(0.13, 84.0 / std.num.max<f32>(at.h, 1.0)) * n
     let mid = at.y + at.h * 0.5
     let count = STRIPS.to_f32()
+    // The picture begins beside the round of the spine, as on the solid book.
+    let size = if s.open_ix < s.covers.len() && s.covers[s.open_ix].measured { book_size(s, s.open_ix) } else { redwell.scene.Size { thick: 20.0, high: 168.0, wide: 112.0 } }
+    let begins = redwell.scene.bulge(size.thick) / size.wide
+    let joint = begins + 3.2 / size.wide
     let i = 0u64
     v.stack("strips", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         while i < STRIPS {
-            let d0 = i.to_f32() / count
-            let d1 = (i + 1u64).to_f32() / count
+            let d0 = begins + (1.0 - begins) * i.to_f32() / count
+            let d1 = begins + (1.0 - begins) * (i + 1u64).to_f32() / count
             let k0 = 1.0 / (1.0 - depth * d0)
             let k1 = 1.0 / (1.0 - depth * d1)
             let x0 = at.x + at.w * d0 * c * k0
@@ -170,12 +263,16 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
             if c > 0.0 {
                 // The front darkens as it turns away from the light; the hinge is a soft groove.
                 let r = ui.Rect.new(x0, mid - h * 0.5, x1 - x0, h)
-                let g = (d0 - 0.052) / 0.012
+                if d0 < joint {
+                    let part = std.num.min<f32>((joint - d0) * count, 1.0)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, r.w * part, r.h), fill: rgb(redwell.theme.mix(s.art.cloth, 0u32, 34u32)).with_alpha(alpha) })
+                }
+                let g = (d0 - joint + 0.006) / 0.010
                 let round = std.num.max<f32>(1.0 - d0 / 0.03, 0.0)
                 let groove = 0.42 * std.f32.exp(0.0 - g * g) + 0.3 * round * round
                 let _ = v.paint_rect(ui.PaintRect { at: r, fill: black.with_alpha(std.num.min<f32>(0.5 * n * n + groove + 0.05 * d0, 0.9) * alpha) })
                 // A raised lip beside the groove, and light sliding over the board as it lifts.
-                let l = (d0 - 0.078) / 0.012
+                let l = (d0 - joint - 0.016) / 0.010
                 let s0 = (d0 - 1.2 + 1.3 * n) / 0.34
                 let shine = 0.012 * std.f32.exp(0.0 - l * l) + 0.014 * n * std.f32.exp(0.0 - s0 * s0)
                 if shine > 0.0002 { let _ = v.paint_rect(ui.PaintRect { at: r, fill: ui.Color.from_rgb(0xfff4e0u32, shine * alpha) }) }
@@ -205,6 +302,19 @@ priv fn draw_board(s: App, mut v: ui.View<Msg>, at: ui.Rect, angle: f32, alpha: 
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if c > 0.0 { ex + show - 1.0 } else { ex }, mid - hf * 0.5 + 1.0, 1.0, hf - 2.0), fill: black.with_alpha(0.35 * alpha) })
         }
     }
+}
+
+/// The inside of the cover lying flat over `at`, coming in by `alpha`: the same picture `draw_board`
+/// gives there, with nothing dark laid under the paper that would show through on the way.
+priv fn draw_inside(s: App, mut v: ui.View<Msg>, at: ui.Rect, alpha: f32) {
+    let lip = overhang(at.h)
+    let cloth = rgb(redwell.theme.mix(s.art.cloth, 0u32, 22u32)).with_alpha(alpha)
+    let paper = rgb(redwell.theme.mix(if s.theme.dark { s.theme.surface_raised } else { s.theme.background }, 0u32, 2u32)).with_alpha(alpha)
+    let show = board_t(at.h) * 0.25
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x - show, at.y, lip + show, at.h), fill: cloth })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x + lip, at.y, at.w - lip, lip), fill: cloth })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x + lip, at.y + at.h - lip, at.w - lip, lip), fill: cloth })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x + lip, at.y + lip, at.w - lip, at.h - lip * 2.0), fill: paper })
 }
 
 /// The back board, the block of pages on it and their edges at the right. `at` is the cover's place;
@@ -252,25 +362,36 @@ priv fn draw_block(s: App, mut v: ui.View<Msg>, g: Geometry, at: ui.Rect, dim: f
 
 /// Everything of the closed, opening or closing book, over the reading view (or the shelf).
 fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
-    if s.front.len() == 0u64 || s.art.ratio <= 0.0 { return }
+    if s.front.len() == 0u64 || !boards(s) { return }
     let f = s.front[0]
     let g = geometry(s)
     let shut = shut_rect(s, g)
     let left = std.f32.round((s.w - g.page_w * g.step.to_f32()) * 0.5)
     let spine = left + (if g.step == 2u64 { g.page_w } else { 0.0 })
-    let over = v.style(ui.Style { overlay: true })
+    // It goes out under the solid book it has become.
+    let seen = if f.stage == Stage.Away { std.num.min<f32>((1.0 - f.u) / (1.0 - SHUT_BY - 0.09), 1.0) } else { 1.0 }
+    let over = v.style(ui.Style { overlay: true, blocks_input: f.stage != Stage.Away, group_opacity: seen < 1.0, opacity: seen })
     v.stack("front", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
         match f.stage {
             .Rise => {
-                let back = 1.0 - f.u
-                let t = 1.0 - back * back * back
-                let veil = v.style(ui.Style { bg: .Some(rgb(s.theme.surface).with_alpha(t)) })
-                v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
-                let at = ui.Rect.new(mix(f.from.x, shut.x, t), mix(f.from.y, shut.y, t), mix(f.from.w, shut.w, t), mix(f.from.h, shut.h, t))
+                draw_veil(s, mut v, 1.0 - (1.0 - f.u) * (1.0 - f.u) * (1.0 - f.u))
+                let at = risen(f, shut)
                 draw_block(s, mut v, g, at, 0.0, 0.0)
                 draw_board(s, mut v, at, 0.0, 1.0)
             }
+            .Away => {
+                if f.ajar >= 1.0 && f.u < LIFTS_AT {
+                    if g.step == 2u64 { draw_inside(s, mut v, ui.Rect.new(left, g.top, g.page_w, g.page_h), f.u / LIFTS_AT) }
+                    return
+                }
+                let at = falling(s)
+                draw_tail(s, mut v, g, at.0.x, at.0.y + at.0.h, std.num.min<f32>(std.num.max<f32>((SHUT_BY - f.u) / 0.2, 0.0), 1.0))
+                draw_block(s, mut v, g, at.0, 0.34 * (1.0 - at.1), at.1)
+                let alpha = if g.step == 2u64 || at.1 < 0.6 { 1.0 } else { (1.0 - at.1) / 0.4 }
+                draw_board(s, mut v, at.0, PI * at.1, alpha)
+            }
             .Shut => {
+                draw_tail(s, mut v, g, shut.x, shut.y + shut.h, 1.0)
                 draw_block(s, mut v, g, shut, 0.0, 0.0)
                 draw_board(s, mut v, shut, 0.0, 1.0)
                 v.row("tap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: shut.x, top: shut.y } }) { mut v =>
@@ -283,18 +404,26 @@ fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
             .Open | .Close => {
                 let t = if f.stage == Stage.Open { ease(f.u) } else { 1.0 - ease(f.u) }
                 // The book slides to where its spine belongs and takes the page's shape on the way.
+                // One that was picked up opens exactly where it is.
+                let shut = if f.stage == Stage.Open { hand_rect(s) ?? shut } else { shut }
                 let at = ui.Rect.new(mix(shut.x, spine, t), mix(shut.y, g.top, t), mix(shut.w, g.page_w, t), mix(shut.h, g.page_h, t))
+                draw_tail(s, mut v, g, at.x, at.y + at.h, 1.0)
                 draw_block(s, mut v, g, at, 0.34 * (1.0 - t), t)
                 // With one page there is no room for the cover beside it, so it fades as it lands.
                 let alpha = if g.step == 2u64 || t < 0.6 { 1.0 } else { (1.0 - t) / 0.4 }
                 draw_board(s, mut v, at, PI * t, alpha)
             }
             .Settle => {
-                if g.step == 2u64 {
-                    let inside = rgb(if s.theme.dark { s.theme.surface_raised } else { s.theme.background })
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, g.top, g.page_w, g.page_h), fill: inside.with_alpha(1.0 - f.u) })
-                }
+                if g.step == 2u64 { draw_inside(s, mut v, ui.Rect.new(left, g.top, g.page_w, g.page_h), 1.0 - f.u) }
             }
         }
+    }
+}
+
+/// The reading desk, over the shelf.
+fn draw_veil(s: App, mut v: ui.View<Msg>, alpha: f32) {
+    if alpha <= 0.0 { return }
+    v.stack("veil", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.rect("desk", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(desk(s.theme)).with_alpha(alpha)) }) })
     }
 }

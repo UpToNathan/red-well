@@ -7,6 +7,8 @@ const COVER_H: f32 = 168.0
 /// The top board of the case, with the controls on it.
 const LIBRARY_HEAD: f32 = 38.0
 const SIDE: f32 = 20.0
+/// A click on the shelves beside every book.
+const NO_BOOK: u64 = 0xffffffffffffffffu64
 /// What a book has beside its cover: 8 points on the left, and on the right its own depth.
 const ROOM: f32 = 16.0
 /// Width a cover may take: smaller in a narrow window, so two still fit side by side.
@@ -29,7 +31,7 @@ struct ShelfRow {
 
 /// What the shelves were last laid out for.
 @derive(Copy, Eq)
-struct ShelfFor { w: f32, h: f32, covers: u64, cols: u64, arranged: u64, wood: bool, spines: bool }
+struct ShelfFor { w: f32, h: f32, covers: u64, cols: u64, arranged: u64, wood: bool, spines: bool, low: bool }
 
 fn wooden(s: App) -> bool { s.settings.pick(.Shelf) == 0u64 }
 
@@ -42,11 +44,21 @@ fn arrange(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     s.arranged = (s.arranged / 256u64 + 1u64) * 256u64 + how + 1u64
     let read = Vec.new<i64>()
     for it in s.items { read.push(redwell.library.last_read(it.key)) }
+    let before = same_order(s)
     s.sections = redwell.library.arrange(s.items, read, redwell.library.Sort.at(s.settings.pick(.Sort)), redwell.library.Group.at(s.settings.pick(.Group)))
     s.order.clear()
     for x in s.sections { for i in x.items { s.order.push(i) } }
     s.waiting = true
+    // Nothing moved: the shelves stay as they are.
+    if s.shelf_for.arranged > 0u64 && s.shelf_for.arranged % 256u64 == how + 1u64 && same_order(s) == before { s.arranged = s.shelf_for.arranged }
     s.pick = if kept is .Some(i) { place_of(s, i) } else { 0u64 }
+}
+
+/// The books in their order and groups, in one line, to tell whether anything moved.
+priv fn same_order(s: App) -> str {
+    let out = "${s.items.len()}"
+    for x in s.sections { out = "${out}|${x.title}"; for i in x.items { out = "${out},${i}" } }
+    out
 }
 
 /// Where library item `i` stands in the current order.
@@ -153,7 +165,7 @@ fn row_of(s: App, k: u64) -> u64 {
 fn fit_shelf(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel } {
     // A compartment is about as wide as in the hand-made drawing it was fitted for.
     let cols = if spines(s) { std.num.max(std.f32.round(s.w / 182.0).to_u64(), 1u64) } else { std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64) }
-    let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s), spines: spines(s) }
+    let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s), spines: spines(s), low: s.low || s.shelf_for.low }
     if want == s.shelf_for { return false }
     let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged || want.spines != s.shelf_for.spines
     if moved { keep_still(mut win, mut s) }
@@ -173,6 +185,11 @@ fn fit_shelf(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redw
         hs.push(row_h(s, r))
         total = total + hs[r]
         r = r + 1u64
+    }
+    // Below the open book the last shelf can still be scrolled into sight.
+    if want.low && total > s.h - LIBRARY_HEAD - peek_h(s) && s.items.len() > 0u64 {
+        s.rows.push(ShelfRow { first: last, end: last, named: false })
+        hs.push(row_h(s, r))
     }
     s.shelf = build_list(hs, s.h - LIBRARY_HEAD)
     let _ = s.shelf.scroll_to(at)
@@ -360,8 +377,9 @@ priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
     }
     for g in s.case.pieces {
         if !g.gap || g.row != row || g.image.is_none() { continue }
-        let x = if spines(s) { g.part.to_f32() * each } else { std.num.max<f32>(std.f32.floor(column_x(s, g.part) - 70.0), 0.0) }
-        let w = if spines(s) { each } else { std.num.min<f32>(s.w - x, card(s) + 150.0) }
+        let at = gap_at(s, g.part)
+        let x = at.0
+        let w = at.1
         v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image_styled("g", ui.Size { w, h: high }, g.image, v.style(ui.Style { opacity: g.seen })) }
     }
 }
@@ -531,6 +549,8 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
                         draw_pieces(s, mut v, row, high)
                         if spines(s) { draw_spines(s, mut v, row, high) } else { draw_covers(s, mut v, row, high, c) }
                     }
+                    // A book that is out also covers bare wood.
+                    v.on_click(.TakeUp(NO_BOOK))
                 }
             }
             v.on_input({ move e => match e.kind {
@@ -540,9 +560,8 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
                 _ => .Pass
             } })
         }
-        draw_hand(s, mut v, false)
+        draw_hand(s, mut v, .Near)
         draw_head(s, mut v, c)
         draw_still(s, mut v, c)
-        draw_in_hand(s, mut v)
     }
 }
