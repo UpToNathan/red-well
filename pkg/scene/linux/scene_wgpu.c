@@ -132,6 +132,7 @@ static struct {
     int flying;
     uint64_t landed;   // when the last slice came back
     double per_ms;     // dots drawn in a millisecond
+    bool soft;         // no card: the processor draws, a thousand times slower
     atomic_bool broken;
 } D;
 
@@ -149,7 +150,8 @@ static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m
     atomic_store((atomic_bool *)done, true);
 }
 static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason r, WGPUStringView m, void *u1, void *u2) {
-    (void)d; (void)r; (void)m; (void)u1; (void)u2;
+    (void)d; (void)u1; (void)u2;
+    if (r != WGPUDeviceLostReason_Destroyed) fprintf(stderr, "redwell: shelves: %.*s\n", (int)m.length, m.data ? m.data : "");
     atomic_store(&D.broken, true);
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {
@@ -326,7 +328,9 @@ static bool start(void) {
     D.grounds = texture(LAYERS, GROUND, 1, 1, WGPUTextureFormat_RGBA8Unorm);
     D.covers_v = view_of(D.covers, true); D.stamps_v = view_of(D.stamps, true); D.grounds_v = view_of(D.grounds, false);
     for (int i = 0; i < LARGES; i++) { D.large[i] = texture(4, 4, 1, 1, WGPUTextureFormat_RGBA8Unorm); D.large_v[i] = view_of(D.large[i], false); bind_art(i); }
-    D.per_ms = 40000;
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(D.adapter, &info) == WGPUStatus_Success) { D.soft = info.adapterType == WGPUAdapterType_CPU; wgpuAdapterInfoFreeMembers(info); }
+    D.per_ms = D.soft ? 20 : 40000;
     return D.pipe && D.art_bg[0] && D.scene_bg && !atomic_load(&D.broken);
 }
 
@@ -398,9 +402,10 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *flight, void *
     atomic_store(&f->mapped, true);
 }
 
-enum { SLICE_MS = 3, NOW = 9 };
+enum { SLICE_MS = 3, SOFT_MS = 100, NOW = 9 };
 
-// Sends the next slice of a picture to the card. One of a book on the move goes in one piece.
+// Sends the next slice of a picture to the card. One of a book on the move goes in one piece, but
+// not without a card: Windows gives up on a piece of work that takes two seconds.
 static void send_slice(Job *j) {
     Flight *f = &D.air[D.flying];
     *f = (Flight){ .job = j };
@@ -421,8 +426,8 @@ static void send_slice(Job *j) {
         if (w > j->w - x) w = j->w - x;
         if (h > j->h - y) h = j->h - y;
         uint32_t rows = h - j->row;
-        if (j->urgent < NOW) {
-            double fit = D.per_ms * SLICE_MS / w;
+        if (j->urgent < NOW || D.soft) {
+            double fit = D.per_ms * (D.soft ? SOFT_MS : SLICE_MS) / w;
             uint32_t most = fit < 8 ? 8 : fit > 8192 ? 8192 : (uint32_t)fit;
             if (rows > most + most / 4) rows = most;
         }
@@ -452,6 +457,8 @@ static void send_slice(Job *j) {
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
+    // wgpu ends the whole program when it is given work for a card that is gone.
+    if (atomic_load(&D.broken)) { if (cb) wgpuCommandBufferRelease(cb); return; }
     f->sent = now_ns();
     f->ix = wgpuQueueSubmitForIndex(D.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -463,6 +470,8 @@ static void send_slice(Job *j) {
 static bool land(uint8_t **px) {
     Flight *f = &D.air[0];
     Job *j = f->job;
+    *px = NULL;
+    if (atomic_load(&D.broken)) return false;
     if (f->tray.buf) {
         WGPUBufferMapCallbackInfo ci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         ci.mode = WGPUCallbackMode_AllowSpontaneous; ci.callback = on_map; ci.userdata1 = f;
@@ -470,13 +479,12 @@ static bool land(uint8_t **px) {
     }
     wgpuDevicePoll(D.dev, true, &f->ix);
     uint64_t now = now_ns(), from = f->sent > D.landed ? f->sent : D.landed;
-    if (f->dots > 20000 && now > from) {
-        double v = (double)f->dots * 1e6 / (double)(now - from);
-        D.per_ms = D.per_ms * 0.7 + (v < 8000 ? 8000 : v > 4e6 ? 4e6 : v) * 0.3;
+    if (f->dots > (D.soft ? 500 : 20000) && now > from) {
+        double v = (double)f->dots * 1e6 / (double)(now - from), least = D.soft ? 1 : 8000;
+        D.per_ms = D.per_ms * 0.7 + (v < least ? least : v > 4e6 ? 4e6 : v) * 0.3;
     }
     D.landed = now;
     bool whole = f->tray.buf != NULL;
-    *px = NULL;
     if (whole) {
         for (int i = 0; i < 1000 && !atomic_load(&f->mapped); i++) wgpuDevicePoll(D.dev, true, NULL);
         uint32_t line = (j->w * 4 + 255) & ~255u;
