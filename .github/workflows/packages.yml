@@ -90,26 +90,6 @@ jobs:
             Linux) readelf -d target/redwell | grep NEEDED; readelf -V target/redwell | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 ;;
           esac
 
-      - name: Probe (once)
-        if: always() && matrix.target == 'windows-x64'
-        run: |
-          bun -e '
-            const f = "pkg/scene/linux/scene_wgpu.c"; let s = await Bun.file(f).text()
-            s = s.replace("typedef struct Job {", "#include <time.h>\nstatic void when(const char *w, unsigned a, unsigned b) { struct timespec t; timespec_get(&t, TIME_UTC); fprintf(stderr, \"[%lld.%03ld] %s %u %u\\n\", (long long)t.tv_sec % 1000, t.tv_nsec / 1000000, w, a, b); }\ntypedef struct Job {")
-            s = s.replace("bool ok = start();", "when(\"start\", 0, 0); bool ok = start(); when(\"started\", ok, 0); { WGPUAdapterInfo i = WGPU_ADAPTER_INFO_INIT; if (D.adapter) { wgpuAdapterGetInfo(D.adapter, &i); fprintf(stderr, \"%.*s\\n\", (int)i.device.length, i.device.data); } }")
-            s = s.replace("draw_part(best);", "draw_part(best); wgpuDevicePoll(D.dev, true, NULL); when(\"part\", best->at, best->parts);")
-            await Bun.write(f, s)'
-          mkdir -p probe
-          x=; [ "$RUNNER_OS" = Windows ] && x=.exe
-          blood build apps/redwell -o probe/redwell$x
-          SMOKE_ONLY=covers bun npm/smoke.ts pictures probe/redwell$x
-          git checkout pkg/scene
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always() && matrix.target == 'windows-x64'
-        with:
-          name: probe-${{ matrix.target }}
-          path: pictures/
-
       - name: Test
         if: matrix.flags == ''
         run: blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/server pkg/settings pkg/sync pkg/theme pkg/wire apps/desktop
@@ -124,6 +104,43 @@ jobs:
           name: package-${{ matrix.target }}
           path: npm/dist/*.tgz
           if-no-files-found: error
+
+      - name: Probe (once)
+        if: always() && matrix.target == 'windows-x64'
+        run: |
+          bun -e '
+            const f = "pkg/scene/linux/scene_wgpu.c"; let s = await Bun.file(f).text()
+            s = s.replace("typedef struct Job {", "#include <time.h>\nstatic void when(const char *w, unsigned a, unsigned b) { struct timespec t; timespec_get(&t, TIME_UTC); fprintf(stderr, \"[%lld.%03ld] %s %u %u\\n\", (long long)t.tv_sec % 1000, t.tv_nsec / 1000000, w, a, b); }\ntypedef struct Job {")
+            s = s.replace("bool ok = start();", "when(\"start\", 0, 0); bool ok = start(); when(\"started\", ok, 0); { WGPUAdapterInfo i = WGPU_ADAPTER_INFO_INIT; if (D.adapter) { wgpuAdapterGetInfo(D.adapter, &i); fprintf(stderr, \"%.*s\\n\", (int)i.device.length, i.device.data); } }")
+            s = s.replace("draw_part(best);", "draw_part(best); wgpuDevicePoll(D.dev, true, NULL); when(\"part\", best->at, best->parts);")
+            await Bun.write(f, s)
+            const g = "pkg/system/win/system_win.c"; let w = await Bun.file(g).text()
+            w = w.replace("#include <stdlib.h>", "#include <stdio.h>\n#include <stdlib.h>")
+            w = w.replace("    make->lpVtbl->Release(make);", "    fprintf(stderr, \"controls %lx %p\\n\", (unsigned long)r, (void *)controls);\n    make->lpVtbl->Release(make);")
+            w = w.replace("    now = flags;", "    now = flags; fprintf(stderr, \"tell %u, title of %zu\\n\", flags, title_n);")
+            await Bun.write(g, w)'
+          mkdir -p probe
+          x=; [ "$RUNNER_OS" = Windows ] && x=.exe
+          blood build apps/redwell -o probe/redwell$x
+          SMOKE_ONLY=covers bun npm/smoke.ts pictures/d3d probe/redwell$x
+          # Again with a software Vulkan driver.
+          curl -fsSL -o probe/mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+          echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c *probe/mesa.7z" | sha256sum -c
+          7z x -y -oprobe/mesa probe/mesa.7z x64 > /dev/null
+          curl -fsSL -o probe/loader.zip https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip
+          7z e -y -oprobe/loader probe/loader.zip '*/x64/vulkan-1.dll' > /dev/null
+          cp probe/loader/vulkan-1.dll probe/
+          icd=$(cygpath -aw "$(find probe/mesa -name "lvp_icd*.json" | head -1)"); echo "$icd"; cat "$icd"
+          MSYS2_ARG_CONV_EXCL='*' reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$icd" /t REG_DWORD /d 0 /f
+          SMOKE_ONLY=covers bun npm/smoke.ts pictures/vulkan probe/redwell$x
+          SMOKE_WINDOW=1 bun npm/smoke.ts pictures/all probe/redwell$x || true
+          MSYS2_ARG_CONV_EXCL='*' reg delete 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /f
+          git checkout pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && matrix.target == 'windows-x64'
+        with:
+          name: probe-${{ matrix.target }}
+          path: pictures/
 
   try:
     name: try ${{ matrix.os }}

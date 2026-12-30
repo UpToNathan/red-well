@@ -95,7 +95,10 @@ for (let i = 0; i < SHOTS.length; i += 2) {
     const file = path.join(out, `${name}.png`)
     await rm(file, { force: true })
     const began = Date.now()
-    const got = await run(here, ["--shot", file, "900x640@2", ...steps], 240000)
+    // Switching between covers and spines is remembered, so each has settings of its own.
+    const settings = path.join(top, `${name}.txt`)
+    await Bun.write(settings, "theme = light\n")
+    const got = await run({ ...here, REDWELL_SETTINGS: settings }, ["--shot", file, "900x640@2", ...steps], 240000)
     // Wood and books make a large file; without them it is only the window's own things.
     const least = name === "covers" || name === "spines" ? 1000000 : 100000
     report(`picture of ${name}`, got.code === 0 && existsSync(file) && Bun.file(file).size > least, `${((Date.now() - began) / 1000).toFixed(1)} s ${got.stderr || `code ${got.code}`}`)
@@ -112,6 +115,12 @@ tui.terminal.write("q")
 const quit = await Promise.race([tui.exited, Bun.sleep(5000).then(() => "still running")])
 report("the terminal app quits", quit === 0, String(quit))
 if (quit === "still running") tui.kill("SIGKILL")
+screen = ""
+const book = Bun.spawn([...program, "--tui", path.join(books, "Paper Boats.epub")], { env: { ...here, TERM: "xterm-256color" }, terminal } as any)
+for (let i = 0; i < 40 && !screen.includes("burned"); i++) await Bun.sleep(200)
+report("a book given to it is opened", screen.includes("burned"))
+book.kill()
+await book.exited
 
 // A server and another computer, both on this one.
 const PORT = "17390"
@@ -137,7 +146,7 @@ if (process.env.SMOKE_WINDOW === "1") {
   // So that the icon in the menu bar or the tray is there.
   await Bun.write(path.join(top, "here", "config", "redwell", "settings.txt"), "theme = light\nclose = tray\n")
   const app = Bun.spawn([...program, path.join(books, "Three Lamps.epub")], { env: here, stdin: "ignore", stdout: "inherit", stderr: "inherit" })
-  const early = await Promise.race([app.exited, Bun.sleep(12000).then(() => null)])
+  const early = await Promise.race([app.exited, Bun.sleep(windows ? 30000 : 12000).then(() => null)])
   report("a window stays open", early === null, String(early ?? ""))
   const file = path.join(out, "screen.png")
   const photo = windows

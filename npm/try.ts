@@ -82,7 +82,7 @@ const WAYS: Record<string, (dir: string) => Promise<{ got: any; start: string[];
     // Its option for the registry does not count for global installs.
     const env = { YARN_REGISTRY: REG }
     const got = await run(dir, [await tool("yarn@1", "yarn"), "global", "add", "redwell", "--prefix", dir, "--global-folder", path.join(dir, "global"), "--ignore-scripts", "--cache-folder", path.join(dir, "cache"), "--non-interactive"], env)
-    return { got, start: [path.join(dir, windows ? "" : "bin", cmd("redwell"))] }
+    return { got, start: [path.join(dir, "bin", cmd("redwell"))] }
   },
   // The newer yarn, which keeps packages in archives and has no global installs.
   async berry(dir) {

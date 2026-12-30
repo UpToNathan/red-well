@@ -1,6 +1,6 @@
 // Draws the bookcase on the graphics card through wgpu: Vulkan on Linux, where Blood's window uses
-// the same library, Metal on macOS and Direct3D 12 on Windows. One thread of its own does all of it,
-// so the window never waits: Blood asks for a picture, goes on, and takes it when it is ready.
+// the same library, Metal on macOS, Vulkan or else Direct3D 12 on Windows. One thread of its own does
+// all of it, so the window never waits: Blood asks for a picture, goes on, and takes it when it is ready.
 //
 // A picture is drawn in parts, each its own piece of work for the card, and a more urgent picture
 // goes in between. That keeps the window and the animation smooth while shelves are drawn.
@@ -16,7 +16,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#define CARD WGPUBackendType_D3D12
+// Direct3D works everywhere, but Windows' own shader compiler takes many seconds for the shelves.
+#define CARDS WGPUBackendType_Vulkan, WGPUBackendType_D3D12
 // As much of pthread as is used here.
 typedef SRWLOCK pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
@@ -36,9 +37,9 @@ static void rest(void) { Sleep(1); }
 #include <pthread.h>
 #include <time.h>
 #ifdef __APPLE__
-#define CARD WGPUBackendType_Metal
+#define CARDS WGPUBackendType_Metal
 #else
-#define CARD WGPUBackendType_Vulkan
+#define CARDS WGPUBackendType_Vulkan
 #endif
 static void rest(void) { nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
 #endif
@@ -202,21 +203,26 @@ static void bind_art(void) {
 static bool start(void) {
     WGPUInstanceDescriptor id = WGPU_INSTANCE_DESCRIPTOR_INIT;
 #ifdef _WIN32
-    // Windows' own shader compiler takes 40 s to optimize the shelves, which the card's driver does
-    // anyway. This flag is how wgpu tells it to leave that.
-    WGPUInstanceExtras quick = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Debug };
+    // This flag is how wgpu tells that compiler not to optimize, which takes longest and which the
+    // card's driver does anyway.
+    WGPUInstanceExtras quick = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Debug, .backends = WGPUInstanceBackend_Vulkan | WGPUInstanceBackend_DX12 };
     id.nextInChain = &quick.chain;
 #endif
     // Never let go again: NVIDIA's driver breaks other windows when an instance goes away.
     D.inst = wgpuCreateInstance(&id);
     if (!D.inst) return false;
     atomic_bool done = false;
-    WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    ao.backendType = CARD;
-    WGPURequestAdapterCallbackInfo ac = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    ac.mode = WGPUCallbackMode_AllowSpontaneous; ac.callback = on_adapter; ac.userdata1 = &done;
-    wgpuInstanceRequestAdapter(D.inst, &ao, ac);
-    if (!wait_for(&done) || !D.adapter) return false;
+    const WGPUBackendType cards[] = { CARDS };
+    for (size_t i = 0; i < sizeof cards / sizeof *cards && !D.adapter; i++) {
+        WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        ao.backendType = cards[i];
+        WGPURequestAdapterCallbackInfo ac = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        ac.mode = WGPUCallbackMode_AllowSpontaneous; ac.callback = on_adapter; ac.userdata1 = &done;
+        done = false;
+        wgpuInstanceRequestAdapter(D.inst, &ao, ac);
+        if (!wait_for(&done)) return false;
+    }
+    if (!D.adapter) return false;
     done = false;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
