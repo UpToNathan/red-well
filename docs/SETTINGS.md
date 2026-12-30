@@ -45,6 +45,8 @@ that line, so comments stay.
 ## Media keys and the tray
 Play, next and previous buttons on keyboards and headphones, a desktop's player widget and its lock
 screen control the open book in both apps (over MPRIS). Next and previous go by chapter.
+In a book whose voice and text are linked, the sentence being read goes along as the track's lyrics
+(`xesam:asText`), for player widgets that show them.
 
 `W` puts the desktop app's window away in the tray. Clicking the icon, or starting `redwell` again,
 brings it back; its menu also plays, pauses and quits.

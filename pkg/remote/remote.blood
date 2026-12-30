@@ -35,6 +35,8 @@ pub struct Now {
     pub author: str = ""
     pub chapter: str = ""
     pub art: str = ""
+    /// The sentence being read aloud, where voice and text are linked.
+    pub line: str = ""
     pub at_ms: u64 = 0u64
     pub length_ms: u64 = 0u64
     pub speed: u32 = 100u32
@@ -135,6 +137,7 @@ pub fn Remote.poll(mut r: Remote, book: Vec<redwell.session.Session>, shown: boo
         now.length_ms = book[0].duration_ms()
         now.speed = book[0].speed
         now.volume = if book[0].muted { 0u32 } else { book[0].volume }
+        now.line = line_of(book[0])
         if book[0].audio[0].chapters.len() > 0u64 { now.chapter = book[0].audio[0].chapters[book[0].chapter(now.at_ms)].title.clone() }
     }
     r.turn(now)
@@ -146,6 +149,14 @@ priv fn Remote.turn(mut r: Remote, now: Now) -> Vec<Ask> needs { std.sys.Net, st
     for m in r.bus.poll() { r.hear(m, mut asks) }
     r.bus.flush()
     asks
+}
+
+/// The sentence around the word being spoken, or nothing where that is not known.
+priv fn line_of(s: redwell.session.Session) -> str needs { redwell.audio.AudioSink } {
+    let .Some(p) = s.spoken() else { return "" }
+    let blocks = s.text[0].sections[p.sec.to_u64()].blocks
+    let at = redwell.layout.sentence_at(blocks[p.blk.to_u64()].text, p.bs.to_u64())
+    blocks[p.blk.to_u64()].text[at.0..at.1].trim()
 }
 
 /// The book's own cover, as a file other programs can show.
@@ -170,7 +181,7 @@ fn Remote.tell(mut r: Remote, now: Now, ns: u64) {
     r.now_ns = ns
     let names = Vec.new<str>()
     if was.playing != now.playing || was.open != now.open { names.push("PlaybackStatus") }
-    if was.key != now.key || was.chapter != now.chapter || was.length_ms != now.length_ms { names.push("Metadata") }
+    if was.key != now.key || was.chapter != now.chapter || was.length_ms != now.length_ms || was.line != now.line { names.push("Metadata") }
     if was.speed != now.speed { names.push("Rate") }
     if was.volume != now.volume { names.push("Volume") }
     if was.open != now.open { for n in ["CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"] { names.push(n.clone()) } }
@@ -309,6 +320,8 @@ priv fn put_player(name: str, now: Now, mut b: redwell.bus.Body) -> bool {
                 b.text(now.author)
                 b.close(who)
                 if !now.art.is_empty() { b.entry("mpris:artUrl", "s"); b.text(now.art) }
+                // Meant for lyrics: what is being said right now, so a player widget can show it.
+                if !now.line.is_empty() { b.entry("xesam:asText", "s"); b.text(now.line) }
             }
             b.close(all)
         }
@@ -439,4 +452,35 @@ test "the tray icon answers for its menu" {
     assert a.kind() == "(ia{sv}av)"
     a.pair()
     assert a.i32() == 1i32
+}
+
+test "the sentence being read is told once, and gone where it is not known" {
+    let r = Remote.over(redwell.bus.Bus.pretend(), false, 7u32)
+    let now = listening()
+    r.tell(now, 1000000000u64)
+    let _ = r.bus.said()
+    let told: Vec<str> = []
+    for line in ["Down, down, down.", "Down, down, down.", "Would the fall never come to an end?", ""] {
+        now.line = line.clone()
+        r.tell(now, 1000000000u64)
+        for m in r.bus.said() {
+            let a = m.args.clone()
+            let _ = a.text()
+            let _ = a.array(8u64)
+            a.pair()
+            assert a.text() == "Metadata" && a.kind() == "a{sv}"
+            let end = a.array(8u64)
+            let line = "none"
+            while a.inside(end) {
+                a.pair()
+                let name = a.text()
+                let kind = a.kind()
+                if name == "xesam:asText" { line = a.text() }
+                else if kind == "as" { a.at = a.array(4u64) }
+                else { let _ = a.skip(kind) }
+            }
+            told.push(line)
+        }
+    }
+    assert told == ["Down, down, down.", "Would the fall never come to an end?", "none"]
 }
