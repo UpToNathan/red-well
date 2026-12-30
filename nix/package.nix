@@ -65,6 +65,7 @@ stdenv.mkDerivation {
       desktopName = "Red Well";
       comment = "Read ebooks and listen to audiobooks";
       exec = "redwell";
+      icon = "red-well";
       categories = [ "Office" "Viewer" ];
       startupWMClass = "red-well";
     })
@@ -89,6 +90,7 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 -t $out/bin redwell redwell-sync
+    install -Dm644 ${../assets/red-well.svg} $out/share/icons/hicolor/scalable/apps/red-well.svg
     wrapProgram $out/bin/redwell --suffix PATH : ${lib.makeBinPath [ pkgs.fontconfig pkgs.xdg-utils ]}
     runHook postInstall
   '';
