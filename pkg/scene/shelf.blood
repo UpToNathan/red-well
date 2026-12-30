@@ -1,0 +1,257 @@
+/// The bookcase: where books stand in it, and the parts its pictures are drawn in.
+namespace redwell.scene
+
+/// Colors as light. The lamps burn in the theme's color: what they shine on takes a share of it, and
+/// their glow all of it. `plain` is one color without wood or lamps.
+@derive(Copy)
+pub struct Colors { pub board: V3, pub wall: V3, pub lamp: V3, pub glow: V3, pub plain: bool }
+
+/// What is left of a lamp's color, against its grey, in the light it throws.
+priv fn share(v: f32) -> f32 { 1.2 * (1.0 + (v - 1.0) * 0.46) }
+
+pub fn Colors.of(board: u32, wall: u32, lamp: u32, plain: bool) -> Colors {
+    let l = light_of(lamp)
+    let grey = std.f32.max(l.x * 0.2126 + l.y * 0.7152 + l.z * 0.0722, 0.02)
+    let top = std.f32.max(l.x, std.f32.max(l.y, std.f32.max(l.z, 0.02)))
+    Colors { board: light_of(board), wall: light_of(wall), lamp: v3(share(l.x / grey), share(l.y / grey), share(l.z / grey)), glow: l.scale(1.0 / top), plain }
+}
+
+/// A compartment with its half of the boards around it, in units, and the room inside.
+pub const CELL_W: f32 = 139.25
+pub const CELL_H: f32 = 157.0
+pub const FRAME: f32 = 3.5
+const CELL_ROOM: f32 = 130.0
+
+/// The front of a shelf's board, below the books.
+pub const BOARD: f32 = 46.0
+
+/// A place in the case: one compartment, or a shelf as wide as the window.
+pub struct Room {
+    kind: f32
+    pub eye: V3
+    pub wide: f32
+    pub tall: f32
+    deep: f32
+    /// Where each lamp is; the last number is its strength.
+    lamps: Vec<(V3, f32)>
+    /// Where this place is in the whole case, so that the grain runs on from one to the next.
+    shift_x: f32
+    shift_y: f32
+    seed: f32
+}
+
+pub fn cell_room(col: u64, cols: u64, row: u64) -> Room {
+    // The reader stands before the middle of the case, but not so far aside that spines turn away.
+    let step = std.f32.min(24.0, 80.0 / std.f32.max(cols.to_f32() - 1.0, 1.0))
+    let lamps = Vec.new<(V3, f32)>()
+    lamps.push((v3(66.0, 152.0, -46.0), 0.92))
+    Room {
+        kind: 0.0, eye: v3(66.0 + ((cols.to_f32() - 1.0) * 0.5 - col.to_f32()) * step, 96.0, -430.0), wide: CELL_W - FRAME * 2.0, tall: CELL_H - FRAME * 2.0, deep: 104.0, lamps
+        shift_x: col.to_f32() * CELL_W, shift_y: 0.0 - row.to_f32() * CELL_H, seed: ((row * cols + col) % 64u64).to_f32() * 11.0
+    }
+}
+
+pub fn shelf_room(wide: f32, tall: f32, row: u64) -> Room {
+    let n = std.f32.max(std.f32.floor(wide / 243.0 + 0.5), 1.0)
+    let lamps = Vec.new<(V3, f32)>()
+    let i = 0.0f32
+    while i < n { lamps.push((v3((i + 0.5) * wide / n, tall + 4.0, -58.0), 1.02)); i = i + 1.0 }
+    Room { kind: 1.0, eye: v3(wide * 0.5, tall + 5.0, 0.0 - std.f32.max(600.0, wide * 0.82)), wide, tall, deep: 54.0, lamps, shift_x: (row % 24u64).to_f32() * 61.0, shift_y: 0.0, seed: 3.0 + (row % 24u64).to_f32() * 7.0 }
+}
+
+/// A book and where it is.
+@derive(Copy)
+pub struct Put { pub pose: Pose, pub size: Size, pub skin: Skin }
+
+/// Dots `x, y, w, h` of a picture, whose left top corner shows (`left`, `top`) of the front plane.
+@derive(Copy)
+pub struct Tile { pub x: u64, pub y: u64, pub w: u64, pub h: u64, pub left: f32, pub top: f32 }
+
+priv fn four(mut out: Vec<f32>, a: V3, b: f32) { out.push(a.x); out.push(a.y); out.push(a.z); out.push(b) }
+
+priv const MOST: u64 = 12u64
+
+/// Adds one part of a picture: what of `room` is seen in `t`, with the books near it. `fine` is dots to
+/// a unit and `clean` samples a side in each dot.
+pub fn add_part(mut out: Vec<f32>, room: Room, c: Colors, t: Tile, fine: f32, clean: u32, books: [Put]) {
+    let from = t.left
+    let to = t.left + t.w.to_f32() / fine
+    part(mut out, room, c, t, fine, clean, false, books, from - 75.0, to + 75.0)
+}
+
+priv fn part(mut out: Vec<f32>, room: Room, c: Colors, t: Tile, fine: f32, clean: u32, alone: bool, books: [Put], from: f32, to: f32) {
+    let near = Vec.new<Put>()
+    for b in books {
+        let o = b.pose.outline(b.size)
+        if near.len() < MOST && o.1 > from && o.0 < to { near.push(b) }
+    }
+    let lamps = Vec.new<(V3, f32)>()
+    for l in room.lamps { if !c.plain && lamps.len() < 8u64 && l.0.x > from - 160.0 && l.0.x < to + 160.0 { lamps.push(l) } }
+    out.push(t.x.to_f32()); out.push(t.y.to_f32()); out.push(t.w.to_f32()); out.push(t.h.to_f32())
+    let eye = if alone { books[0].pose.eye } else { room.eye }
+    four(mut out, eye, room.kind)
+    four(mut out, v3(room.wide, room.tall, room.deep), if c.plain { 1.0 } else { 0.0 })
+    four(mut out, c.board, lamps.len().to_f32())
+    four(mut out, c.wall, near.len().to_f32())
+    four(mut out, c.lamp, room.seed)
+    four(mut out, c.glow, clean.to_f32())
+    four(mut out, v3(t.x.to_f32(), t.y.to_f32(), t.left), t.top)
+    four(mut out, v3(fine, room.shift_x, room.shift_y), if alone { 1.0 } else { 0.0 })
+    for i in 0u64..8u64 { if i < lamps.len() { four(mut out, lamps[i].0, lamps[i].1) } else { four(mut out, v3(0.0, 0.0, 0.0), 0.0) } }
+    for i in 0u64..MOST {
+        if i >= near.len() { for _ in 0u64..24u64 { out.push(0.0) }; continue }
+        let b = near[i]
+        let p = b.pose.place(b.size)
+        four(mut out, p.at, b.skin.layer.to_f32())
+        four(mut out, p.u, b.size.thick)
+        four(mut out, p.v, b.size.high)
+        four(mut out, p.w, b.size.wide)
+        four(mut out, b.skin.cloth, b.skin.thick)
+        four(mut out, b.skin.ink, b.skin.high)
+    }
+}
+
+/// A picture of one book by itself, off the shelf. Its light goes from the shelf's to that of a lamp
+/// hung before it as it comes out.
+pub fn alone(room: Room, c: Colors, t: Tile, fine: f32, clean: u32, b: Put) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let o = b.pose.outline(b.size)
+    let q = b.pose.place(b.size)
+    let mid = q.at.along(q.w, b.size.wide * 0.5 * std.f32.sin(b.pose.turn)).along(q.v, b.size.high * 0.5)
+    let own = v3(mid.x - b.size.wide * 0.2, mid.y + b.size.high * 0.5 + 94.0, mid.z - b.size.thick * 0.5 - 90.0)
+    let near = Vec.new<(V3, f32)>()
+    for l in room.lamps { if l.0.x > o.0 - 230.0 && l.0.x < o.1 + 230.0 { near.push(l) } }
+    let far = clamp(b.pose.out, 0.0, 1.0)
+    let lamps = Vec.new<(V3, f32)>()
+    for l in near { lamps.push((l.0.mix(own, far), mix(l.1, 1.02 / near.len().to_f32(), far))) }
+    let one = Vec.new<Put>()
+    one.push(b)
+    let air = Room { kind: 2.0, eye: b.pose.eye, wide: room.wide, tall: room.tall, deep: room.deep, lamps, shift_x: 0.0, shift_y: 0.0, seed: 0.0 }
+    // By itself a book is lit the same whether the shelf is wood or plain.
+    part(mut out, air, Colors { plain: false, ..c }, t, fine, clean, true, one, -1.0e6, 1.0e6)
+    out
+}
+
+/// Where a book is in a case of compartments. `flat` ones lie in a pile, `bottom` above the board.
+@derive(Copy)
+pub struct Stand { pub cell: u64, pub book: u64, pub flat: bool, pub left: f32, pub bottom: f32, pub lean: f32, pub nth: u64 }
+
+/// What placing needs to know of a book. Neighbors with the same `run` are a series.
+@derive(Copy)
+pub struct Slim { pub thick: f32, pub high: f32, pub run: u64, pub series: bool }
+
+priv const GAP: f32 = 0.4
+
+/// Places books, in order. A series stays together when it fits; a few books on their own may lie in
+/// a pile; the last one of a short row leans on its neighbor.
+pub fn stand_all(books: [Slim]) -> Vec<Stand> {
+    let runs = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < books.len() {
+        let end = i + 1u64
+        while end < books.len() && books[i].series && books[end].run == books[i].run { end = end + 1u64 }
+        runs.push((i, end))
+        i = end
+    }
+    let cells = Vec.new<Vec<u64>>()
+    cells.push(Vec.new<u64>())
+    let piles = Vec.new<bool>()
+    piles.push(false)
+    let used = 0.0f32
+    let since = 2u64
+    let k = 0u64
+    while k < runs.len() {
+        let r = runs[k]
+        let pile = 0u64
+        let high = 0.0f32
+        for q in k..std.num.min(k + 5u64, runs.len()) {
+            let b = books[runs[q].0]
+            if b.series || b.high > 125.0 || high + b.thick > 92.0 { break }
+            pile = pile + 1u64
+            high = high + b.thick
+        }
+        if (since >= 3u64 && pile >= 4u64 && used < CELL_ROOM * 0.25) || (since >= 2u64 && used == 0.0 && pile == 5u64) {
+            if used > 0.0 { cells.push(Vec.new<u64>()); piles.push(false) }
+            let at = cells.len() - 1u64
+            for q in k..k + pile { cells[at].push(runs[q].0) }
+            piles[at] = true
+            cells.push(Vec.new<u64>())
+            piles.push(false)
+            used = 0.0
+            k = k + pile
+            since = 0u64
+            continue
+        }
+        let w = 0.0f32
+        for b in r.0..r.1 { w = w + books[b].thick + GAP }
+        if used + w > CELL_ROOM && used > CELL_ROOM * 0.42 { cells.push(Vec.new<u64>()); piles.push(false); used = 0.0; since = since + 1u64 }
+        for b in r.0..r.1 {
+            if used + books[b].thick > CELL_ROOM { cells.push(Vec.new<u64>()); piles.push(false); used = 0.0; since = since + 1u64 }
+            let at = cells.len() - 1u64
+            cells[at].push(b)
+            used = used + books[b].thick + GAP
+        }
+        k = k + 1u64
+    }
+    let out = Vec.new<Stand>()
+    let cell = 0u64
+    while cell < cells.len() {
+        let c = cells[cell].clone()
+        if piles[cell] {
+            // The largest at the bottom.
+            let left = c.clone()
+            let y = 0.0f32
+            let m = 0u64
+            while left.len() > 0u64 {
+                let best = 0u64
+                for j in 0u64..left.len() {
+                    let a = books[left[j]]
+                    let b = books[left[best]]
+                    if a.high * 10.0 + a.thick > b.high * 10.0 + b.thick { best = j }
+                }
+                let b = left[best]
+                let _ = left.remove(best) ?? 0u64
+                let push: [f32; 5] = [4.0, 0.0, 6.0, 2.0, 5.0]
+                out.push(Stand { cell, book: b, flat: true, left: 4.0 + push[m] * (if books[b].high < 118.0 { 1.0 } else { 0.3 }), bottom: y, lean: 0.0, nth: out.len() })
+                y = y + books[b].thick + 0.3
+                m = m + 1u64
+            }
+        } else {
+            let x = 1.0f32
+            let room = CELL_ROOM - 1.0
+            for b in c { room = room - books[b].thick - GAP }
+            let j = 0u64
+            while j < c.len() {
+                let b = books[c[j]]
+                let lean = 0.0f32
+                let left = x
+                if j + 1u64 == c.len() && j > 0u64 && room > 20.0 {
+                    lean = std.f32.min(8.0, 3.0 + room / 12.0) * QUARTER / 90.0
+                    left = x + std.f32.min(b.high * std.f32.sin(lean), books[c[j - 1u64]].high * std.f32.sin(lean) / std.f32.cos(lean))
+                }
+                out.push(Stand { cell, book: c[j], flat: false, left, bottom: 0.0, lean, nth: out.len() })
+                x = x + b.thick + GAP
+                j = j + 1u64
+            }
+        }
+        cell = cell + 1u64
+    }
+    out
+}
+
+/// Nobody puts books down perfectly straight.
+priv const SKEW: [f32; 7] = [0.5, -0.6, 0.2, -0.3, 0.7, -0.2, 0.0]
+
+pub fn Stand.pose(s: Stand, b: Size, eye: V3) -> Pose {
+    let back = 9.0 + ((s.nth * 7u64) % 5u64).to_f32() * 0.7
+    if s.flat { return pose_at(v3(s.left + b.high + 1.0, s.bottom + b.thick * 0.5, back + ((s.nth * 5u64) % 4u64).to_f32() * 1.2), 0.0, QUARTER, b, eye) }
+    let turn = if s.lean != 0.0 { 0.0 } else { SKEW[s.nth % 7u64] * QUARTER / 90.0 }
+    pose_at(v3(s.left + std.f32.cos(s.lean) * b.thick * 0.5, std.f32.sin(s.lean) * b.thick * 0.5, back), turn, s.lean, b, eye)
+}
+
+/// The `nth` book of a shelf, its cover toward the reader and its left edge at `x`.
+pub fn cover_pose(x: f32, nth: u64, b: Size, eye: V3) -> Pose {
+    let skew: [f32; 5] = [1.0, -0.7, 0.4, -1.1, 0.8]
+    let back: [f32; 5] = [0.0, 2.0, 1.0, 0.0, 2.0]
+    pose_at(v3(x, 0.0, 20.0 + b.thick * 0.5 + back[nth % 5u64]), QUARTER * (1.0 + skew[nth % 5u64] / 90.0), 0.0, b, eye)
+}

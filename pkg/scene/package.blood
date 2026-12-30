@@ -1,0 +1,20 @@
+/// Red Well scene: draws hardcover books on wooden shelves under lamps, as pictures. Where books
+/// stand and what their spines look like is worked out here in Blood; the drawing itself runs on the
+/// graphics card, through the `Easel` service.
+/// Linux: the wgpu library Blood's own window uses, C shim in `linux/`. macOS and Windows are possible
+/// later: add a `macos:` / `windows:` `Link` that implements the same `redwell_scene_*` symbols.
+Package {
+    name: "redwell.scene"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["redwell_scene_*"]
+        linux: Link {
+            c_sources: ["linux/scene_wgpu.c"]
+            c_flags: ["-std=c23", "-pthread"]
+            libs: ["wgpu_native"]
+            ld_flags: ["-pthread"]
+        }
+    } }
+    deps: [Dep { name: "text.font", source: .Blood }]
+}

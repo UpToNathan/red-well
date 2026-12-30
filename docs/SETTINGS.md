@@ -39,6 +39,7 @@ that line, so comments stay.
 | `justify` | `on`, `off` |
 | `sort` | `author` (a series stays in reading order), `title`, `recent`, `added` |
 | `group` | `none`, `author`, `series`, `format` |
+| `view` | `covers`, `spines`: which side of the books on the shelves faces you |
 | `shelf` | `wood`, `plain` |
 | `close` | `quit`, `tray`: what closing the window does. In the tray the book plays on; where there is no tray, closing always quits |
 

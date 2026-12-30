@@ -7,6 +7,12 @@ enum Msg {
     Frame
     LoadCover
     Open(u64)
+    /// Take a book from the shelf, and put the one in hand back.
+    TakeUp(u64)
+    PutBack
+    /// The pointer over the shelves, in the window.
+    Point { x: f32, y: f32 }
+    PointAway
     Back
     PlayPause
     /// Back (-1) or forward (1) by the chosen number of seconds.
@@ -65,14 +71,19 @@ enum Scrolled { Shelf, Contents, Settings, Page }
 struct Cover {
     /// The cover by itself, only while the book is open without text.
     image: ui.ImageId
+    flat_tried: bool
+    /// The shape of the cover, once `measured`.
     w: f32
     h: f32
-    /// The book standing on the shelf, how deep it looks and how large its front was drawn.
-    solid: ui.ImageId
-    deep: f32
-    front_w: f32
-    tried: bool
-    flat_tried: bool
+    measured: bool
+    /// Goes up when the cover is another one.
+    version: u64
+    pages: f32
+    /// Size of the book in the spine view.
+    thick: f32
+    high: f32
+    /// Its colors, and where the graphics card has its pictures.
+    skin: redwell.scene.Skin
     /// Stands there in plain cloth until its cover arrives from the server.
     due: bool = false
 }
@@ -109,7 +120,7 @@ struct App {
     /// When to look for more of it.
     caught_ns: u64
     covers: Vec<Cover>
-    /// Counts books made ready for the shelf; `waiting` while some near the view are not.
+    /// Counts books that were measured; `waiting` while pictures of the shelves are on their way.
     loaded: u64
     waiting: bool
     /// Library places in the order they stand on the shelves, and the shelves themselves.
@@ -120,11 +131,7 @@ struct App {
     shelf_for: ShelfFor
     /// Goes up when the books may have to be put in another order.
     arranged: u64
-    wood: Vec<Grain>
-    /// Shade beside the left and right side of the case.
-    shades: Vec<ui.ImageId>
-    /// One, once loaded.
-    lamps: Vec<Lamps>
+    case: Bookcase
     /// The place in `order` the keyboard is on.
     pick: u64
     /// Whether to show where the keyboard is: from the first arrow key until the next click.
@@ -182,7 +189,7 @@ struct App {
     pics: Vec<Pic>
     /// The book and colors they were made for.
     pics_for: str
-    /// Dots per point when pictures are made; more than 1 only for sharp recordings.
+    /// Dots per point when pictures in a book are made; more than 1 only for sharp recordings.
     sharp: f32
     checked_ns: u64
     w: f32
@@ -223,10 +230,13 @@ fn reading(s: App) -> bool { s.book.len() > 0u64 && !s.shelved }
 
 /// Back to the shelf. A book that is being read aloud goes on; one that is silent is closed.
 priv fn leave_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
-    if !s.book[0].playing { close_book(mut s); return }
-    s.book[0].save()
-    s.shelved = true
-    clear_page(mut s)
+    if s.book[0].playing {
+        s.book[0].save()
+        s.shelved = true
+        clear_page(mut s)
+    } else { close_book(mut s) }
+    // From the reader's hand back to its shelf.
+    put_back(mut s)
 }
 
 /// Puts away everything that belongs to an open page, so the shelf can be shown.
@@ -250,6 +260,8 @@ fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.E
 
 fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if i >= s.items.len() { return }
+    // Another one in hand makes way.
+    if in_hand(s) is .Some(l) { if s.case.loose[l].item != i { put_back(mut s) } }
     if s.shelved && s.items[i].key == s.book[0].item.key {
         // The one that is playing: back to its page, which followed the voice meanwhile.
         s.shelved = false
@@ -264,7 +276,7 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
     let b = redwell.session.Session.open(s.items[i])
     b.trial = s.trial
     s.reader = redwell.session.Reader.new()
-    if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh }) }
+    if b.has_text() { s.front.push(Front { stage: .Rise, u: 0.0, from: shelf_rect(s, i), wait: b.fresh && in_hand(s) is .None }) }
     s.open_ix = i
     s.pick = place_of(s, i)
     s.book.push(move b)
@@ -282,6 +294,7 @@ priv fn advance_turn(mut s: App) {
     let dt = if s.now_ns > s.last_ns { (s.now_ns - s.last_ns).to_f32() / 1.0e9 } else { 0.0 }
     s.last_ns = s.now_ns
     advance_front(mut s, std.num.min<f32>(dt, 0.04))
+    advance_hand(mut s, std.num.min<f32>(dt, 0.04))
     if s.turning.len() == 0u64 || s.turning[0].dragging { return }
     let step = std.num.min<f32>(dt, 0.05)
     let gap = s.turning[0].target - s.turning[0].u
@@ -388,7 +401,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
     } else if s.contents {
         s.toc_pick = step(s.toc_pick, dy, s.entries.len())
         show_row(mut s.toc, s.toc_pick, ROW_H, panel_h(s))
-    } else if !reading(s) {
+    } else if !reading(s) && in_hand(s) is .None {
         s.pick = step_shelf(s, dx, dy)
         show_pick(mut s)
     }
@@ -396,10 +409,19 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
 
 fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
-    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk) { c.focus(ui.Id.none()) }
-    if m is .Open(_) || m is .Page { s.keys = false }
+    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Point || m is .PointAway) { c.focus(ui.Id.none()) }
+    if m is .Open(_) || m is .Page || m is .Point { s.keys = false }
     match m {
         .Open(i) => { open_book(mut s, i); return }
+        .TakeUp(i) => {
+            // What was pointed at counts, not whose box the click fell in.
+            let on = s.case.over ?? i
+            if s.case.broken { open_book(mut s, on) } else { take_up(mut s, on) }
+            return
+        }
+        .PutBack => { put_back(mut s); return }
+        .Point { x, y } => { s.case.pointer = .Some((x, y)); return }
+        .PointAway => { s.case.pointer = .None; return }
         .Choose { field, ix } => { s.settings.set(field, ix); change_settings(mut s); return }
         .Cycle(field) => { s.settings.cycle(field); if field == redwell.settings.Field.Skip { s.playback = true }; change_settings(mut s); return }
         .InterfaceSize(by) => { s.settings.resize_interface(by); change_settings(mut s); return }
@@ -467,7 +489,13 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
     if m is .Back && s.help { s.help = false; return }
     if m is .Back && s.tuning { s.tuning = false; return }
     if m is .Back && s.playback { s.playback = false; return }
-    if m is .Enter && !reading(s) { s.keys = true; if s.pick < s.order.len() { let i = s.order[s.pick]; open_book(mut s, i) }; return }
+    if m is .Back && !reading(s) && !(in_hand(s) is .None) { put_back(mut s); return }
+    if m is .Enter && !reading(s) {
+        // First into the hand, then open.
+        if in_hand(s) is .Some(h) { let i = s.case.loose[h].item; open_book(mut s, i) }
+        else if s.pick < s.order.len() { let i = s.order[s.pick]; if s.case.broken { open_book(mut s, i) } else { take_up(mut s, i) } }
+        return
+    }
     if m is .Back { s.far.opening = "" }
     if s.book.len() == 0u64 || m is .Back && s.shelved { return }
     match m {

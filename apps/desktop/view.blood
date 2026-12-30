@@ -403,9 +403,11 @@ priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) 
             k.push(("[ ]", "Its previous or next chapter"))
         }
         k.push(("← → ↑ ↓", "Choose a book"))
-        k.push(("Enter", "Open it"))
+        k.push(("Enter", "Take it in hand; again to open it"))
+        k.push(("Esc", "Put it back"))
         k.push(("Home End", "First or last book"))
         k.push(("PgUp PgDn", "Three shelves at a time"))
+        k.push(("V", "Covers or spines"))
         k.push(("S", "Sort another way"))
         k.push(("G", "Group another way"))
         if away { k.push(("D", "Keep a server's book on this computer, or remove it")) }
@@ -515,6 +517,7 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     if !reading {
         v.key(.Char { ch: 's' }, none, .Cycle(.Sort))
         v.key(.Char { ch: 'g' }, none, .Cycle(.Group))
+        v.key(.Char { ch: 'v' }, none, .Cycle(.View))
     }
     v.key(.Char { ch: 'd' }, none, .Keep)
     v.key(.Char { ch: 'n' }, none, .LinkNext)
@@ -556,6 +559,7 @@ fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.Aud
         if s.front.len() > 0u64 && s.front[0].stage == Stage.Rise {
             draw_library(s, mut v)
             draw_front(s, mut v)
+            draw_letting_go(s, mut v)
         } else if !reading(s) {
             draw_library(s, mut v)
         } else {

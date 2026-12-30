@@ -59,7 +59,7 @@ pub fn main() -> u8 {
             if for_terminal(args) is .Some(rest) {
                 provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
             } else {
-                provide { ui.WindowHost } { redwell.desktop.run(args) }
+                provide { ui.WindowHost, redwell.scene.EaselSys, redwell.scene.Easel.Card } { redwell.desktop.run(args) }
             }
         }
     }

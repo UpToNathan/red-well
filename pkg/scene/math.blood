@@ -1,0 +1,26 @@
+/// Points, colors and noise.
+namespace redwell.scene
+
+@derive(Copy)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@inline pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+@inline fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline fn V3.scale(a: V3, k: f32) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline fn V3.along(a: V3, d: V3, t: f32) -> V3 { V3 { x: a.x + d.x * t, y: a.y + d.y * t, z: a.z + d.z * t } }
+/// Color times color.
+@inline fn V3.tint(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline fn V3.len(a: V3) -> f32 { std.f32.sqrt(a.dot(a)) }
+@inline fn V3.unit(a: V3) -> V3 { a.scale(1.0 / std.f32.sqrt(std.f32.max(a.dot(a), 0.000000000001))) }
+@inline fn V3.mix(a: V3, b: V3, t: f32) -> V3 { V3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+
+@inline fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.f32.min(std.f32.max(x, lo), hi) }
+@inline fn clamp01(x: f32) -> f32 { std.f32.min(std.f32.max(x, 0.0), 1.0) }
+@inline fn fade(from: f32, to: f32, x: f32) -> f32 { let t = clamp01((x - from) / (to - from)); t * t * (3.0 - 2.0 * t) }
+
+/// Light from a color as it is written, 0 to 255 for each part, and from 0xRRGGBB.
+fn to_light(r: f32, g: f32, b: f32) -> V3 { V3 { x: std.f32.pow(r / 255.0, 2.2), y: std.f32.pow(g / 255.0, 2.2), z: std.f32.pow(b / 255.0, 2.2) } }
+pub fn light_of(rgb: u32) -> V3 { to_light(((rgb >> 16u32) & 255u32).to_f32(), ((rgb >> 8u32) & 255u32).to_f32(), (rgb & 255u32).to_f32()) }

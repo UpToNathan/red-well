@@ -1,0 +1,439 @@
+/// The pictures of the bookcase: which are needed, asking the graphics card for them, and keeping
+/// those near the view. `pkg/scene` knows how a bookcase looks; nothing here waits for it.
+namespace redwell.desktop
+
+/// Compartments in one picture of the spine view.
+const TOGETHER: u64 = 4u64
+/// The row that stands for the top board of the case.
+const TOP_ROW: u64 = 1000000u64
+/// Pictures kept at once.
+const PIECES: u64 = 48u64
+
+/// One picture of the case: `part` of shelf `row`. `gap` ones show a single place again without
+/// the books that are off the shelf, over the usual picture.
+struct Piece {
+    row: u64
+    part: u64
+    gap: bool
+    image: ui.ImageId
+    /// What the picture shows, as a number, and which books, to tell one that is only the wrong size
+    /// from one that is of other books.
+    shows: u64
+    books: u64
+    /// Books left out.
+    without: Vec<u64>
+    /// The next one, while it is being drawn.
+    job: u32
+    job_shows: u64
+    job_books: u64
+    job_without: Vec<u64>
+    job_w: u64
+    job_h: u64
+    used: u64
+}
+
+/// A book's place on the graphics card. `book` is its place in the library plus one.
+@derive(Copy)
+struct Held { book: u64, used: u64 }
+
+struct Bookcase {
+    /// One, once loaded.
+    faces: Vec<redwell.scene.Type>
+    pieces: Vec<Piece>
+    held: Vec<Held>
+    /// Where books stand in the spine view.
+    stands: Vec<redwell.scene.Stand>
+    loose: Vec<Loose>
+    /// Whose large cover the card has, plus one.
+    large: u64
+    /// Counts passes, to know what was used last.
+    now: u64
+    /// Dots to a point.
+    dots: f32
+    /// The book under the pointer and since when, where the pointer is, and the one it rested on.
+    over: Option<u64>
+    over_ns: u64
+    pointer: Option<(f32, f32)>
+    rested: Option<u64>
+    /// The graphics card cannot draw them.
+    broken: bool
+}
+
+fn Bookcase.new() -> Bookcase {
+    Bookcase { faces: Vec.new<redwell.scene.Type>(), pieces: Vec.new<Piece>(), held: Vec.new<Held>(), stands: Vec.new<redwell.scene.Stand>(), loose: Vec.new<Loose>(), large: 0u64, now: 0u64, dots: 1.0, over: .None, over_ns: 0u64, pointer: .None, rested: .None, broken: false }
+}
+
+/// The window these pictures were in is gone.
+fn Bookcase.forget(mut b: Bookcase) needs { redwell.scene.Easel } {
+    for p in b.pieces { if p.job != 0u32 { redwell.scene.Easel.drop(p.job) } }
+    for l in b.loose { if l.job != 0u32 { redwell.scene.Easel.drop(l.job) } }
+    b.pieces.clear()
+    b.loose.clear()
+    b.over = .None
+    b.rested = .None
+}
+
+/// Whether the shelves show spines, not covers.
+fn spines(s: App) -> bool { s.settings.pick(.View) == 1u64 }
+
+fn letters_of(s: App, i: u64) -> f32 { s.covers[i].pages * LETTERS_PER_PAGE }
+
+/// Size of book `i` as it stands in the view shown.
+fn book_size(s: App, i: u64) -> redwell.scene.Size {
+    let c = s.covers[i]
+    if spines(s) { return redwell.scene.Size { thick: c.thick, high: c.high, wide: c.high * c.w / std.num.max<f32>(c.h, 1.0) } }
+    let f = front_size(s, i)
+    redwell.scene.Size { thick: std.num.min<f32>(9.5 + letters_of(s, i) / 73000.0, 30.0), high: f.h, wide: f.w }
+}
+
+/// How many points a unit of the scene is.
+fn unit(s: App) -> f32 { if spines(s) { s.w / s.shelf_for.cols.to_f32() / redwell.scene.CELL_W } else { 1.0 } }
+
+/// The place in the case that a book is in: its compartment, or its shelf.
+fn room_of(s: App, row: u64, col: u64) -> redwell.scene.Room {
+    if spines(s) { return redwell.scene.cell_room(col, s.shelf_for.cols, row) }
+    redwell.scene.shelf_room(s.w, row_h(s, row) - BOARD, row)
+}
+
+/// Where a book's own shelf is: the row, and its compartment or column there.
+fn spot_of(s: App, i: u64) -> (u64, u64) {
+    let k = place_of(s, i)
+    if spines(s) {
+        for t in s.case.stands { if t.book == k { return (t.cell / s.shelf_for.cols, t.cell % s.shelf_for.cols) } }
+        return (0u64, 0u64)
+    }
+    if s.rows.len() == 0u64 { return (0u64, 0u64) }
+    let row = row_of(s, k)
+    (row, k - s.rows[row].first)
+}
+
+/// How book `i` stands on its shelf.
+fn home_of(s: App, i: u64) -> redwell.scene.Pose {
+    let at = spot_of(s, i)
+    let size = book_size(s, i)
+    let eye = room_of(s, at.0, at.1).eye
+    if spines(s) {
+        let k = place_of(s, i)
+        for t in s.case.stands { if t.book == k { return t.pose(size, eye) } }
+    }
+    redwell.scene.cover_pose(column_x(s, at.1), at.1 + at.0, size, eye)
+}
+
+/// Where the zero point of a book's place is in the window: unit lengths go right and up from there.
+fn zero_of(s: App, row: u64, col: u64) -> (f32, f32) {
+    let y = LIBRARY_HEAD + row_top(s, row) - ui.engine.points(s.shelf.offset())
+    if !spines(s) { return (0.0, y + row_h(s, row) - BOARD) }
+    let k = unit(s)
+    (col.to_f32() * s.w / s.shelf_for.cols.to_f32() + redwell.scene.FRAME * k, y + (redwell.scene.CELL_H - redwell.scene.FRAME) * k)
+}
+
+/// A number for all that was put into it.
+priv fn add(n: u64, v: u64) -> u64 { ((n ^ (v & 0xffffffffu64)) * 1099511u64 + (v >> 32u32) + 12345u64) & 0xffffffffffu64 }
+priv fn add_f(n: u64, v: f32) -> u64 { add(n, v.to_bits().to_u64()) }
+
+fn look_of_case(s: App) -> redwell.scene.Colors {
+    if wooden(s) { redwell.scene.Colors.of(s.theme.shelf, s.theme.wall, s.theme.lamp, false) } else { redwell.scene.Colors.of(s.theme.background, s.theme.background, 0xfff0d8u32, true) }
+}
+
+/// What one picture has to show.
+struct Order { x: f32, w: f32, h: f32, books: Vec<u64>, cells: Vec<u64>, shows: u64, which: u64 }
+
+/// How many pictures shelf `row` takes.
+fn parts_of(s: App) -> u64 { if spines(s) { (s.shelf_for.cols + TOGETHER - 1u64) / TOGETHER } else { 1u64 } }
+
+/// `part` of `row`, or for a gap its compartment or column by itself.
+priv fn order_for(s: App, row: u64, part: u64, gap: bool, without: Vec<u64>) -> Order {
+    let o = Order { x: 0.0, w: s.w, h: LIBRARY_HEAD, books: Vec.new<u64>(), cells: Vec.new<u64>(), shows: 7u64, which: 7u64 }
+    if row != TOP_ROW {
+        o.h = row_h(s, row)
+        if spines(s) {
+            let from = if gap { part } else { part * TOGETHER }
+            let to = if gap { part + 1u64 } else { std.num.min(from + TOGETHER, s.shelf_for.cols) }
+            let each = s.w / s.shelf_for.cols.to_f32()
+            o.x = from.to_f32() * each
+            o.w = (to - from).to_f32() * each
+            for c in from..to { o.cells.push(row * s.shelf_for.cols + c) }
+            for t in s.case.stands { if t.cell >= o.cells[0] && t.cell < o.cells[0] + (to - from) { o.books.push(s.order[t.book]) } }
+        } else {
+            let r = s.rows[row]
+            for k in r.first..r.end { o.books.push(s.order[k]) }
+            if gap {
+                // As wide as the light a book takes from its neighbors reaches.
+                o.x = std.num.max<f32>(std.f32.floor(column_x(s, part) - 70.0), 0.0)
+                o.w = std.num.min<f32>(s.w - o.x, card(s) + 150.0)
+            }
+        }
+    }
+    let n = 1469598103u64
+    for i in o.books {
+        n = add(n, i + 1u64)
+        for x in without { if x == i { n = add(n, 999u64) } }
+    }
+    o.which = add(n, if spines(s) { 1u64 } else { 0u64 })
+    for i in o.books { let z = book_size(s, i); n = add_f(add_f(add_f(n, z.thick), z.high), z.wide); n = add(n, s.covers[i].version) }
+    for v in [o.x, o.w, o.h, s.w, s.case.dots, unit(s)] { n = add_f(n, v) }
+    for v in [s.theme.shelf, s.theme.wall, s.theme.lamp, s.theme.background] { n = add(n, v.to_u64()) }
+    n = add(n, (if wooden(s) { 1u64 } else { 2u64 }) + (if spines(s) { 4u64 } else { 0u64 }) + row * 16u64)
+    o.shows = n
+    o
+}
+
+/// The parts of the picture, for the card.
+priv fn parts_for(s: App, o: Order, row: u64, without: Vec<u64>, wide: u64, high: u64) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let look = look_of_case(s)
+    let dots = s.case.dots
+    if row == TOP_ROW {
+        let none = Vec.new<redwell.scene.Put>()
+        let room = redwell.scene.shelf_room(s.w, 200.0, 21u64)
+        redwell.scene.add_part(mut out, room, look, redwell.scene.Tile { x: 0u64, y: 0u64, w: wide, h: high, left: 0.0, top: -4.0 }, dots, 3u32, none)
+        return out
+    }
+    let put = Vec.new<redwell.scene.Put>()
+    let at = Vec.new<u64>()
+    for i in o.books {
+        let off = false
+        for x in without { if x == i { off = true } }
+        if off { continue }
+        put.push(redwell.scene.Put { pose: home_of(s, i), size: book_size(s, i), skin: s.covers[i].skin })
+        at.push(spot_of(s, i).1)
+    }
+    if spines(s) {
+        let k = unit(s)
+        let each = s.w / s.shelf_for.cols.to_f32() * dots
+        let j = 0u64
+        for c in o.cells {
+            let col = c % s.shelf_for.cols
+            let mine = Vec.new<redwell.scene.Put>()
+            for m in 0u64..put.len() { if at[m] == col { mine.push(put[m]) } }
+            let from = std.f32.floor(j.to_f32() * each + 0.5)
+            let to = std.num.min<f32>(std.f32.floor((j + 1u64).to_f32() * each + 0.5), wide.to_f32())
+            let left = (from - j.to_f32() * each) / (dots * k) - redwell.scene.FRAME
+            let t = redwell.scene.Tile { x: from.to_u64(), y: 0u64, w: (to - from).to_u64(), h: high, left, top: high.to_f32() / (dots * k) - redwell.scene.FRAME }
+            redwell.scene.add_part(mut out, room_of(s, row, col), look, t, dots * k, 3u32, mine)
+            j = j + 1u64
+        }
+        return out
+    }
+    let room = room_of(s, row, 0u64)
+    let step = (146.0 * dots).to_u64()
+    let x = 0u64
+    while x < wide {
+        let w = std.num.min(step, wide - x)
+        redwell.scene.add_part(mut out, room, look, redwell.scene.Tile { x, y: 0u64, w, h: high, left: o.x + x.to_f32() / dots, top: o.h - BOARD }, dots, 3u32, put)
+        x = x + w
+    }
+    out
+}
+
+priv fn find_piece(s: App, row: u64, part: u64, gap: bool) -> Option<u64> {
+    for i in 0u64..s.case.pieces.len() { let p = s.case.pieces[i]; if p.row == row && p.part == part && p.gap == gap { return .Some(i) } }
+    .None
+}
+
+/// Gives the card the pictures of a book that is about to be drawn. True when it had them already.
+priv fn hold_book(mut s: App, i: u64) -> bool needs { redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let l = s.covers[i].skin.layer.to_u64()
+    if l < s.case.held.len() && s.case.held[l].book == i + 1u64 { s.case.held[l].used = s.case.now; return true }
+    if s.case.held.len() == 0u64 { for _ in 0u64..redwell.scene.LAYERS { s.case.held.push(Held { book: 0u64, used: 0u64 }) } }
+    let best = 0u64
+    for k in 0u64..s.case.held.len() { if s.case.held[k].used < s.case.held[best].used { best = k } }
+    let look = look_at(mut s, i)
+    look.skin.layer = best.to_u32()
+    s.covers[i].skin = look.skin
+    redwell.scene.Easel.hold(best.to_u32(), look)
+    s.case.held[best] = Held { book: i + 1u64, used: s.case.now }
+    false
+}
+
+/// What `fc-match` finds, as the file's bytes and the face in it.
+priv fn face_file(want: str) -> (Vec<u8>, u32) needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    for a in ["-f", "%{file}|%{index}", want.clone()] { cmd.args.push(a.clone()) }
+    let line = try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
+    let cut = line.find("|") ?? 0u64
+    if cut == 0u64 { return (Vec.new<u8>(), 0u32) }
+    let bytes = std.sys.Fs.read(line[0..cut]) ?? Vec.new<u8>()
+    let ix = try { std.num.parse_u64(line[cut + 1u64..line.len()].trim())? } catch { _ => 0u64 }
+    (bytes, (ix % 65536u64).to_u32())
+}
+
+priv fn facts(s: App, i: u64) -> redwell.scene.Facts {
+    let it = s.items[i]
+    redwell.scene.Facts { title: it.title.clone(), author: it.author.clone(), series: it.series.clone(), part: it.part, letters: letters_of(s, i) }
+}
+
+/// Works out how a book looks, from its cover and its names.
+priv fn look_at(mut s: App, i: u64) -> redwell.scene.Look needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.case.faces.len() == 0u64 {
+        s.case.faces.push(redwell.scene.Type { serif: face_file("${redwell.settings.DEFAULT_FONT},serif:semibold").0, sans: face_file("Bellona Sans,sans-serif:semibold").0, other: Vec.new<u8>(), other_index: 0u32 })
+    }
+    let f = facts(s, i)
+    let faces = s.case.faces[0]
+    if redwell.scene.stranger(faces.serif, faces.sans, "${f.title}${f.author}") is .Some(c) {
+        // Another alphabet: a face that has it, for this book.
+        let other = face_file("serif:semibold:charset=${std.text.fmt_hex_u64(c.to_u64(), 4u64)}")
+        s.case.faces[0].other = other.0
+        s.case.faces[0].other_index = other.1
+    } else { s.case.faces[0].other = Vec.new<u8>() }
+    let c = s.covers[i]
+    let cover = picture_of(s, i)
+    redwell.scene.Look.of(f, move cover, c.h / std.num.max<f32>(c.w, 1.0), s.case.faces[0])
+}
+
+/// The cover on the shelf: the book's own, or one made for it.
+priv fn picture_of(s: App, i: u64) -> redwell.scene.Picture needs { std.sys.Fs, std.sys.Env } {
+    if load_thumb(s.items[i]) is .Some(t) { return redwell.scene.whole_cover(redwell.scene.Picture { w: t.w.to_u64(), h: t.h.to_u64(), rgba: t.rgba }) }
+    redwell.scene.plain_cover(facts(s, i), s.case.faces[0])
+}
+
+/// Learns the size of the next book that has not been measured, in view or not: where books stand
+/// depends on all before them. True when there was one.
+fn measure(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for i in s.order {
+        if s.covers[i].measured { continue }
+        s.covers[i].measured = true
+        s.loaded = s.loaded + 1u64
+        s.covers[i].due = cover_due(s.items[i])
+        s.covers[i].pages = page_count(s.items[i])
+        s.covers[i].w = 320.0
+        s.covers[i].h = 480.0
+        if load_thumb(s.items[i]) is .Some(t) {
+            // The shape it has once a banner or a strip is made whole.
+            let ratio = std.num.min<f32>(std.num.max<f32>(t.h.to_f32() / t.w.to_f32(), 0.8), 1.9)
+            s.covers[i].w = t.w.to_f32()
+            s.covers[i].h = t.w.to_f32() * ratio
+        }
+        s.covers[i].version = s.covers[i].version + 1u64
+        let f = facts(s, i)
+        s.covers[i].thick = redwell.scene.thickness(f.letters)
+        s.covers[i].high = redwell.scene.height(f, s.covers[i].h / s.covers[i].w)
+        return true
+    }
+    false
+}
+
+/// Takes up finished pictures and asks for the ones that are missing. True when the window looks
+/// different now; `s.waiting` says whether there is more to come.
+fn tend_case(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.waiting = false
+    let ready: redwell.scene.Ready = redwell.scene.Easel.ready()
+    if ready == redwell.scene.Ready.Never { s.case.broken = true; return false }
+    let changed = false
+    s.case.now = s.case.now + 1u64
+    let k = 0u64
+    let drawing = 0u64
+    while k < s.case.pieces.len() {
+        let job = s.case.pieces[k].job
+        if job != 0u32 {
+            let size = s.case.pieces[k].job_w * s.case.pieces[k].job_h * 4u64
+            let px = Vec.filled<u8>(size, 0u8)
+            match redwell.scene.Easel.take(job, mut px) {
+                .NotYet => { drawing = drawing + 1u64 }
+                .Lost => { s.case.pieces[k].job = 0u32; s.case.pieces[k].shows = s.case.pieces[k].job_shows }
+                .Done => {
+                    let old = s.case.pieces[k].image
+                    if !old.is_none() { win.release_image(old) }
+                    s.case.pieces[k].image = win.upload_image(px, s.case.pieces[k].job_w, s.case.pieces[k].job_h)
+                    s.case.pieces[k].job = 0u32
+                    s.case.pieces[k].shows = s.case.pieces[k].job_shows
+                    s.case.pieces[k].books = s.case.pieces[k].job_books
+                    s.case.pieces[k].without = s.case.pieces[k].job_without.clone()
+                    changed = true
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    if s.rows.len() == 0u64 { return changed }
+    // The places books were taken from come first, then what is in view, then what is near it.
+    for l in 0u64..s.case.loose.len() {
+        let row = s.case.loose[l].row
+        let col = s.case.loose[l].col
+        let without = Vec.new<u64>()
+        for m in s.case.loose { if m.row == row && m.col == col && !m.home_again() { without.push(m.item) } }
+        if without.len() > 0u64 && want_piece(mut win, mut s, row, col, true, without, 8u32) { drawing = drawing + 1u64 }
+    }
+    let none = Vec.new<u64>()
+    if wooden(s) && want_piece(mut win, mut s, TOP_ROW, 0u64, false, none, 7u32) { drawing = drawing + 1u64 }
+    let shown = s.shelf.shown()
+    let row = shown.first
+    let to = std.num.min(shown.end, s.rows.len())
+    while row < to {
+        for p in 0u64..parts_of(s) { if want_piece(mut win, mut s, row, p, false, none, 5u32) { drawing = drawing + 1u64 } }
+        row = row + 1u64
+    }
+    if drawing == 0u64 {
+        let far = 1u64
+        while far <= 4u64 && drawing == 0u64 && (to - std.num.min(shown.first, to) + far * 2u64) * parts_of(s) < PIECES - 6u64 {
+            for r in [to + far - 1u64, if shown.first >= far { shown.first - far } else { TOP_ROW }] {
+                if r < s.rows.len() && drawing == 0u64 { for p in 0u64..parts_of(s) { if want_piece(mut win, mut s, r, p, false, none, 1u32) { drawing = drawing + 1u64 } } }
+            }
+            far = far + 1u64
+        }
+    }
+    s.waiting = drawing > 0u64 || ready == redwell.scene.Ready.Starting
+    changed
+}
+
+/// Sees to it that a picture is there or on its way. True while it is not there yet.
+priv fn want_piece(mut win: ui.Window, mut s: App, row: u64, part: u64, gap: bool, without: Vec<u64>, urgent: u32) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let o = order_for(s, row, part, gap, without)
+    let k = match find_piece(s, row, part, gap) {
+        .Some(k) => k
+        .None => {
+            make_room(mut win, mut s)
+            s.case.pieces.push(Piece { row, part, gap, image: ui.ImageId.none(), shows: 0u64, books: 0u64, without: Vec.new<u64>(), job: 0u32, job_shows: 0u64, job_books: 0u64, job_without: Vec.new<u64>(), job_w: 0u64, job_h: 0u64, used: 0u64 })
+            s.case.pieces.len() - 1u64
+        }
+    }
+    s.case.pieces[k].used = s.case.now
+    if s.case.pieces[k].shows == o.shows { return false }
+    if s.case.pieces[k].job != 0u32 {
+        if s.case.pieces[k].job_shows == o.shows || !gap { return true }
+        redwell.scene.Easel.drop(s.case.pieces[k].job)
+        s.case.pieces[k].job = 0u32
+    }
+    // A few books at a time, so that nothing stutters.
+    let fresh = 0u64
+    for i in o.books {
+        if fresh >= 3u64 { return true }
+        if !hold_book(mut s, i) { fresh = fresh + 1u64 }
+    }
+    let wide = std.num.max((o.w * s.case.dots + 0.5).to_u64(), 1u64)
+    let high = std.num.max((o.h * s.case.dots + 0.5).to_u64(), 1u64)
+    let parts = parts_for(s, o, row, without, wide, high)
+    let id: u32 = redwell.scene.Easel.draw(urgent, wide, high, parts)
+    s.case.pieces[k].job = id
+    s.case.pieces[k].job_shows = o.shows
+    s.case.pieces[k].job_books = o.which
+    s.case.pieces[k].job_without = without.clone()
+    s.case.pieces[k].job_w = wide
+    s.case.pieces[k].job_h = high
+    if id == 0u32 { s.case.pieces[k].shows = o.shows; return false }
+    true
+}
+
+/// Lets go of the picture that was not needed for longest when there are too many.
+priv fn make_room(mut win: ui.Window, mut s: App) needs { ui.WindowHost, redwell.scene.Easel } {
+    if s.case.pieces.len() < PIECES { return }
+    let best = 0u64
+    for k in 0u64..s.case.pieces.len() { if s.case.pieces[k].used < s.case.pieces[best].used { best = k } }
+    if s.case.pieces[best].used >= s.case.now { return }
+    drop_piece(mut win, mut s, best)
+}
+
+fn drop_piece(mut win: ui.Window, mut s: App, k: u64) needs { ui.WindowHost, redwell.scene.Easel } {
+    if s.case.pieces[k].job != 0u32 { redwell.scene.Easel.drop(s.case.pieces[k].job) }
+    if !s.case.pieces[k].image.is_none() { win.release_image(s.case.pieces[k].image) }
+    let _ = try { let _ = s.case.pieces.remove(k)?; true } catch { _ => false }
+}
+
+/// The picture for a place, when there is one of the right books. It may be of another size for a
+/// moment, while the window is being resized.
+fn piece_image(s: App, row: u64, part: u64) -> Option<ui.ImageId> {
+    let .Some(k) = find_piece(s, row, part, false) else { return .None }
+    let none = Vec.new<u64>()
+    if s.case.pieces[k].image.is_none() || (row != TOP_ROW && s.case.pieces[k].books != order_for(s, row, part, false, none).which) { return .None }
+    .Some(s.case.pieces[k].image)
+}

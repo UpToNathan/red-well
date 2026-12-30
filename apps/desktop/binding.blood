@@ -1,0 +1,55 @@
+/// How thick a book is and what it is bound in.
+namespace redwell.desktop
+
+const PAGES_PER_HOUR: f32 = 26.0
+const LETTERS_PER_PAGE: f32 = 1800.0
+
+/// Printed pages in a book, roughly. Remembered next to its cover.
+fn page_count(item: redwell.library.Item) -> f32 needs { std.sys.Fs, std.sys.Env } {
+    let path = "${redwell.library.cache_dir()}/covers/${item.key}.pages"
+    let known: Option<u64> = try { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())? }
+    if known is .Some(n) { return n.to_f32() }
+    // Before a server's book is here, its playing time has to do.
+    if !item.ready() { return if item.playing_ms > 0u64 { item.playing_ms.to_f32() / 3600000.0 * PAGES_PER_HOUR } else { 300.0 } }
+    let n = if item.text.is_empty() { redwell.core.playing_ms(item.audio).to_f32() / 3600000.0 * PAGES_PER_HOUR }
+        else { redwell.epub.letters(item.text).to_f32() / LETTERS_PER_PAGE }
+    let _ = redwell.library.write_file(path, "${n.to_u64()}")
+    n
+}
+
+/// How deep a book looks, in points: seen nearly head-on, even a doorstop shows only a sliver.
+fn depth_of(pages: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(1.0 + pages * 0.0045, 1.5), MAX_DEEP) }
+const MAX_DEEP: f32 = 6.5
+
+fn clamp01(x: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(x, 0.0), 1.0) }
+fn fade(from: f32, to: f32, x: f32) -> f32 { let t = clamp01((x - from) / (to - from)); t * t * (3.0 - 2.0 * t) }
+
+/// What the boards are covered in: the average color down the outer edge of the cover.
+fn cover_edge(t: Thumb) -> u32 {
+    let r = 0.0f32
+    let g = 0.0f32
+    let b = 0.0f32
+    let w = t.w.to_u64()
+    let n = 0.0f32
+    let y = 0u64
+    while y < t.h.to_u64() {
+        for x in w * 9u64 / 10u64..w {
+            let i = (y * w + x) * 4u64
+            r = r + t.rgba[i].to_f32()
+            g = g + t.rgba[i + 1u64].to_f32()
+            b = b + t.rgba[i + 2u64].to_f32()
+            n = n + 1.0
+        }
+        y = y + 4u64
+    }
+    let k = 1.0 / std.num.max<f32>(n, 1.0)
+    ((r * k).to_u32() << 16u32) | ((g * k).to_u32() << 8u32) | (b * k).to_u32()
+}
+
+/// A repeatable number from 0 to 1 for a point of the grid.
+fn speck(x: i64, y: i64, seed: u32) -> f32 {
+    let h = (x.to_u64() & 4294967295u64) * 374761393u64 + (y.to_u64() & 4294967295u64) * 668265263u64 + seed.to_u64() * 2246822519u64
+    h = h & 4294967295u64
+    h = ((h ^ (h >> 13u32)) * 1274126177u64) & 4294967295u64
+    ((h ^ (h >> 16u32)) & 65535u64).to_f32() / 65535.0
+}

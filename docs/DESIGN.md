@@ -17,6 +17,7 @@ on Linux, plus libpulse.
 | `sync`, `syncjob` | aligner and map; the background job that builds it for one book |
 | `linker` | which book is linked next, shared with the other servers; `redwell map` |
 | `bus` | a small D-Bus client: calls, answers, signals and names |
+| `scene` | the bookcase and its books as solid things: how a book looks from its cover and names, and the drawing, on the graphics card |
 | `remote` | media keys and player controls (MPRIS), and the tray icon with its menu |
 | `wire`, `pairing` | what server and apps say to each other; the one-time code and the certificates made from it |
 | `server` | `redwell serve` and `pair`: keys, paired devices, and the answers |

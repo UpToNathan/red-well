@@ -35,14 +35,13 @@ fn come_back(mut s: App) {
 priv fn forget_pictures(mut s: App) {
     for c in mut s.covers {
         c.image = ui.ImageId.none()
-        c.solid = ui.ImageId.none()
-        c.tried = false
         c.flat_tried = false
     }
     s.waiting = true
-    s.wood.clear()
-    s.shades.clear()
-    s.lamps.clear()
+    s.case.pieces.clear()
+    s.case.loose.clear()
+    s.case.over = .None
+    s.case.rested = .None
     s.art = CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
     s.pics.clear()
     s.pics_for = ""

@@ -1,5 +1,5 @@
-/// The library: books standing on shelves, sorted and grouped. The wood is one color from the
-/// theme with a grain of light and shade drawn over it, so any color keeps the same texture.
+/// The library: books standing on shelves, sorted and grouped, their covers or their spines toward the
+/// reader. `bookcase.blood` has the pictures of it and `hand.blood` the books that are off the shelf.
 namespace redwell.desktop
 
 const MAX_CARD: f32 = 117.0
@@ -11,15 +11,10 @@ const SIDE: f32 = 20.0
 const ROOM: f32 = 16.0
 /// Width a cover may take: smaller in a narrow window, so two still fit side by side.
 fn card(s: App) -> f32 { std.num.min<f32>(MAX_CARD, std.f32.floor((s.w - SIDE * 2.0) * 0.5) - ROOM - 2.0) }
-/// Room above the covers, below the shelf before.
-const ABOVE: f32 = 26.0
+/// Room above the covers, for the lamps.
+const ABOVE: f32 = 32.0
 /// The front of the board: it carries the titles.
-const BOARD: f32 = 46.0
-/// The top of the board, seen from a little above, and how far from its front edge books stand.
-const LEDGE: f32 = 16.0
-const SET_BACK: f32 = 7.0
-/// How much larger the chosen book looks for being nearer.
-const FORWARD: f32 = 1.07
+const BOARD: f32 = redwell.scene.BOARD
 /// Extra room for the name of a group.
 const PLATE: f32 = 22.0
 
@@ -34,10 +29,7 @@ struct ShelfRow {
 
 /// What the shelves were last laid out for.
 @derive(Copy, Eq)
-struct ShelfFor { w: f32, h: f32, covers: u64, cols: u64, arranged: u64, wood: bool }
-
-/// Grain and light for the wall behind the books, the top of the board and its front.
-struct Grain { wall: ui.ImageId, ledge: ui.ImageId, board: ui.ImageId }
+struct ShelfFor { w: f32, h: f32, covers: u64, cols: u64, arranged: u64, wood: bool, spines: bool }
 
 fn wooden(s: App) -> bool { s.settings.pick(.Shelf) == 0u64 }
 
@@ -75,94 +67,19 @@ fn front_size(s: App, i: u64) -> ui.Size {
     ui.Size { w: std.f32.round(c.w * k), h: std.f32.round(c.h * k) }
 }
 
-/// Books kept ready at once. The window holds 256 images, and opening a book takes `STRIPS` of them.
-const READY: u64 = 120u64
-
-/// Places in `order` that are in view, `from..to`.
-priv fn in_view(s: App) -> (u64, u64) {
-    let rows = s.shelf.shown()
-    let n = s.rows.len()
-    if n == 0u64 || rows.first >= n { return (0u64, 0u64) }
-    (s.rows[rows.first].first, s.rows[std.num.min(rows.end, n) - 1u64].end)
-}
-
-priv fn missing(s: App, k: u64) -> bool { let c = s.covers[s.order[k]]; c.solid.is_none() && !c.tried }
-
-/// The next book to make ready: one in view, or while there is room the nearest one after or before.
-fn next_book(s: App) -> Option<u64> {
-    let n = s.order.len()
-    let view = in_view(s)
-    let k = view.0
-    while k < std.num.min(view.1, n) { if missing(s, k) { return .Some(s.order[k]) }; k = k + 1u64 }
-    if ready(s) >= READY { return .None }
-    while k < n { if missing(s, k) { return .Some(s.order[k]) }; k = k + 1u64 }
-    k = view.0
-    while k > 0u64 { k = k - 1u64; if missing(s, k) { return .Some(s.order[k]) } }
-    .None
-}
-
-priv fn ready(s: App) -> u64 {
-    let n = 0u64
-    for c in s.covers { if !c.solid.is_none() { n = n + 1u64 } }
-    n
-}
-
-/// Lets go of the book farthest from the view when there is no room for another.
-fn make_room(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
-    if ready(s) < READY { return }
-    let view = in_view(s)
-    let worst = 0u64
-    let at: Option<u64> = .None
-    let k = 0u64
-    while k < s.order.len() {
-        let far = if k < view.0 { view.0 - k } else if k >= view.1 { k + 1u64 - view.1 } else { 0u64 }
-        if far > worst && !s.covers[s.order[k]].solid.is_none() { worst = far; at = .Some(s.order[k]) }
-        k = k + 1u64
-    }
-    if at is .Some(i) { win.release_image(s.covers[i].solid); s.covers[i].solid = ui.ImageId.none(); s.covers[i].tried = false }
-}
-
-/// Before a book opens: a very large window may have more than `READY` in view.
-fn trim(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
-    let over = ready(s)
-    let k = s.order.len()
-    while k > 0u64 && over > READY {
-        k = k - 1u64
-        let i = s.order[k]
-        if s.covers[i].solid.is_none() || i == s.open_ix { continue }
-        win.release_image(s.covers[i].solid)
-        s.covers[i].solid = ui.ImageId.none()
-        s.covers[i].tried = false
-        over = over - 1u64
-    }
-}
-
-/// Makes the image of book `i` standing on the shelf.
-fn stand(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
-    s.covers[i].tried = true
-    s.loaded = s.loaded + 1u64
-    s.covers[i].due = cover_due(s.items[i])
-    let art = load_thumb(s.items[i])
-    if art is .Some(t) { s.covers[i].w = t.w.to_f32(); s.covers[i].h = t.h.to_f32() }
-    let deep = depth_of(page_count(s.items[i]))
-    let size = front_size(s, i)
-    if solid(art ?? cloth(s.items[i].key), size.w, size.h, deep) is .Some(t) {
-        s.covers[i].solid = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
-        s.covers[i].deep = deep
-        s.covers[i].front_w = size.w
-    }
-}
-
 /// Takes up what came from the server: another list of books, and covers that were not there yet.
 /// True when something looks different now.
-fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env } {
     if s.far.changed {
         s.far.changed = false
         let on = if s.pick < s.order.len() { s.items[s.order[s.pick]].key.clone() } else { "" }
-        for c in s.covers {
-            if !c.solid.is_none() { win.release_image(c.solid) }
-            if !c.image.is_none() { win.release_image(c.image) }
-        }
+        for c in s.covers { if !c.image.is_none() { win.release_image(c.image) } }
+        for i in 0u64..s.case.loose.len() { s.case.loose[i].to = .Home }
+        resettle(mut win, mut s)
+        for i in 0u64..s.case.held.len() { s.case.held[i].book = 0u64 }
+        s.case.large = 0u64
+        s.case.over = .None
+        s.case.rested = .None
         s.items = redwell.library.with_away(s.items)
         s.covers = blank_covers(s.items.len())
         s.open_ix = 0u64
@@ -179,10 +96,10 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.s
     let any = false
     for i in 0u64..s.covers.len() {
         if !s.covers[i].due || cover_due(s.items[i]) { continue }
-        if !s.covers[i].solid.is_none() { win.release_image(s.covers[i].solid) }
-        s.covers[i].solid = ui.ImageId.none()
-        s.covers[i].tried = false
+        s.covers[i].measured = false
         s.covers[i].due = false
+        let l = s.covers[i].skin.layer.to_u64()
+        if l < s.case.held.len() && s.case.held[l].book == i + 1u64 { s.case.held[l].book = 0u64 }
         s.waiting = true
         any = true
     }
@@ -191,7 +108,7 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.s
 
 fn blank_covers(n: u64) -> Vec<Cover> {
     let out = Vec.new<Cover>()
-    for _ in 0u64..n { out.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, solid: ui.ImageId.none(), deep: 0.0, front_w: 0.0, tried: false, flat_tried: false }) }
+    for _ in 0u64..n { out.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, flat_tried: false, measured: false, version: 0u64, pages: 0.0, thick: 0.0, high: 0.0, skin: redwell.scene.Skin.none() }) }
     out
 }
 
@@ -208,9 +125,14 @@ priv fn row_cover_h(s: App, row: u64) -> f32 {
     tall
 }
 
-priv fn row_h(s: App, row: u64) -> f32 { (if s.rows[row].named { PLATE } else { 0.0 }) + ABOVE + row_cover_h(s, row) + SET_BACK + BOARD }
+/// Whole points, so that shelves meet without a seam.
+fn row_h(s: App, row: u64) -> f32 {
+    if spines(s) { return std.f32.round(redwell.scene.CELL_H * unit(s)) }
+    (if s.rows[row].named { PLATE } else { 0.0 }) + ABOVE + row_cover_h(s, row) + BOARD
+}
 
-priv fn row_top(s: App, row: u64) -> f32 {
+fn row_top(s: App, row: u64) -> f32 {
+    if spines(s) { return row_h(s, 0u64) * row.to_f32() }
     let top = 0.0f32
     let r = 0u64
     while r < row { top = top + row_h(s, r); r = r + 1u64 }
@@ -218,7 +140,7 @@ priv fn row_top(s: App, row: u64) -> f32 {
 }
 
 /// The shelf that holds place `k`.
-priv fn row_of(s: App, k: u64) -> u64 {
+fn row_of(s: App, k: u64) -> u64 {
     let r = 0u64
     while r + 1u64 < s.rows.len() && s.rows[r].end <= k { r = r + 1u64 }
     r
@@ -226,13 +148,34 @@ priv fn row_of(s: App, k: u64) -> u64 {
 
 /// Lays the shelves out again when the window, the covers or the order changed, keeping the scroll.
 fn fit_shelf(mut s: App) {
-    let cols = std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64)
-    let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s) }
+    // A compartment is about as wide as in the hand-made drawing it was fitted for.
+    let cols = if spines(s) { std.num.max(std.f32.round(s.w / 182.0).to_u64(), 1u64) } else { std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64) }
+    let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s), spines: spines(s) }
     if want == s.shelf_for { return }
-    let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged
-    let at = s.shelf.offset()
+    let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged || want.spines != s.shelf_for.spines
+    let at = if want.spines != s.shelf_for.spines { 0i64 } else { s.shelf.offset() }
     s.shelf_for = want
     s.rows.clear()
+    if want.spines { stand_rows(mut s, cols) } else { cover_rows(mut s, cols) }
+    let hs = Vec.new<f32>()
+    let total = 0.0f32
+    let r = 0u64
+    while r < s.rows.len() { hs.push(row_h(s, r)); total = total + hs[r]; r = r + 1u64 }
+    // A bookcase does not stop where the books do.
+    let last = s.order.len()
+    while (want.wood || want.spines) && total < s.h - LIBRARY_HEAD && s.items.len() > 0u64 {
+        s.rows.push(ShelfRow { first: last, end: last, named: false })
+        hs.push(row_h(s, r))
+        total = total + hs[r]
+        r = r + 1u64
+    }
+    s.shelf = build_list(hs, s.h - LIBRARY_HEAD)
+    let _ = s.shelf.scroll_to(at)
+    if moved && s.keys { show_pick(mut s) }
+}
+
+/// Shelves of covers.
+priv fn cover_rows(mut s: App, cols: u64) {
     let first = 0u64
     for x in s.sections {
         let end = first + x.items.len()
@@ -252,20 +195,28 @@ fn fit_shelf(mut s: App) {
         }
         first = end
     }
-    let hs = Vec.new<f32>()
-    let total = 0.0f32
-    let r = 0u64
-    while r < s.rows.len() { hs.push(row_h(s, r)); total = total + hs[r]; r = r + 1u64 }
-    // A bookcase does not stop where the books do.
-    while want.wood && total < s.h - LIBRARY_HEAD && s.items.len() > 0u64 {
-        s.rows.push(ShelfRow { first, end: first, named: false })
-        hs.push(row_h(s, r))
-        total = total + hs[r]
-        r = r + 1u64
+}
+
+/// Compartments of spines, for the books that are measured: the shelves fill up from the start.
+priv fn stand_rows(mut s: App, cols: u64) {
+    let slims = Vec.new<redwell.scene.Slim>()
+    let run = 0u64
+    let k = 0u64
+    while k < s.order.len() && s.covers[s.order[k]].measured {
+        let it = s.items[s.order[k]]
+        let series = !it.series.is_empty()
+        if k > 0u64 { let was = s.items[s.order[k - 1u64]]; if !(series && was.series == it.series && was.author == it.author) { run = run + 1u64 } }
+        let c = s.covers[s.order[k]]
+        slims.push(redwell.scene.Slim { thick: c.thick, high: c.high, run, series })
+        k = k + 1u64
     }
-    s.shelf = build_list(hs, s.h - LIBRARY_HEAD)
-    let _ = s.shelf.scroll_to(at)
-    if moved && s.keys { show_pick(mut s) }
+    s.case.stands = redwell.scene.stand_all(slims)
+    for t in s.case.stands {
+        let row = t.cell / cols
+        while s.rows.len() <= row { s.rows.push(ShelfRow { first: t.book, end: t.book, named: false }) }
+        s.rows[row].first = std.num.min(s.rows[row].first, t.book)
+        s.rows[row].end = std.num.max(s.rows[row].end, t.book + 1u64)
+    }
 }
 
 /// Scrolls the shelf to the book the keyboard is on.
@@ -286,6 +237,14 @@ fn step_shelf(s: App, dx: i64, dy: i64) -> u64 {
     let to = step(row, dy, last + 1u64)
     // Up from the first shelf goes to its first book, and down from the last to its last.
     if to == row { return if dy < 0i64 { s.rows[row].first } else { s.rows[row].end - 1u64 } }
+    if spines(s) {
+        // The one that stands nearest above or below.
+        let x = spine_x(s, s.pick)
+        let best = s.rows[to].first
+        let far = 1.0e9f32
+        for k in s.rows[to].first..s.rows[to].end { let d = std.f32.abs(spine_x(s, k) - x); if d < far { far = d; best = k } }
+        return best
+    }
     std.num.min(s.rows[to].first + s.pick - s.rows[row].first, s.rows[to].end - 1u64)
 }
 
@@ -295,142 +254,28 @@ priv fn col_gap(s: App) -> f32 {
     if cols > 1u64 { std.f32.floor((s.w - SIDE * 2.0 - (card(s) + ROOM) * cols.to_f32()) / (cols - 1u64).to_f32()) } else { 0.0 }
 }
 
-/// Where book `i`'s cover is drawn in the window.
+/// Where the cover in column `col` begins.
+fn column_x(s: App, col: u64) -> f32 { SIDE + col.to_f32() * (card(s) + ROOM + col_gap(s)) + 8.0 }
+
+/// The middle of the spine at place `k`, across the window.
+priv fn spine_x(s: App, k: u64) -> f32 {
+    let i = s.order[k]
+    let at = spot_of(s, i)
+    let o = home_of(s, i).outline(book_size(s, i))
+    zero_of(s, at.0, at.1).0 + (o.0 + o.1) * 0.5 * unit(s)
+}
+
+/// Where a book opens from: the one in hand, or its cover's place on the shelf.
 fn shelf_rect(s: App, i: u64) -> ui.Rect {
-    let c = s.covers[i]
-    if c.w <= 0.0 || s.rows.len() == 0u64 { return ui.Rect.new(s.w * 0.5 - 48.0, s.h * 0.5 - 72.0, 96.0, 144.0) }
-    let k = place_of(s, i)
-    let row = row_of(s, k)
-    let base = LIBRARY_HEAD + row_top(s, row) + row_h(s, row) - BOARD - SET_BACK - ui.engine.points(s.shelf.offset())
-    let size = front_size(s, i)
-    let left = SIDE + (k - s.rows[row].first).to_f32() * (card(s) + ROOM + col_gap(s)) + 8.0
-    let k = if s.keys && k == s.pick { FORWARD } else { 1.0f32 }
-    ui.Rect.new(left - size.w * (k - 1.0) * 0.5, base - size.h * k, size.w * k, size.h * k)
-}
-
-const GRAIN_W: u64 = 1600u64
-const WALL_H: u64 = 280u64
-
-/// A repeatable number from 0 to 1 for a point of the grid.
-fn speck(x: i64, y: i64, seed: u32) -> f32 {
-    let h = (x.to_u64() & 4294967295u64) * 374761393u64 + (y.to_u64() & 4294967295u64) * 668265263u64 + seed.to_u64() * 2246822519u64
-    h = h & 4294967295u64
-    h = ((h ^ (h >> 13u32)) * 1274126177u64) & 4294967295u64
-    ((h ^ (h >> 16u32)) & 65535u64).to_f32() / 65535.0
-}
-
-/// Smooth noise from 0 to 1.
-priv fn noise(x: f32, y: f32, seed: u32) -> f32 {
-    let fx = std.f32.floor(x)
-    let fy = std.f32.floor(y)
-    let ix = fx.to_i64()
-    let iy = fy.to_i64()
-    let u = x - fx
-    let v = y - fy
-    let su = u * u * (3.0 - 2.0 * u)
-    let sv = v * v * (3.0 - 2.0 * v)
-    let a = speck(ix, iy, seed)
-    let b = speck(ix + 1i64, iy, seed)
-    let c = speck(ix, iy + 1i64, seed)
-    let d = speck(ix + 1i64, iy + 1i64, seed)
-    (a + (b - a) * su) * (1.0 - sv) + (c + (d - c) * su) * sv
-}
-
-/// The parts of the case, each with its own light. See also lamps.blood.
-@derive(Copy, Eq)
-priv enum Wood { Wall, Ledge, Front }
-
-/// Wood with the light on it, as a stain over any color: brown pixels, mostly clear.
-/// It is a plank cut from a log: the rings of the tree meet the cut at a changing depth, which
-/// draws the long arches. `fine` pixels to a point from top to bottom.
-priv fn grain(w: u64, h: u64, seed: u32, part: Wood, fine: f32) -> Vec<u8> {
-    let out = Vec.filled<u8>(w * h * 4u64, 0u8)
-    // Where the middle of the log runs behind the plank, in points from its top.
-    let pith = h.to_f32() / fine * (0.25 + 0.5 * speck(1i64, 1i64, seed))
-    let y = 0u64
-    while y < h {
-        let fy = (y.to_f32() + 0.5) / fine
-        let down = (y.to_f32() + 0.5) / h.to_f32()
-        let up = 1.0 - down
-        let light = match part {
-            // Corners are dim. The spots do the rest.
-            .Wall => 0.35 * std.f32.exp(0.0 - down * 26.0) + 0.22 * std.f32.exp(0.0 - up * 22.0)
-            // Dark where it meets the wall, lit by the spots toward the front.
-            .Ledge => 0.55 * up * up - 0.24 * down
-            // A rounded front edge, then a front that turns away from the light.
-            .Front => (if fy < 1.0 { -0.3 } else { -0.12 * std.f32.exp(1.0 - fy) }) + 0.08 + 0.1 * down + 0.3 * std.f32.exp((fy - h.to_f32() / fine) * 0.9)
-        }
-        let x = 0u64
-        while x < w {
-            let fx = x.to_f32()
-            // Nothing in a tree is straight.
-            let wy = fy + (noise(fx * 0.0045, fy * 0.022, seed) - 0.5) * 13.0 + (noise(fx * 0.021, fy * 0.09, seed + 1u32) - 0.5) * 2.2
-            let deep = 5.0 + 62.0 * noise(fx * 0.0024, 0.5, seed + 2u32)
-            let v = (wy - pith) * 1.25
-            let r = std.f32.sqrt(v * v + deep * deep)
-            // Wide rings in good years, narrow ones in bad.
-            let rings = r / 6.4 + 2.6 * noise(r * 0.045, 0.5, seed + 3u32)
-            let year = std.f32.floor(rings)
-            let f = rings - year
-            // Pale in spring, darker toward autumn, then a sudden stop.
-            let late = if f < 0.86 { f / 0.86 } else { 1.0 - (f - 0.86) / 0.14 }
-            let line = late * late * late * (0.35 + 0.65 * speck(year.to_i64(), 2i64, seed))
-            // Pores: short dark scratches, most of them in the spring wood.
-            let pore = noise(fx * 0.085, fy * 2.1, seed + 4u32) * 0.75 + noise(fx * 0.21, fy * 2.6, seed + 5u32) * 0.25
-            let hole = std.num.max<f32>(pore - 0.6 - 0.06 * f, 0.0) * 1.15
-            let fibre = noise(fx * 0.016, fy * 1.3, seed + 6u32) - 0.5
-            let tone = noise(fx * 0.0021, wy * 0.013, seed + 7u32) - 0.5
-            // Fibres lie a little up or down along the board, so it shimmers across the grain.
-            let silk = noise(fx * 0.019 + fy * 0.006, fy * 0.012, seed + 8u32) - 0.5
-            // The wall stays quiet behind the books.
-            if part is .Wall { hole = hole * 0.55 }
-            let shade = std.num.max<f32>(0.29 * line + 0.85 * hole + 0.09 * fibre + 0.17 * tone + 0.08 * silk + 0.04, 0.0)
-            shade = shade + light + (speck(x.to_i64(), y.to_i64(), seed + 9u32) - 0.5) * 0.012
-            let i = (y * w + x) * 4u64
-            if part is .Wall { shade = std.num.max<f32>(shade, 0.0) }
-            // Only the polished edge and the top of the board are lighter than the wood itself.
-            if shade < 0.0 {
-                // Light on the top of the board has no color of its own; the polish does.
-                let polish = part is .Front
-                out[i] = 255u8; out[i + 1u64] = if polish { 208u8 } else { 244u8 }; out[i + 2u64] = if polish { 150u8 } else { 236u8 }
-                shade = (0.0 - shade) * 0.6
-            } else {
-                // Shadow is black; the wood's own dark is brown.
-                let own = clamp01(1.0 - light * 2.5)
-                out[i] = (34.0 * own).to_u8(); out[i + 1u64] = (14.0 * own).to_u8(); out[i + 2u64] = (5.0 * own).to_u8()
-            }
-            out[i + 3u64] = (std.num.min<f32>(shade, 0.92) * 255.0).to_u8()
-            x = x + 1u64
-        }
-        y = y + 1u64
-    }
-    out
-}
-
-/// The shade a side of the case throws on what is beside it, fading over `SHADE_W` points.
-const SHADE_W: f32 = 72.0
-priv fn side_shade(right: bool) -> Vec<u8> {
-    let out = Vec.filled<u8>(256u64 * 4u64, 0u8)
-    let i = 0u64
-    while i < 256u64 {
-        let far = i.to_f32() / 255.0
-        if right { far = 1.0 - far }
-        out[i * 4u64 + 3u64] = ((1.0 - far) * (1.0 - far) * (1.0 - far) * 0.3 * 255.0).to_u8()
-        i = i + 1u64
-    }
-    out
-}
-
-fn load_wood(mut win: ui.Window, mut s: App) needs { ui.WindowHost } {
-    for seed in [11u32, 47u32, 83u32] {
-        s.wood.push(Grain {
-            wall: win.upload_image(grain(GRAIN_W, WALL_H, seed, .Wall, 1.0), GRAIN_W, WALL_H)
-            ledge: win.upload_image(grain(GRAIN_W, LEDGE.to_u64() * 2u64, seed + 50u32, .Ledge, 2.0), GRAIN_W, LEDGE.to_u64() * 2u64)
-            board: win.upload_image(grain(GRAIN_W, BOARD.to_u64() * 2u64, seed + 100u32, .Front, 2.0), GRAIN_W, BOARD.to_u64() * 2u64)
-        })
-    }
-    s.shades.clear()
-    for right in [false, true] { s.shades.push(win.upload_image(side_shade(right), 256u64, 1u64)) }
+    if in_hand(s) is .Some(h) { if s.case.loose[h].item == i && hand_rect(s) is .Some(r) { return r } }
+    if !s.covers[i].measured || s.rows.len() == 0u64 { return ui.Rect.new(s.w * 0.5 - 48.0, s.h * 0.5 - 72.0, 96.0, 144.0) }
+    let at = spot_of(s, i)
+    let zero = zero_of(s, at.0, at.1)
+    let size = book_size(s, i)
+    let k = unit(s)
+    let o = home_of(s, i).outline(size)
+    let w = size.wide * k
+    ui.Rect.new(zero.0 + (o.0 + o.1) * 0.5 * k - w * 0.5, zero.1 - o.3 * k, w, size.high * k)
 }
 
 /// Colors of the bookcase. Titles are written on the board, in whatever is readable there.
@@ -444,16 +289,14 @@ priv fn case_colors(s: App) -> Case {
     Case { wall: s.theme.wall, board, ink, soft: redwell.theme.mix(ink, board, 12u32), name: s.theme.wall_foreground }
 }
 
-/// The wood before its grain, which darkens it again.
-priv fn bare(c: u32) -> u32 { redwell.theme.mix(c, redwell.theme.as_bright(c, 212u32), if redwell.theme.luma(c) > 118u32 { 30u32 } else { 19u32 }) }
+/// About the color of the lit wood, until its picture is there.
+priv fn bare(s: App, c: u32) -> u32 { if wooden(s) { redwell.theme.mix(c, 0u32, 38u32) } else { c } }
 
 /// The top board of the case: the books scroll away under it.
 priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
     let ink = rgb(c.ink)
-    v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: LIBRARY_HEAD }, style: v.style(ui.Style { bg: .Some(rgb(if wooden(s) { bare(c.board) } else { c.board })), clip_children: true }) }) { mut v =>
-        if wooden(s) {
-            if s.wood.len() > 0u64 { v.row("grain", ui.Box { w: .Fill, h: .Fill }) { mut v => v.image("g", ui.Size { w: std.num.max<f32>(s.w, GRAIN_W.to_f32()), h: LIBRARY_HEAD }, s.wood[s.wood.len() - 1u64].board) } }
-        }
+    v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: LIBRARY_HEAD }, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.board))), clip_children: true }) }) { mut v =>
+        if wooden(s) && piece_image(s, TOP_ROW, 0u64) is .Some(id) { v.image("wood", ui.Size { w: s.w, h: LIBRARY_HEAD }, id) }
         v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + 8.0, right: SIDE - 2.0, bottom: if wooden(s) { 2.0 } else { 0.0 } } }) { mut v =>
             let far = s.far.line(s.items)
             let count = if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }
@@ -473,135 +316,147 @@ priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
                     button_in(ink, mut v, f.key(), if none { "Not grouped" } else { "${f.label()} ${now.lower()}" }, T_TEXT, .Cycle(f))
                 }
             }
+            draw_views(s, mut v, c)
             button_in(ink, mut v, "keys", "?", T_LEAD, .Help)
             button_in(ink, mut v, "tune", "Aa", T_LEAD, .Settings)
         }
     }
 }
 
-/// Book `i` at the bottom of its room, which is `room_h` high and starts at `at_x` in the window.
-/// The `chosen` one is pulled forward, into the light.
-priv fn draw_solid(s: App, mut v: ui.View<Msg>, i: u64, room_h: f32, at_x: f32, chosen: bool) {
-    let c = s.covers[i]
-    let size = front_size(s, i)
-    // Drawn for the usual width; a narrow window shows it smaller.
-    let k = if c.front_w > 0.0 { size.w / c.front_w } else { 1.0 }
-    // In line with the title below it.
-    let left = 8.0f32
-    let top = room_h - SET_BACK - size.h
-    let out = v.style(ui.Style { scale: if chosen { FORWARD } else { 1.0 }, anchor_x: (left + size.w * 0.5) / (card(s) + ROOM), anchor_y: 1.0 })
-    v.stack("art", ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: room_h }, style: out }) { mut v =>
-        if c.solid.is_none() { return }
-        let above = (TOP + c.deep * RISE) * k
-        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left - LEFT * k, top: top - above } }) { mut v =>
-            v.image("img", ui.Size { w: (LEFT + c.front_w + c.deep + RIGHT) * k, h: above + size.h + BELOW * k }, c.solid)
-        }
-        draw_dim(s, mut v, at_x + left + size.w * 0.5, left, top, size, c, k, chosen)
-        if c.w <= 0.0 {
-            let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe9d9b0u32, 1.0)), font: ui.Font.aligned(T_LEAD, FACE_BOOK_BOLD, .Center) })
-            v.col("title", ui.Box { w: .Fixed { pt: left + size.w }, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: left + 16.0, right: 10.0, top } }) { mut v => v.text("t", s.items[i].title, st) }
+/// Covers or spines: both named, the one shown on a plate.
+priv fn draw_views(s: App, mut v: ui.View<Msg>, c: Case) {
+    let well = v.style(ui.Style { bg: .Some(rgb(c.ink).with_alpha(0.12)), radius: 6.0, pad: ui.Insets.xy(2.0, 2.0) })
+    v.row("views", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well }) { mut v =>
+        let k = 0u64
+        for name in redwell.settings.Field.View.names() {
+            let on = s.settings.pick(.View) == k
+            let st = v.style(ui.Style {
+                radius: 4.0, bg: .Some(if on { rgb(c.ink) } else { ui.Color.clear() }), hover_bg: .Some(rgb(c.ink).with_alpha(if on { 1.0 } else { 0.14 }))
+                color: .Some(if on { rgb(redwell.theme.on(c.ink)) } else { rgb(c.ink) }), font: ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center), pad: ui.Insets.xy(8.0, 2.0)
+            })
+            v.button_styled(name, name, st, .Choose { field: .View, ix: k })
+            k = k + 1u64
         }
     }
 }
 
-priv fn draw_shelf(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
+/// The pictures of one shelf, and over them those of places that books were taken from.
+priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
+    let each = s.w / s.shelf_for.cols.to_f32()
+    v.row("pieces", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for p in 0u64..parts_of(s) {
+            let w = if spines(s) { std.num.min(TOGETHER, s.shelf_for.cols - p * TOGETHER).to_f32() * each } else { s.w }
+            v.col_ix(p, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
+                if piece_image(s, row, p) is .Some(id) { v.image("p", ui.Size { w, h: high }, id) }
+            }
+        }
+    }
+    for g in s.case.pieces {
+        if !g.gap || g.row != row || g.image.is_none() { continue }
+        let x = if spines(s) { g.part.to_f32() * each } else { std.num.max<f32>(std.f32.floor(column_x(s, g.part) - 70.0), 0.0) }
+        let w = if spines(s) { each } else { std.num.min<f32>(s.w - x, card(s) + 150.0) }
+        v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image("g", ui.Size { w, h: high }, g.image) }
+    }
+}
+
+/// What can be clicked on a shelf of spines: strips that never overlap, whatever the shapes in them.
+priv fn draw_spines(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
+    let k = unit(s)
+    let each = s.w / s.shelf_for.cols.to_f32()
+    v.row("spines", ui.Box { w: .Fill, h: .Fill }) { mut v => for col in 0u64..s.shelf_for.cols {
+        v.stack_ix(col, ui.Box { w: .Fixed { pt: each }, h: .Fill }) { mut v =>
+            let cell = row * s.shelf_for.cols + col
+            let edge = 0.0f32
+            for t in s.case.stands {
+                if t.cell != cell || t.book >= s.order.len() { continue }
+                let i = s.order[t.book]
+                let o = home_of(s, i).outline(book_size(s, i))
+                let zero = redwell.scene.FRAME
+                let at = if t.flat { ui.Rect.new((o.0 + zero) * k, high - (o.3 + zero) * k, (o.1 - o.0) * k, book_size(s, i).thick * k) } else { ui.Rect.new(std.num.max<f32>((o.0 + zero) * k, edge), high - (o.3 + zero) * k, 0.0, (o.3 - o.2) * k) }
+                if !t.flat { at.w = std.num.max<f32>((o.1 + zero) * k - at.x, 1.0); edge = at.x + at.w }
+                v.row_ix(t.book, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: std.num.max<f32>(at.y, 0.0) } }) { mut v =>
+                    v.col("hit", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h } }) { mut v => v.space() }
+                    v.on_click(.TakeUp(i))
+                    v.describe_click_label("Take ${s.items[i].title} from the shelf")
+                }
+            }
+        }
+    } }
+}
+
+/// Titles of groups on the wall, and of books on the board.
+priv fn draw_names(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
     let r = s.rows[row]
-    let tall = row_cover_h(s, row)
-    let high = row_h(s, row)
-    let wood = wooden(s)
+    let each = card(s) + ROOM + col_gap(s)
     let ink = v.style(ui.Style { color: .Some(rgb(c.ink)), font: ui.Font.sized(T_TEXT, FACE_UI_MEDIUM) })
     let by = v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_SMALL, FACE_UI) })
-    v.stack_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
-        if wood {
-            let g = s.wood.len() > 0u64
-            v.stack("case", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                let back = high - BOARD - LEDGE
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, s.w, back), fill: rgb(bare(c.wall)) })
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, back, s.w, LEDGE + BOARD), fill: rgb(bare(c.board)) })
-                if g {
-                    let own = s.wood[row % s.wood.len()]
-                    v.col("grain", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        // At its own width, so the grain runs the same in any window.
-                        let wide = std.num.max<f32>(s.w, GRAIN_W.to_f32())
-                        v.image("wall", ui.Size { w: wide, h: back }, own.wall)
-                        v.image("ledge", ui.Size { w: wide, h: LEDGE }, own.ledge)
-                        v.image("board", ui.Size { w: wide, h: BOARD }, own.board)
-                    }
-                    draw_light(s, mut v, back)
-                    v.row("sides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        v.image("l", ui.Size { w: SHADE_W, h: high - BOARD }, s.shades[0])
+    let k0 = 0u64
+    let g = 0u64
+    for x in s.sections {
+        let from = k0
+        k0 = k0 + x.items.len()
+        g = g + 1u64
+        if x.title.is_empty() || from < r.first || from >= r.end { continue }
+        let room = (std.num.min(k0, r.end) - from).to_f32() * each - col_gap(s) - ROOM
+        v.row_ix(g + 1000u64, ui.Box { w: .Fill, h: .Hug, align: .End, gap: 7.0, pad: ui.Insets { left: SIDE + 8.0 + (from - r.first).to_f32() * each, top: 16.0 } }) { mut v =>
+            let font = ui.Font.sized(T_LEAD, FACE_BOOK_BOLD)
+            let many = x.items.len()
+            v.text("t", fit_text(mut v, x.title, font, if many > 1u64 { room - 24.0 } else { room }), v.style(ui.Style { color: .Some(rgb(c.name)), font }))
+            if many > 1u64 { v.text("n", "${many}", v.style(ui.Style { color: .Some(rgb(c.name).with_alpha(0.85)), font: ui.Font.sized(T_SMALL, FACE_UI) })) }
+        }
+    }
+    v.row("books", ui.Box { w: .Fill, h: .Fill, gap: col_gap(s), align: .End, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        let k = r.first
+        while k < r.end {
+            let i = s.order[k]
+            let it = s.items[i]
+            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 }, justify: .End }) { mut v =>
+                v.col("label", ui.Box { w: .Fill, h: .Fixed { pt: BOARD }, gap: 1.0, pad: ui.Insets { left: 8.0, right: ROOM - 8.0, top: 8.0 } }) { mut v =>
+                    v.text("t", fit_text(mut v, it.title, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), card(s)), ink)
+                    v.row("by", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("a", fit_text(mut v, it.author, ui.Font.sized(T_SMALL, FACE_UI), card(s) - 18.0), by)
                         v.space()
-                        v.image("r", ui.Size { w: SHADE_W, h: high - BOARD }, s.shades[1])
+                        if !it.audio.is_empty() { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
                     }
                 }
             }
-        }
-        let each = card(s) + ROOM + col_gap(s)
-        // Shadows first, so none falls on the book beside it.
-        v.stack("shadows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let k = r.first
-            while k < r.end {
-                let i = s.order[k]
-                let size = front_size(s, i)
-                if !s.covers[i].solid.is_none() {
-                    draw_cast(s, mut v, k, ui.Rect.new(SIDE + (k - r.first).to_f32() * each + 8.0, high - BOARD - SET_BACK - size.h, size.w, size.h), s.covers[i].deep, wood)
-                }
-                k = k + 1u64
-            }
-        }
-        let k0 = 0u64
-        let g = 0u64
-        for x in s.sections {
-            let from = k0
-            k0 = k0 + x.items.len()
-            g = g + 1u64
-            if x.title.is_empty() || from < r.first || from >= r.end { continue }
-            let room = (std.num.min(k0, r.end) - from).to_f32() * each - col_gap(s) - ROOM
-            v.row_ix(g + 1000u64, ui.Box { w: .Fill, h: .Hug, align: .End, gap: 7.0, pad: ui.Insets { left: SIDE + 8.0 + (from - r.first).to_f32() * each, top: 14.0 } }) { mut v =>
-                let font = ui.Font.sized(T_LEAD, FACE_BOOK_BOLD)
-                let many = x.items.len()
-                v.text("t", fit_text(mut v, x.title, font, if many > 1u64 { room - 24.0 } else { room }), v.style(ui.Style { color: .Some(rgb(c.name)), font }))
-                if many > 1u64 { v.text("n", "${many}", v.style(ui.Style { color: .Some(rgb(c.name).with_alpha(0.85)), font: ui.Font.sized(T_SMALL, FACE_UI) })) }
-            }
-        }
-        v.row("books", ui.Box { w: .Fill, h: .Fill, gap: col_gap(s), align: .End, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
-            let k = r.first
-            while k < r.end {
-                let i = s.order[k]
-                let it = s.items[i]
-                v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: tall + SET_BACK + BOARD + 12.0 }, justify: .End }) { mut v =>
-                    draw_solid(s, mut v, i, tall + SET_BACK + 12.0, SIDE + (k - r.first).to_f32() * each, s.keys && k == s.pick)
-                    v.col("label", ui.Box { w: .Fill, h: .Fixed { pt: BOARD }, gap: 1.0, pad: ui.Insets { left: 8.0, right: ROOM - 8.0, top: 8.0 } }) { mut v =>
-                        v.text("t", fit_text(mut v, it.title, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), card(s)), ink)
-                        v.row("by", ui.Box { w: .Fill, align: .Center }) { mut v =>
-                            v.text("a", fit_text(mut v, it.author, ui.Font.sized(T_SMALL, FACE_UI), card(s) - 18.0), by)
-                            v.space()
-                            if !it.audio.is_empty() { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
-                        }
-                    }
-                }
-                v.on_click(.Open(i))
-                v.describe_click_label("Open ${it.title}")
-                k = k + 1u64
-            }
+            v.on_click(.TakeUp(i))
+            v.describe_click_label("Take ${it.title} from the shelf")
+            k = k + 1u64
         }
     }
 }
 
 fn draw_library(s: App, mut v: ui.View<Msg>) {
     let c = case_colors(s)
-    v.col("lib", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.stack("lib", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("case", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: LIBRARY_HEAD } }) { mut v =>
+            if s.items.len() == 0u64 {
+                let sub = muted(s, mut v, T_TEXT, .Left)
+                v.col("none", ui.Box { pad: ui.Insets.xy(SIDE + 8.0, 16.0) }) { mut v => v.text("t", "No books yet. Start Red Well with your book folders, for example: redwell ~/Audiobooks ~/Books. To read from a server instead, run redwell pair there.", sub) }
+                return
+            }
+            let rows = s.shelf.shown()
+            let back = v.style(ui.Style { bg: .Some(rgb(bare(s, c.wall))) })
+            v.list("shelf", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max<f32>(s.h - LIBRARY_HEAD, 1.0) }, style: back }, rows) { mut v =>
+                for row in rows.first..rows.end {
+                    if row >= s.rows.len() { continue }
+                    let high = row_h(s, row)
+                    v.stack_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
+                        draw_pieces(s, mut v, row, high)
+                        if spines(s) { draw_spines(s, mut v, row, high) } else { draw_names(s, mut v, row, c) }
+                    }
+                }
+            }
+            v.on_input({ move e => match e.kind {
+                .Wheel { dx: _, dy, precise: _ } => .Send(Msg.Wheel { list: .Shelf, dy })
+                .Move => .Send(Msg.Point { x: e.x, y: e.y + LIBRARY_HEAD })
+                .Leave => .Send(Msg.PointAway)
+                _ => .Pass
+            } })
+        }
+        draw_hand(s, mut v, false)
         draw_head(s, mut v, c)
-        if s.items.len() == 0u64 {
-            let sub = muted(s, mut v, T_TEXT, .Left)
-            v.col("none", ui.Box { pad: ui.Insets.xy(SIDE + 8.0, 16.0) }) { mut v => v.text("t", "No books yet. Start Red Well with your book folders, for example: redwell ~/Audiobooks ~/Books. To read from a server instead, run redwell pair there.", sub) }
-            return
-        }
-        let rows = s.shelf.shown()
-        let back = v.style(ui.Style { bg: .Some(rgb(c.wall)) })
-        v.list("shelf", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max<f32>(s.h - LIBRARY_HEAD, 1.0) }, style: back }, rows) { mut v =>
-            for row in rows.first..rows.end { if row < s.rows.len() { draw_shelf(s, mut v, row, c) } }
-        }
-        on_wheel(mut v, .Shelf)
+        draw_in_hand(s, mut v)
     }
 }

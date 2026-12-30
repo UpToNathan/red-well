@@ -1,0 +1,541 @@
+/// The back of a book, worked out from its cover and its names alone: colors, lettering, size.
+namespace redwell.scene
+
+/// Dots of the stamp to a unit, and the size of the picture it is kept in: room for the largest spine.
+const STAMP: f32 = 7.0
+const STAMP_W: u64 = 272u64
+const STAMP_H: u64 = 968u64
+
+/// What is known about a book. `letters` is its length and `ratio` its cover's height over width.
+pub struct Facts { pub title: str, pub author: str, pub series: str, pub part: u32, pub letters: f32 }
+
+/// The faces to stamp with. `other` is for letters the first two do not have; any may be empty.
+pub struct Type { pub serif: Vec<u8>, pub sans: Vec<u8>, pub other: Vec<u8>, pub other_index: u32 }
+
+@derive(Copy)
+priv struct Rgb { r: f32, g: f32, b: f32 }
+
+priv fn luma(c: Rgb) -> f32 { let l = to_light(c.r, c.g, c.b); 0.2126 * l.x + 0.7152 * l.y + 0.0722 * l.z }
+priv fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let x = luma(a)
+    let y = luma(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+priv fn toward(a: Rgb, b: Rgb, t: f32) -> Rgb { Rgb { r: mix(a.r, b.r, t), g: mix(a.g, b.g, t), b: mix(a.b, b.b, t) } }
+priv fn vivid(c: Rgb) -> f32 { std.f32.max(c.r, std.f32.max(c.g, c.b)) - std.f32.min(c.r, std.f32.min(c.g, c.b)) }
+
+priv const PALE: Rgb = Rgb { r: 255.0, g: 248.0, b: 234.0 }
+priv const DARK: Rgb = Rgb { r: 16.0, g: 13.0, b: 11.0 }
+
+/// Average color of a part of the picture.
+priv fn average(p: Picture, x0: u64, x1: u64, y0: u64, y1: u64) -> Rgb {
+    let c = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+    let n = 0.0f32
+    let y = y0
+    while y < std.num.max(y1, y0 + 1u64) && y < p.h {
+        let x = x0
+        while x < std.num.max(x1, x0 + 1u64) && x < p.w {
+            let i = (y * p.w + x) * 4u64
+            c = Rgb { r: c.r + p.rgba[i].to_f32(), g: c.g + p.rgba[i + 1u64].to_f32(), b: c.b + p.rgba[i + 2u64].to_f32() }
+            n = n + 1.0
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let k = 1.0 / std.f32.max(n, 1.0)
+    Rgb { r: c.r * k, g: c.g * k, b: c.b * k }
+}
+
+/// Colors that are about the same, counted together.
+@derive(Copy)
+priv struct Bin { n: f32, c: Rgb }
+
+priv fn colors_of(px: [Rgb]) -> Vec<Bin> {
+    let sums = Vec.filled<Bin>(343u64, Bin { n: 0.0, c: Rgb { r: 0.0, g: 0.0, b: 0.0 } })
+    for c in px {
+        let i = std.num.min((c.r / 40.0).to_u64(), 6u64) * 49u64 + std.num.min((c.g / 40.0).to_u64(), 6u64) * 7u64 + std.num.min((c.b / 40.0).to_u64(), 6u64)
+        let b = sums[i]
+        sums[i] = Bin { n: b.n + 1.0, c: Rgb { r: b.c.r + c.r, g: b.c.g + c.g, b: b.c.b + c.b } }
+    }
+    let out = Vec.new<Bin>()
+    for b in sums { if b.n > 0.0 { out.push(Bin { n: b.n, c: Rgb { r: b.c.r / b.n, g: b.c.g / b.n, b: b.c.b / b.n } }) } }
+    out
+}
+
+priv fn worst(c: Rgb, on: [Rgb]) -> f32 {
+    let w = 100.0f32
+    let i = 12u64
+    while i < on.len() { w = std.f32.min(w, contrast(c, on[i])); i = i + 12u64 }
+    w
+}
+
+/// The nearest color to `c` that can be read all the way down the spine: brighter in its own hue
+/// first, then paler; or darker.
+priv fn readable(c: Rgb, on: [Rgb]) -> Rgb {
+    let want = 4.4f32
+    if worst(c, on) >= want { return c }
+    let top = std.f32.max(std.f32.max(c.r, std.f32.max(c.g, c.b)), 1.0)
+    let full = Rgb { r: c.r * 255.0 / top, g: c.g * 255.0 / top, b: c.b * 255.0 / top }
+    let i = 1u32
+    while i <= 18u32 {
+        let up = if i <= 8u32 { toward(c, full, i.to_f32() / 8.0) } else { toward(full, PALE, (i - 8u32).to_f32() / 10.0) }
+        if worst(up, on) >= want { return up }
+        let down = toward(c, DARK, i.to_f32() / 18.0)
+        if worst(down, on) >= want { return down }
+        i = i + 1u32
+    }
+    if worst(PALE, on) > worst(DARK, on) { PALE } else { DARK }
+}
+
+/// The last word of a name.
+priv fn last_name(author: str) -> str {
+    let out = ""
+    for w in author.split(" ") { if !w.is_empty() { out = w.clone() } }
+    out
+}
+
+/// A steady number for a text.
+pub fn number_of(t: str) -> u32 {
+    let n = 7u32
+    let i = 0u64
+    while i < t.len() { n = (n * 31u32 + t.byte(i).to_u32()) % 65521u32; i = i + 1u64 }
+    n
+}
+
+pub fn thickness(letters: f32) -> f32 { clamp(12.5 + letters / 115000.0, 11.0, 38.0) }
+/// Books of a series are equally high.
+pub fn height(f: Facts, ratio: f32) -> f32 {
+    std.f32.floor(clamp(ratio * 82.0, 104.0, 133.0) + (number_of(if f.series.is_empty() { f.title } else { f.series }) % 9u32).to_f32() - 4.0)
+}
+
+/// The title without what follows a colon, a dash or a bracket.
+priv fn short(t: str) -> str {
+    let cut = t.len()
+    for mark in [":", " - ", " – ", " — ", " ("] { let i = t.find(mark) ?? 0u64; if i > 0u64 { cut = std.num.min(cut, i) } }
+    t[0..cut].trim().clone()
+}
+
+/// The two halves of a title that are nearest in length.
+priv fn halves(t: str) -> Option<(str, str)> {
+    let best = t.len()
+    let at: Option<u64> = .None
+    let i = 1u64
+    while i + 1u64 < t.len() {
+        if t.byte(i) == 32u8 {
+            let rest = t.len() - i
+            let gap = if rest > i { rest - i } else { i - rest }
+            if gap < best { best = gap; at = .Some(i) }
+        }
+        i = i + 1u64
+    }
+    let .Some(k) = at else { return .None }
+    .Some((t[0..k].clone(), t[k + 1u64..t.len()].clone()))
+}
+
+/// Works out the look of a book. `ratio` is the cover's height over its width.
+pub fn Look.of(f: Facts, move cover: Picture, ratio: f32, faces: Type) -> Look {
+    let thick = thickness(f.letters)
+    let high = height(f, ratio)
+    let px = Vec.new<Rgb>()
+    let y = 0u64
+    while y < 60u64 {
+        let x = 0u64
+        while x < 40u64 { px.push(average(cover, x * cover.w / 40u64, (x + 1u64) * cover.w / 40u64, y * cover.h / 60u64, (y + 1u64) * cover.h / 60u64)); x = x + 1u64 }
+        y = y + 1u64
+    }
+    // The cloth is the commonest color beside the spine.
+    let edge = Vec.new<Rgb>()
+    y = 0u64
+    while y < 60u64 { for x in 0u64..7u64 { edge.push(px[y * 40u64 + x]) }; y = y + 1u64 }
+    let cloth = Bin { n: 0.0, c: DARK }
+    for b in colors_of(edge) { if b.n > cloth.n { cloth = b } }
+    // The cover's picture runs on around the back, out of focus.
+    let strip = Vec.new<Rgb>()
+    y = 0u64
+    while y < 140u64 { strip.push(average(cover, 0u64, std.num.max(cover.w * 12u64 / 100u64, 1u64), y * cover.h / 140u64, (y + 1u64) * cover.h / 140u64)); y = y + 1u64 }
+    let ground = Vec.new<Rgb>()
+    y = 0u64
+    while y < 140u64 {
+        let c = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+        let sum = 0.0f32
+        for k in (if y > 18u64 { y - 18u64 } else { 0u64 })..std.num.min(y + 19u64, 140u64) {
+            let far = (k.to_f32() - y.to_f32()) / 7.0
+            let w = std.f32.exp(far * far * -0.5)
+            c = Rgb { r: c.r + strip[k].r * w, g: c.g + strip[k].g * w, b: c.b + strip[k].b * w }
+            sum = sum + w
+        }
+        ground.push(toward(cloth.c, Rgb { r: c.r / sum, g: c.g / sum, b: c.b / sum }, 0.5))
+        y = y + 1u64
+    }
+    // Where it runs from pale to dark, it is evened out until one ink reads on all of it.
+    let tries = 0u32
+    while tries < 12u32 && std.f32.max(worst(PALE, ground), worst(DARK, ground)) < 5.0 {
+        for i in 0u64..140u64 { ground[i] = toward(ground[i], cloth.c, 0.2) }
+        tries = tries + 1u32
+    }
+    // The ink: a strong color of the cover that is seen often enough.
+    let ink = if luma(cloth.c) < 0.3 { Rgb { r: 244.0, g: 238.0, b: 226.0 } } else { Rgb { r: 30.0, g: 26.0, b: 22.0 } }
+    let best = 0.0f32
+    for b in colors_of(px) {
+        if b.n < 8.0 || contrast(b.c, cloth.c) < 2.6 { continue }
+        let k = (vivid(b.c) + 6.0) * std.f32.pow(std.f32.min(b.n, 120.0), 0.35)
+        if k > best { best = k; ink = b.c }
+    }
+    ink = readable(ink, ground)
+    let w = (thick * STAMP).to_u64()
+    let h = (high * STAMP).to_u64()
+    let s = Sheet { w: h, h: w, sum: Vec.filled<f32>(w * h + 2u64, 0.0), px: 0.0, py: 0.0, sx: 0.0, sy: 0.0, k: 1.0, ox: 0.0, oy: 0.0, turned: false }
+    let bars = Vec.new<(f32, f32)>()
+    let top = 9.0f32
+    let foot = 9.0f32
+    let style = number_of(if f.series.is_empty() { f.author } else { f.series }) % 4u32
+    if luma(cloth.c) > 0.75 && vivid(ink) > 70.0 && f.series.is_empty() {
+        // A pale jacket has a band of its strong color at head and foot.
+        let n = 0u64
+        while n < 140u64 {
+            let at = (n.to_f32() + 0.5) / 140.0 * high
+            if at < high * 0.2 || at > high - 6.0 { ground[n] = ink }
+            n = n + 1u64
+        }
+        top = high * 0.2 + 6.0
+        foot = 11.0
+    } else if style == 1u32 {
+        for b in [(6.0f32, 0.55f32), (7.5f32, 0.3f32)] { bars.push((b.0, b.1)); bars.push((high - b.0 - b.1, b.1)) }
+        top = 12.5
+        foot = 12.5
+    }
+    let caps = style == 2u32
+    if f.part > 0u32 && !f.series.is_empty() {
+        let whole = f.part / 100u32
+        let rest = f.part % 100u32
+        let n = if rest == 0u32 { "${whole}" } else if rest % 10u32 == 0u32 { "${whole}.${rest / 10u32}" } else { "${whole}.${if rest < 10u32 { "0" } else { "" }}${rest}" }
+        s.turned = true
+        let z = std.f32.min(7.6, thick * 0.45)
+        let _ = s.write(faces, true, n, z, high - foot, thick * 0.5, true)
+        s.turned = false
+        foot = foot + 8.5
+    }
+    let room = high - top - foot
+    let most = std.f32.min(thick * (if caps { 0.45 } else { 0.55 }), 14.5)
+    let title = if caps { f.title.upper() } else { f.title.clone() }
+    let size = std.f32.min(most, room / std.f32.max(s.length(faces, caps, title), 0.01))
+    if size < most * 0.62 && !short(title).is_empty() { title = short(title); size = std.f32.min(most, room / std.f32.max(s.length(faces, caps, title), 0.01)) }
+    let used = 0.0f32
+    let two = if size < most * 0.55 && thick > 14.0 { halves(title) } else { Option<(str, str)>.None }
+    let both = 0.0f32
+    if two is .Some(t) { both = std.f32.min(thick * 0.36, room / std.f32.max(std.f32.max(s.length(faces, caps, t.0), s.length(faces, caps, t.1)), 0.01)) }
+    if two is .Some(t) && both > size {
+        used = std.f32.max(s.write(faces, caps, t.0, both, top, thick * 0.5 - both * 0.56, false), s.write(faces, caps, t.1, both, top, thick * 0.5 + both * 0.56, false))
+    } else { used = s.write(faces, caps, title, size, top, thick * 0.5, false) }
+    let name = last_name(f.author).upper()
+    let z = std.f32.min(thick * 0.34, 6.6)
+    let long = s.length(faces, true, name) * z
+    if !name.is_empty() && thick > 14.0 && room - used > long + 9.0 { let _ = s.write(faces, true, name, z, high - foot - 2.0 - long, thick * 0.5, false) }
+    // The sheet has the head of the spine at its left: turn it upright.
+    let stamp = Vec.filled<u8>(STAMP_W * STAMP_H, 0u8)
+    let across = 0u64
+    while across < w {
+        let sum = 0.0f32
+        let down = 0u64
+        while down < h {
+            sum = sum + s.sum[across * h + down]
+            stamp[down * STAMP_W + (w - 1u64 - across)] = (std.f32.min(std.f32.abs(sum), 1.0) * 255.0).to_u8()
+            down = down + 1u64
+        }
+        across = across + 1u64
+    }
+    for b in bars {
+        for yy in (b.0 * STAMP).to_u64()..std.num.min(((b.0 + b.1) * STAMP).to_u64() + 1u64, h) { for x in 0u64..STAMP_W { stamp[yy * STAMP_W + x] = 255u8 } }
+    }
+    let down = Vec.new<u8>()
+    for c in ground { down.push(c.r.to_u8()); down.push(c.g.to_u8()); down.push(c.b.to_u8()); down.push(255u8) }
+    Look { cover, ground: down, stamp, skin: Skin { layer: 0u32, cloth: to_light(cloth.c.r, cloth.c.g, cloth.c.b), ink: to_light(ink.r, ink.g, ink.b), thick, high } }
+}
+
+/// A cover for a book that has none: cloth in a color of its author's, with the title stamped on it.
+pub fn plain_cover(f: Facts, faces: Type) -> Picture {
+    let hue = (number_of(if f.author.is_empty() { f.title } else { f.author }) % 360u32).to_f32() / 60.0
+    let part = std.f32.floor(hue)
+    let up = 43.9 + 34.3 * (hue - part)
+    let down = 78.2 - 34.3 * (hue - part)
+    let c = match part.to_u32() {
+        0u32 => Rgb { r: 78.2, g: up, b: 43.9 }, 1u32 => Rgb { r: down, g: 78.2, b: 43.9 }, 2u32 => Rgb { r: 43.9, g: 78.2, b: up }
+        3u32 => Rgb { r: 43.9, g: down, b: 78.2 }, 4u32 => Rgb { r: up, g: 43.9, b: 78.2 }, _ => Rgb { r: 78.2, g: 43.9, b: down }
+    }
+    let w = 320u64
+    let h = 480u64
+    let s = Sheet { w, h, sum: Vec.filled<f32>(w * h + 2u64, 0.0), px: 0.0, py: 0.0, sx: 0.0, sy: 0.0, k: 1.0, ox: 0.0, oy: 0.0, turned: false }
+    let wide = w.to_f32() / STAMP
+    let size = 5.6f32
+    let lines = Vec.new<str>()
+    while size > 1.8 {
+        lines.clear()
+        let line = ""
+        for word in f.title.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "${line} ${word}" }
+            if !line.is_empty() && s.length(faces, false, longer) * size > wide * 0.75 { lines.push(line.clone()); line = word.clone() } else { line = longer }
+        }
+        lines.push(line)
+        let most = 0.0f32
+        for l in lines { most = std.f32.max(most, s.length(faces, false, l) * size) }
+        if most < wide * 0.77 && lines.len().to_f32() * size * 1.15 < 33.0 { break }
+        size = size - 0.3
+    }
+    let y = 16.0f32
+    for l in lines { let long = s.length(faces, false, l) * size; let _ = s.write(faces, false, l, size, (wide - long) * 0.5, y, false); y = y + size * 1.15 }
+    let long = s.length(faces, true, f.author) * 2.3
+    if long < wide * 0.85 { let _ = s.write(faces, true, f.author, 2.3, (wide - long) * 0.5, 59.4, false) }
+    let ink = Rgb { r: 222.0, g: 204.0, b: 160.0 }
+    let rgba = Vec.new<u8>()
+    let row = 0u64
+    while row < h {
+        let sum = 0.0f32
+        let x = 0u64
+        while x < w {
+            sum = sum + s.sum[row * w + x]
+            let near = std.num.min(std.num.min(x, w - 1u64 - x), std.num.min(row, h - 1u64 - row))
+            let on = if near == 23u64 || near == 24u64 { 1.0 } else { std.f32.min(std.f32.abs(sum), 1.0) }
+            let p = toward(c, ink, on)
+            rgba.push(p.r.to_u8()); rgba.push(p.g.to_u8()); rgba.push(p.b.to_u8()); rgba.push(255u8)
+            x = x + 1u64
+        }
+        row = row + 1u64
+    }
+    Picture { w, h, rgba }
+}
+
+/// The cover in the shape of a book. A banner or a strip is made longer with the color of its own
+/// edge; nothing of a cover is ever cut off.
+pub fn whole_cover(move p: Picture) -> Picture {
+    let ratio = p.h.to_f32() / p.w.to_f32()
+    if ratio >= 0.8 && ratio <= 1.9 { return p }
+    let w = if ratio < 0.8 { p.w } else { (p.h.to_f32() / 1.9).to_u64() }
+    let h = if ratio < 0.8 { (p.w.to_f32() * 0.8).to_u64() + 1u64 } else { p.h }
+    let c = if ratio < 0.8 { average(p, 0u64, p.w, 0u64, p.h / 50u64) } else { average(p, 0u64, p.w / 50u64, 0u64, p.h) }
+    let rgba = Vec.new<u8>()
+    let left = (w - p.w) / 2u64
+    let top = (h - p.h) / 2u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            if x >= left && x < left + p.w && y >= top && y < top + p.h {
+                let i = ((y - top) * p.w + x - left) * 4u64
+                rgba.push(p.rgba[i]); rgba.push(p.rgba[i + 1u64]); rgba.push(p.rgba[i + 2u64])
+            } else { rgba.push(c.r.to_u8()); rgba.push(c.g.to_u8()); rgba.push(c.b.to_u8()) }
+            rgba.push(255u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    Picture { w, h, rgba }
+}
+
+/// Letters as shapes, filled by adding up how much each edge covers. The spine lies on its side here:
+/// its head at the left, and the line a title stands on runs along it.
+priv struct Sheet {
+    w: u64
+    h: u64
+    sum: Vec<f32>
+    px: f32
+    py: f32
+    sx: f32
+    sy: f32
+    /// From the font's units to dots, and where the letter starts.
+    k: f32
+    ox: f32
+    oy: f32
+    /// Letters across the spine instead of along it.
+    turned: bool
+}
+
+priv fn Sheet.place(s: Sheet, x: f32, y: f32) -> (f32, f32) {
+    let a = x * s.k
+    let b = y * s.k
+    if s.turned { (s.ox - b, s.oy - a) } else { (s.ox + a, s.oy - b) }
+}
+
+/// One straight edge. Its cover goes into the dots it passes, and to all to the right of them.
+priv fn Sheet.edge(mut s: Sheet, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 == y1 { return }
+    let way = if y0 < y1 { 1.0f32 } else { -1.0 }
+    let ax = if y0 < y1 { x0 } else { x1 }
+    let ay = std.f32.min(y0, y1)
+    let bx = if y0 < y1 { x1 } else { x0 }
+    let by = std.f32.max(y0, y1)
+    let slope = (bx - ax) / (by - ay)
+    let y = std.f32.max(std.f32.floor(ay), 0.0)
+    let last = std.f32.min(by, s.h.to_f32())
+    while y < last {
+        let from = std.f32.max(ay, y)
+        let to = std.f32.min(by, y + 1.0)
+        if to > from {
+            let high = (to - from) * way
+            let x = clamp(ax + ((from + to) * 0.5 - ay) * slope, 0.0, s.w.to_f32() - 1.001)
+            let wide = std.f32.abs(slope * (to - from))
+            let line = y.to_u64() * s.w
+            if wide <= 1.0 {
+                let i = x.to_u64()
+                let part = 1.0 - (x - i.to_f32())
+                s.sum[line + i] = s.sum[line + i] + high * part
+                s.sum[line + i + 1u64] = s.sum[line + i + 1u64] + high * (1.0 - part)
+            } else {
+                // A flat edge crosses several dots: in even steps.
+                let n = std.f32.floor(wide * 2.0) + 2.0
+                let j = 0.0f32
+                while j < n {
+                    let xx = clamp(x + ((j + 0.5) / n - 0.5) * wide, 0.0, s.w.to_f32() - 1.001)
+                    let i = xx.to_u64()
+                    let part = 1.0 - (xx - i.to_f32())
+                    s.sum[line + i] = s.sum[line + i] + high * part / n
+                    s.sum[line + i + 1u64] = s.sum[line + i + 1u64] + high * (1.0 - part) / n
+                    j = j + 1.0
+                }
+            }
+        }
+        y = y + 1.0
+    }
+}
+
+impl text.font.OutlineSink for Sheet {
+    fn move_to(mut sink: Sheet, x: f32, y: f32) { let p = sink.place(x, y); sink.px = p.0; sink.py = p.1; sink.sx = p.0; sink.sy = p.1 }
+    fn line_to(mut sink: Sheet, x: f32, y: f32) {
+        let p = sink.place(x, y)
+        let fx = sink.px
+        let fy = sink.py
+        sink.edge(fx, fy, p.0, p.1)
+        sink.px = p.0
+        sink.py = p.1
+    }
+    fn quad_to(mut sink: Sheet, cx: f32, cy: f32, x: f32, y: f32) {
+        let c = sink.place(cx, cy)
+        let p = sink.place(x, y)
+        let ax = sink.px
+        let ay = sink.py
+        let i = 1u32
+        while i <= 6u32 {
+            let t = i.to_f32() / 6.0
+            let u = 1.0 - t
+            let nx = u * u * ax + 2.0 * u * t * c.0 + t * t * p.0
+            let ny = u * u * ay + 2.0 * u * t * c.1 + t * t * p.1
+            let fx = sink.px
+            let fy = sink.py
+            sink.edge(fx, fy, nx, ny)
+            sink.px = nx
+            sink.py = ny
+            i = i + 1u32
+        }
+    }
+    fn cubic_to(mut sink: Sheet, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let c = sink.place(c1x, c1y)
+        let e = sink.place(c2x, c2y)
+        let p = sink.place(x, y)
+        let ax = sink.px
+        let ay = sink.py
+        let i = 1u32
+        while i <= 8u32 {
+            let t = i.to_f32() / 8.0
+            let u = 1.0 - t
+            let nx = u * u * u * ax + 3.0 * u * u * t * c.0 + 3.0 * u * t * t * e.0 + t * t * t * p.0
+            let ny = u * u * u * ay + 3.0 * u * u * t * c.1 + 3.0 * u * t * t * e.1 + t * t * t * p.1
+            let fx = sink.px
+            let fy = sink.py
+            sink.edge(fx, fy, nx, ny)
+            sink.px = nx
+            sink.py = ny
+            i = i + 1u32
+        }
+    }
+    fn close(mut sink: Sheet) {
+        let fx = sink.px
+        let fy = sink.py
+        let tx = sink.sx
+        let ty = sink.sy
+        sink.edge(fx, fy, tx, ty)
+        sink.px = tx
+        sink.py = ty
+    }
+}
+
+/// Whether a face has every letter of `t`.
+priv fn covers(bytes: [u8], index: u32, t: str) -> bool {
+    if bytes.len() == 0u64 { return false }
+    let ok: Option<bool> = try {
+        let f = text.font.Face.from_bytes(bytes, index)?
+        let all = true
+        for c in t.chars() { let n: u32 = c; if n > 32u32 && f.glyph_id(n) is .None { all = false } }
+        all
+    }
+    ok ?? false
+}
+
+/// The first letter of `t` that neither of the usual faces has, for finding one that does.
+pub fn stranger(serif: [u8], sans: [u8], t: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for c in t.chars() {
+        let n: u32 = c
+        if !(found is .None) || n < 128u32 { continue }
+        let one = ""
+        one.push_char(c)
+        if !covers(serif, 0u32, one) || !covers(sans, 0u32, one) { found = .Some(n) }
+    }
+    found
+}
+
+/// Scripts whose letters change shape beside each other: better no title than a wrong one.
+priv fn joined(t: str) -> bool {
+    for c in t.chars() { let n: u32 = c; if (n >= 0x590u32 && n < 0x900u32) || (n >= 0x900u32 && n < 0x1100u32) || (n >= 0xfb1du32 && n < 0xff00u32) { return true } }
+    false
+}
+
+/// Runs over the letters of `t` and draws them when `draw`. Returns their length for a size of 1.
+priv fn Sheet.run(mut s: Sheet, bytes: [u8], index: u32, t: str, size: f32, draw: bool) -> f32 {
+    let long: Option<f32> = try {
+        let f = text.font.Face.from_bytes(bytes, index)?
+        let em = f.metrics().units_per_em.to_f32()
+        let scratch = text.font.Scratch.new()
+        let at = 0.0f32
+        let before: Option<text.font.GlyphId> = .None
+        for c in t.chars() {
+            let n: u32 = c
+            let g = f.glyph_id(n) ?? text.font.GlyphId.NOTDEF
+            if before is .Some(b) { at = at + f.kern_advance(b, g).to_f32() }
+            if draw {
+                let ox = s.ox
+                let oy = s.oy
+                s.k = size * STAMP / em
+                if s.turned { s.oy = oy - at * s.k } else { s.ox = ox + at * s.k }
+                f.outline_into(g, mut scratch, mut s)?
+                s.ox = ox
+                s.oy = oy
+            }
+            at = at + f.advance_width(g).to_f32()
+            before = .Some(g)
+        }
+        at / em
+    }
+    long ?? 0.0
+}
+
+/// How long a text is at size 1.
+priv fn Sheet.length(mut s: Sheet, faces: Type, sans: bool, t: str) -> f32 {
+    if joined(t) { return 0.0 }
+    let own = if sans { faces.sans } else { faces.serif }
+    if covers(own, 0u32, t) || faces.other.len() == 0u64 { s.run(own, 0u32, t, 1.0, false) } else { s.run(faces.other, faces.other_index, t, 1.0, false) }
+}
+
+/// Writes `t` along the spine from `at`, centered on the line `mid` from its right side; or, for
+/// numbers, across it with its foot at `at`. Returns how long it is.
+priv fn Sheet.write(mut s: Sheet, faces: Type, sans: bool, t: str, size: f32, at: f32, mid: f32, across: bool) -> f32 {
+    if t.is_empty() || joined(t) || size <= 0.0 { return 0.0 }
+    let usual = covers(if sans { faces.sans } else { faces.serif }, 0u32, t) || faces.other.len() == 0u64
+    let bytes = if !usual { faces.other } else if sans { faces.sans } else { faces.serif }
+    let index = if usual { 0u32 } else { faces.other_index }
+    let cap: Option<f32> = try { let m = text.font.Face.from_bytes(bytes, index)?.metrics(); m.cap_height.to_f32() / m.units_per_em.to_f32() }
+    let tall = cap ?? 0.7
+    if tall < 0.3 { tall = 0.7 }
+    let long = s.run(bytes, index, t, size, false) * size
+    if across { s.ox = at * STAMP; s.oy = (mid + long * 0.5) * STAMP } else { s.ox = at * STAMP; s.oy = (mid + tall * size * 0.5) * STAMP }
+    let _ = s.run(bytes, index, t, size, true)
+    long
+}

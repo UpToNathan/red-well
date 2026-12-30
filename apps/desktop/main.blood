@@ -3,7 +3,7 @@
 /// `redwell --shot out.png WxH [step ...]` draws off-screen instead (steps: open=TITLE, next,
 /// `record=DIR` saves every later moment as 60 numbered frames a second, `WxH@2` at double size,
 /// `voice=MS` shows the narration running from there. More steps: next,
-/// prev, half, section=N, link, goback, back, play=SECONDS, autoturn, contents, seek=MS, settings, playback, sleep, speed=PERCENT), for checking the look without a display.
+/// prev, half, section=N, link, goback, back, play=SECONDS, autoturn, contents, seek=MS, settings, playback, sleep, speed=PERCENT, view, point=X,Y, click), for checking the look without a display.
 namespace redwell.desktop
 
 priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -23,18 +23,19 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         return
     }
     sh.every("tick", std.time.millis(if reading(s) { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
-    if s.turning.len() > 0u64 || moving(s) { sh.every("frame", std.time.millis(8i64), .Frame) }
+    if s.turning.len() > 0u64 || moving(s) || (!reading(s) && stirring(s)) { sh.every("frame", std.time.millis(8i64), .Frame) }
     if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
 }
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
 /// covers. Runs after every pass, so `update` and `draw` stay simple.
-priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.sys.Clock, ui.WindowHost, redwell.audio.AudioSink, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
     s.now_ns = if s.film_ns > 0u64 { s.film_ns } else { r.now_ns() }
-    if s.turning.len() == 0u64 && !moving(s) { s.last_ns = s.now_ns }
+    if s.turning.len() == 0u64 && !moving(s) && !stirring(s) { s.last_ns = s.now_ns }
     if r.window(ui.app.MAIN) is .Some(info) {
         if info.w > 1.0 { s.w = info.w; s.h = info.h }
         s.focused = info.focused
+        s.case.dots = info.scale * s.settings.interface_size.to_f32() / 100.0
     }
     else if s.hidden { come_back(mut s) }
     if s.hidden { return }
@@ -66,16 +67,10 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
     }
     let _ = r.with_window(ui.app.MAIN) { mut win =>
         let reading = reading(s)
-        if !reading && s.lamps.len() == 0u64 { load_lamps(mut win, mut s) }
-        if !reading { changed = relight(mut win, mut s) || changed }
-        if !reading && s.wood.len() == 0u64 && wooden(s) { load_wood(mut win, mut s); changed = true }
         if !reading && s.now_ns >= s.caught_ns { s.caught_ns = s.now_ns + 400000000u64; changed = catch_up(mut win, mut s) || changed }
-        // One book per pass, the ones in view first.
         if !reading {
             if s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
-            let next = next_book(s)
-            s.waiting = !(next is .None)
-            if next is .Some(i) { make_room(mut win, mut s); stand(mut win, mut s, i); changed = true }
+            changed = tend_shelves(mut win, mut s) || changed
         } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
             s.covers[s.open_ix].flat_tried = true
             if load_thumb(s.items[s.open_ix]) is .Some(t) {
@@ -87,7 +82,6 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
         }
         if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
             for id in s.art.strips { win.release_image(id) }
-            trim(mut win, mut s)
             s.art = CoverArt { book: s.open_ix + 1u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
             if load_cover(s.items[s.open_ix]) is .Some(t) {
                 let i = 0u64
@@ -111,12 +105,29 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { ui.Wi
             changed = load_pictures(mut win, mut s) || changed
         }
     }
-    if !reading(s) {
-        let was = s.shelf_for
-        fit_shelf(mut s)
-        changed = changed || was != s.shelf_for
-    }
     if changed { r.invalidate(ui.app.MAIN) }
+}
+
+/// Everything the shelves need: sizes of books, where they stand, their pictures, and the books that
+/// are off the shelf.
+priv fn tend_shelves(mut win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // Only for a moment at a time, so the window stays quick while a new library is read.
+    let begun = std.sys.Clock.now()
+    let more = true
+    while more && std.sys.Clock.now() < begun + 8000000u64 { more = measure(mut s) }
+    let was = s.shelf_for
+    fit_shelf(mut s)
+    let changed = was != s.shelf_for
+    if changed { resettle(mut win, mut s) }
+    let stirred = stirring(s)
+    tend_hand(mut s)
+    // Another round right away, which then keeps time by itself.
+    if stirring(s) && !stirred { changed = true }
+    changed = tend_case(mut win, mut s) || changed
+    changed = draw_loose(mut win, mut s) || changed
+    changed = sharpen(mut s) || changed
+    if more { s.waiting = true }
+    changed
 }
 
 /// Width of a word, remembered: most words in a section repeat.
@@ -238,7 +249,7 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
     }
 }
 
-priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
     if more { settle(mut r, mut s) }
     more
@@ -247,7 +258,7 @@ priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs {
 priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
 
 /// Runs passes for `ms` of real time.
-priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let end = r.now_ns() + ms * 1000000u64
     let n = 0u64
     while (r.now_ns() < end || n < 6u64) && n < 100000u64 {
@@ -260,7 +271,7 @@ priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) nee
 struct Tape { dir: str, frames: u64, voice: Option<u64> }
 
 /// Records `ms` of the app at exactly 60 frames a second, however long each frame takes to draw.
-priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let left = ms * 60u64 / 1000u64
     while left > 0u64 {
         s.film_ns = s.film_ns + 16666667u64
@@ -278,7 +289,7 @@ priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape,
     }
 }
 
-priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let double = args[2].ends_with("@2")
     if double { s.sharp = 2.0 }
     let size = args[2].replace("@2", "").split("x")
@@ -289,6 +300,8 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
     run_for(mut r, mut s, 50u64)
     let tape = Tape { dir: "", frames: 0u64, voice: .None }
     let k = 3u64
+    // Steps are not events, so nothing else would wake the app for them.
+    r.set_idle_wait_ms(8u64)
     while k < args.len() {
         let a = args[k]
         if a.starts_with("record=") {
@@ -335,6 +348,13 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
         else if a == "enter" { msg = .Enter }
         else if a == "sort" { msg = .Cycle(.Sort) }
         else if a == "group" { msg = .Cycle(.Group) }
+        else if a == "view" { msg = .Cycle(.View) }
+        else if a.starts_with("point=") {
+            let comma = a.find(",") ?? a.len()
+            if comma + 1u64 < a.len() { msg = .Point { x: number(a[6..comma]).to_f32(), y: number(a[comma + 1u64..a.len()]).to_f32() } }
+            wait = 700u64
+        }
+        else if a == "click" { msg = .TakeUp(s.case.over ?? 0u64); wait = 900u64 }
         else if a == "help" { msg = .Help }
         else if a == "covers" {
             // Until every cover is on its shelf.
@@ -364,7 +384,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
     if ok { 0u8 } else { std.sys.Stdio.eprintln("redwell: could not capture"); 1u8 }
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.audio.AudioSink } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink } {
     let shot = args.len() >= 3u64 && args[0] == "--shot"
     let desk = if shot { redwell.remote.Remote.none() } else { redwell.remote.Remote.open(true) }
     if desk.taken && args.len() == 0u64 {
@@ -382,7 +402,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
     let items = begin.items.clone()
     let covers = blank_covers(items.len())
     let s = App {
-        desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), shades: Vec.new<ui.ImageId>(), lamps: Vec.new<Lamps>(), pick: 0u64, keys: false
+        desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
         reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
