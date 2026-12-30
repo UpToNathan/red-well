@@ -1,4 +1,4 @@
-/// `redwell-tui [folder or file ...]`: library, reader and player in the terminal.
+/// `redwell --tui [folder or file ...]`: library, reader and player in the terminal.
 /// A folder is added to the library; a book is opened.
 namespace redwell.tui
 
@@ -100,7 +100,7 @@ priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
     v.text("Red Well", .{ bold: true, foreground: ink(s.theme.primary) })
     v.text("")
     if s.items.len() == 0u64 {
-        v.text("No books yet. Run `redwell-tui <folder with M4B or EPUB files>` once; the folder is remembered.", .{ wrap: true, width: .Fill })
+        v.text("No books yet. Run `redwell <folder with M4B or EPUB files>` once; the folder is remembered.", .{ wrap: true, width: .Fill })
     }
     let room = if rows > 8u16 { (rows - 7u16).to_u64() } else { 3u64 }
     let lines = library_lines(s)
@@ -342,40 +342,35 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     .None
 }
 
-pub fn main() -> u8 {
-    provide {
-        std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
-        redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32)
-    } {
-        let begin = redwell.library.start(std.os.args())
-        for u in begin.unknown { std.sys.Stdio.eprintln("redwell-tui: not a folder or a book: ${u}") }
-        if begin.unknown.len() > 0u64 { return 2u8 }
-        let theme_path = redwell.theme.file_path()
-        let settings_path = redwell.settings.file_path()
-        let settings = redwell.settings.Settings.parse(redwell.settings.read_file(settings_path))
-        let theme = settings.colors(theme_path)
-        let state = App {
-            items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
-            reader: redwell.session.Reader.new(), settings, settings_path, theme, theme_path, frame: 0u64
-            help: false, toc: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
-        }
-        arrange(mut state)
-        if begin.open is .Some(i) { open_book(mut state, i) }
-        let config = tui.RunConfig { title: "Red Well", tick_ms: 30u64 }
-        let mode = if state.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-        let rt = tui.Runtime.new<Msg>(80, 24, mode, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(16)
-        defer std.sync.Channel.release(inbox)
-        state.kitty.on = kitty_answers()
-        let status = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg => .None },
-            { mut s, ev, _ => on_key(mut s, ev) },
-        )
-        hide_pictures(mut state.kitty)
-        if status == 0 { 0 } else { 1 }
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, redwell.audio.AudioSink } {
+    let begin = redwell.library.start(args)
+    for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
+    if begin.unknown.len() > 0u64 { return 2u8 }
+    let theme_path = redwell.theme.file_path()
+    let settings_path = redwell.settings.file_path()
+    let settings = redwell.settings.Settings.parse(redwell.settings.read_file(settings_path))
+    let theme = settings.colors(theme_path)
+    let state = App {
+        items: begin.items.clone(), shelves: Vec.new<redwell.library.Section>(), pick: 0u64, book: Vec.new<redwell.session.Session>()
+        reader: redwell.session.Reader.new(), settings, settings_path, theme, theme_path, frame: 0u64
+        help: false, toc: false, entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, rows: 24u64, pics: Vec.new<Pic>(), kitty: Kitty.new(), open: 0u64
     }
+    arrange(mut state)
+    if begin.open is .Some(i) { open_book(mut state, i) }
+    let config = tui.RunConfig { title: "Red Well", tick_ms: 30u64 }
+    let mode = if state.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let rt = tui.Runtime.new<Msg>(80, 24, mode, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    state.kitty.on = kitty_answers()
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { mut s, move msg => .None },
+        { mut s, ev, _ => on_key(mut s, ev) },
+    )
+    hide_pictures(mut state.kitty)
+    if status == 0 { 0 } else { 1 }
 }

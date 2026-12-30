@@ -46,8 +46,7 @@ jobs:
       - name: Build
         run: |
           mkdir -p target
-          blood build apps/desktop -o target/redwell
-          blood build apps/tui -o target/redwell-tui
+          blood build apps/redwell -o target/redwell
           blood build apps/sync -o target/redwell-sync
 
       - uses: actions/upload-artifact@v7
@@ -55,6 +54,5 @@ jobs:
           name: red-well-linux-x86_64
           path: |
             target/redwell
-            target/redwell-tui
             target/redwell-sync
           if-no-files-found: error

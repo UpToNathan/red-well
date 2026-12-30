@@ -17,7 +17,7 @@ on Linux, plus libpulse.
 | `sync`, `syncjob` | aligner and map; the background job that builds it |
 | `session` | one open book: playback, place, following the voice, contents |
 
-Apps: `desktop` (`redwell`), `tui` (`redwell-tui`), `sync` (`redwell-sync`, started by the others),
+Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwell-sync`, started by it),
 `check` (`redwell-check FILE...` says why a file will not open; `--library` lists what is found).
 
 ## Decisions

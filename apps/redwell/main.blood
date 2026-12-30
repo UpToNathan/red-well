@@ -1,0 +1,25 @@
+/// `redwell [folder or file ...]`: the desktop app, or the terminal app where there is no
+/// display. `redwell --tui [...]` is always the terminal app.
+namespace redwell
+
+/// The arguments after `--tui`, or nothing when the desktop app should open.
+priv fn for_terminal(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env } {
+    let asked = args.len() > 0u64 && args[0] == "--tui"
+    let shot = args.len() > 0u64 && args[0] == "--shot"
+    let display = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
+    if !asked && (display || shot) { return .None }
+    let rest = Vec.new<str>()
+    for i in (if asked { 1u64 } else { 0u64 })..args.len() { rest.push(args[i].clone()) }
+    .Some(rest)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32) } {
+        let args = std.os.args()
+        if for_terminal(args) is .Some(rest) {
+            provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
+        } else {
+            provide { ui.WindowHost } { redwell.desktop.run(args) }
+        }
+    }
+}

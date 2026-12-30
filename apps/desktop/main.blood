@@ -336,45 +336,40 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { ui.WindowHost, redwell.a
     if ok { 0u8 } else { std.sys.Stdio.eprintln("redwell: could not capture"); 1u8 }
 }
 
-pub fn main() -> u8 {
-    provide {
-        std.sys.Host, ui.WindowHost, redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32)
-    } {
-        let args = std.os.args()
-        let shot = args.len() >= 3u64 && args[0] == "--shot"
-        let begin = redwell.library.start(if shot { Vec.new<str>() } else { args.clone() })
-        for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
-        let theme_path = redwell.theme.file_path()
-        // Off-screen shots can use their own settings file, so checking a look never changes yours.
-        let settings_path = std.sys.Env.var("REDWELL_SETTINGS") ?? redwell.settings.file_path()
-        let settings_text = redwell.settings.read_file(settings_path)
-        let items = begin.items.clone()
-        let covers = Vec.new<Cover>()
-        for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, tried: false }) }
-        let s = App {
-            items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), pick: 0u64, keys: false
-            toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-            reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
-            drag_before: redwell.session.Place {}, drag_follow: true, contents: false, trial: shot, scrub: .None
-            settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
-            families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.paper(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
-            w: 1180.0, h: 820.0
-            now_ns: 0u64, last_ns: 0u64, film_ns: 0u64
-        }
-        apply_settings(mut s)
-        s.families = installed_families(s.settings.font)
-        if shot { return shoot(mut s, args) }
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        fonts(mut r, s)
-        if begin.open is .Some(i) { open_book(mut s, i) }
-        let more = pass(mut r, mut s) && pass(mut r, mut s)
-        if more && r.window(ui.app.MAIN) is .None {
-            std.sys.Stdio.eprintln("redwell: could not open a window (no display, or no Vulkan driver). redwell-tui works in a terminal.")
-            return 1u8
-        }
-        while more && pass(mut r, mut s) {}
-        close_book(mut s)
-        0u8
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.audio.AudioSink } {
+    let shot = args.len() >= 3u64 && args[0] == "--shot"
+    let begin = redwell.library.start(if shot { Vec.new<str>() } else { args.clone() })
+    for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
+    let theme_path = redwell.theme.file_path()
+    // Off-screen shots can use their own settings file, so checking a look never changes yours.
+    let settings_path = std.sys.Env.var("REDWELL_SETTINGS") ?? redwell.settings.file_path()
+    let settings_text = redwell.settings.read_file(settings_path)
+    let items = begin.items.clone()
+    let covers = Vec.new<Cover>()
+    for _ in items { covers.push(Cover { image: ui.ImageId.none(), w: 0.0, h: 0.0, tried: false }) }
+    let s = App {
+        items, covers, next_cover: 0u64, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false }, order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, wood: Vec.new<Grain>(), pick: 0u64, keys: false
+        toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
+        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, strips: Vec.new<ui.ImageId>(), ratio: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        drag_before: redwell.session.Place {}, drag_follow: true, contents: false, trial: shot, scrub: .None
+        settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
+        families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.paper(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
+        w: 1180.0, h: 820.0
+        now_ns: 0u64, last_ns: 0u64, film_ns: 0u64
     }
+    apply_settings(mut s)
+    s.families = installed_families(s.settings.font)
+    if shot { return shoot(mut s, args) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    fonts(mut r, s)
+    if begin.open is .Some(i) { open_book(mut s, i) }
+    let more = pass(mut r, mut s) && pass(mut r, mut s)
+    if more && r.window(ui.app.MAIN) is .None {
+        std.sys.Stdio.eprintln("redwell: could not open a window (no display, or no Vulkan driver). redwell --tui works in a terminal.")
+        return 1u8
+    }
+    while more && pass(mut r, mut s) {}
+    close_book(mut s)
+    0u8
 }
