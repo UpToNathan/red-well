@@ -34,7 +34,9 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - **Following the voice**: the page turns itself about a third of a second ahead. Turning by hand
   stops that until play is pressed again or the reader returns to the voice.
 - **Linking** belongs to the server, which runs `redwell-sync --serve` beside itself at low priority: about
-  20 s of audio at a time through `hex --transcribe-wav`, aligned to the text, resumable. Servers tell each
+  20 s of audio at a time, cut at the narrator's pauses into pieces of 3 s for Hex, aligned to the text,
+  resumable. Loading Hex takes as long as a piece does, so a few stay open (`hex --headless-daemon`, one to
+  three by the number of cores) and one that dies is started again. Servers tell each
   other what they are at every few seconds; two that begin the same book at once notice, and one of them,
   the same one from both sides, leaves it. A map says which text it is for, and is used for no other. If Hex
   fails the job stops and says so; there is no fallback to anything else. Hex gives no timestamps, so

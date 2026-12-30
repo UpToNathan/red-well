@@ -3,7 +3,7 @@
 Package {
     name: "redwell.syncjob"
     src: "."
-    caps: [.Fs, .Process, .Env]
+    caps: [.Fs, .Process, .Env, .Net, .Clock, .Stdio]
     deps: [
         Dep { name: "redwell.core", caps: [.Fs], allow_ffi: true }
         Dep { name: "redwell.epub", caps: [.Fs] }

@@ -100,7 +100,7 @@ priv fn ours_to_do(it: redwell.library.Item, others: Vec<redwell.library.Heard>,
 }
 
 /// `redwell-sync --serve`. Ends soon after the server does.
-pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let dir = redwell.library.maps_dir()
     let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/linker.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }

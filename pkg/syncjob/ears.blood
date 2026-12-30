@@ -1,0 +1,201 @@
+/// Hex, kept open. Starting it takes as long as listening to a piece does, so a few of them stay
+/// open for as long as a book is being linked, and each is handed one piece after another.
+namespace redwell.syncjob
+
+/// How many pieces one Hex may have at a time: the one it listens to, and the next, so that it
+/// never waits for this program.
+const IN_HAND: u64 = 2u64
+/// How often a piece is tried before Hex counts as broken.
+const TRIES: u32 = 3u32
+/// How long Hex may take to start, or to answer.
+const PATIENCE_NS: u64 = 60_000_000_000u64
+
+/// A piece of the audiobook on its way through Hex.
+struct Piece {
+    path: str
+    given: bool
+    tries: u32
+    text: Option<str>
+}
+
+/// One piece Hex was asked about.
+struct Asked {
+    piece: u64
+    sock: i32
+    reply: std.bytes.Bytes
+}
+
+/// One open Hex.
+struct Ear {
+    socket: str
+    db: str
+    asked: Vec<Asked>
+    /// When it was started or last answered.
+    since: u64
+}
+
+/// How many to keep open. Each one uses several cores by itself, and more of them than this only get in
+/// each other's way: of 20 cores three was the fastest, of 8 cores two.
+fn ear_count(threads: u64) -> u64 { if threads >= 20u64 { 3u64 } else if threads >= 8u64 { 2u64 } else { 1u64 } }
+
+/// Opens Hex for the book `key`.
+fn open_ears(dir: str, key: str, n: u64) -> Vec<Ear> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let out = Vec.new<Ear>()
+    let short = if key.len() > 12u64 { key[0u64..12u64].clone() } else { key.clone() }
+    // The name of a socket may only be about a hundred letters long.
+    let place = match std.sys.Env.var("XDG_RUNTIME_DIR") { .Some(d) => d, .None => dir.clone() }
+    let k = 0u64
+    while k < n {
+        let e = Ear { socket: "${place}/redwell-${short}-${k}", db: "${dir}/${short}-${k}.hex", asked: Vec.new<Asked>(), since: 0u64 }
+        e.start()
+        out.push(move e)
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn Ear.start(mut e: Ear) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    // One left over from a run that was killed.
+    e.quit()
+    let cmd = std.sys.command("hex")
+    // Its own history, so that the book does not end up among what the person dictated.
+    for a in ["--headless-daemon", "--socket", e.socket.clone(), "--db", e.db.clone()] { cmd.args.push(a.clone()) }
+    let _ = run_alone(cmd)
+    e.since = std.sys.Clock.now()
+}
+
+/// Ends it, after what it is listening to.
+fn Ear.quit(mut e: Ear) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    for a in e.asked { hang_up(a.sock) }
+    e.asked.clear()
+    if ask(e.socket, "quit") is .Some(s) { hang_up(s) }
+    for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("${e.db}${end}") ?? () }
+    std.sys.Fs.remove(e.socket) ?? ()
+}
+
+priv fn hang_up(sock: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(sock)) }
+
+/// Sends one line; the answer comes over the returned socket.
+priv fn ask(socket: str, line: str) -> Option<i32> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(socket)?
+        let sent = try { std.sys.Net.send(fd, std.bytes.of_str("${line}\n"))?; std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+        if sent { .Some(std.os.into_raw(move fd)) } else { std.sys.Net.close_quiet(move fd); .None }
+    } catch { _ => .None }
+}
+
+/// What Hex answered.
+enum Reply { Waiting, Heard(str), Failed }
+
+/// `ok 162ms What was said.` (nothing after the time for silence) or `err why`.
+fn read_reply(got: str, ended: bool) -> Reply {
+    let line_end: Option<u64> = try { got.find("\n")? }
+    let .Some(end) = line_end else { return if ended { Reply.Failed } else { Reply.Waiting } }
+    let line = got[0u64..end]
+    if !line.starts_with("ok ") { return Reply.Failed }
+    let rest = line[3u64..line.len()]
+    let unit: Option<u64> = try { rest.find("ms")? }
+    match unit { .Some(i) => Reply.Heard(rest[i + 2u64..rest.len()].trim().clone()), .None => Reply.Failed }
+}
+
+priv fn Asked.look(mut a: Asked) -> Reply needs { std.sys.Net } {
+    let fd = std.os.from_raw(a.sock)
+    let ended = false
+    let more = true
+    while more {
+        more = false
+        try {
+            if std.sys.Net.recv_upto(fd, mut a.reply, 4096u64)? == 0u64 { ended = true } else { more = true }
+        } catch { e => { ended = e.kind != std.sys.IoKind.WouldBlock } }
+    }
+    a.sock = std.os.into_raw(move fd)
+    let got = try { std.bytes.Bytes.to_str(a.reply)? } catch { _ => return if ended { Reply.Failed } else { Reply.Waiting } }
+    read_reply(got, ended)
+}
+
+/// What came of a look at every Hex.
+enum Round { Idle, Moved, Broken }
+
+/// Takes the answers that have come and hands out the pieces from `from` on that nobody has yet.
+fn listen(mut ears: Vec<Ear>, mut pieces: Vec<Piece>, from: u64) -> Round needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let moved = false
+    let k = 0u64
+    while k < ears.len() {
+        let lost = false
+        // It answers in the order it was asked.
+        while !lost && ears[k].asked.len() > 0u64 {
+            match ears[k].asked[0].look() {
+                .Waiting => { lost = std.sys.Clock.now() - ears[k].since > PATIENCE_NS; break }
+                .Heard(text) => {
+                    let i = ears[k].asked[0].piece
+                    pieces[i].text = .Some(text)
+                    hang_up(ears[k].asked[0].sock)
+                    let _: Option<Asked> = try { ears[k].asked.remove(0u64)? }
+                    ears[k].since = std.sys.Clock.now()
+                    moved = true
+                }
+                .Failed => { lost = true }
+            }
+        }
+        if lost {
+            // Begin again with a fresh one; only the piece it was at counts as tried.
+            let first = true
+            for a in ears[k].asked {
+                pieces[a.piece].given = false
+                if first { pieces[a.piece].tries = pieces[a.piece].tries + 1u32; first = false }
+                if pieces[a.piece].tries >= TRIES { return Round.Broken }
+            }
+            ears[k].start()
+            moved = true
+        }
+        k = k + 1u64
+    }
+    // One each, then a second one each.
+    for turn in 0u64..IN_HAND {
+        k = 0u64
+        while k < ears.len() {
+            if ears[k].asked.len() == turn {
+                let .Some(i) = next_piece(pieces, from) else { return if moved { Round.Moved } else { Round.Idle } }
+                match ask(ears[k].socket, "transcribe ${pieces[i].path}") {
+                    .Some(sock) => {
+                        if turn == 0u64 { ears[k].since = std.sys.Clock.now() }
+                        pieces[i].given = true
+                        ears[k].asked.push(Asked { piece: i, sock, reply: std.bytes.Bytes.new() })
+                        moved = true
+                    }
+                    // Still starting, or it never will.
+                    .None => { if turn == 0u64 && std.sys.Clock.now() - ears[k].since > PATIENCE_NS { return Round.Broken } }
+                }
+            }
+            k = k + 1u64
+        }
+    }
+    if moved { Round.Moved } else { Round.Idle }
+}
+
+/// The first piece from `from` on that no Hex has, and it may well be behind some that are done: one
+/// that was lost with its Hex.
+fn next_piece(pieces: Vec<Piece>, from: u64) -> Option<u64> {
+    for i in from..pieces.len() { if !pieces[i].given { return .Some(i) } }
+    .None
+}
+
+test "a piece lost with its Hex is handed out again" {
+    let pieces = Vec.new<Piece>()
+    for _ in 0u32..4u32 { pieces.push(Piece { path: "p", given: true, tries: 0u32, text: .Some("heard") }) }
+    assert next_piece(pieces, 0u64) is .None
+    pieces[1].given = false
+    pieces[1].text = .None
+    assert next_piece(pieces, 0u64) is .Some(i) && i == 1u64
+    assert next_piece(pieces, 2u64) is .None
+}
+
+test "what Hex answers" {
+    assert read_reply("ok 162ms One of them.\n", false) is .Heard(t) && t == "One of them."
+    assert read_reply("ok 162ms It took 30ms, they said.\n", false) is .Heard(t) && t == "It took 30ms, they said."
+    assert read_reply("ok 115ms \n", false) is .Heard(t) && t == ""
+    assert read_reply("ok 162ms One of", false) is .Waiting
+    assert read_reply("ok 162ms One of", true) is .Failed
+    assert read_reply("", true) is .Failed
+    assert read_reply("err busy\n", false) is .Failed
+}
