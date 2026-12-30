@@ -173,7 +173,7 @@ priv fn put_item(name: str, menu: bool, now: Now, mut b: redwell.bus.Body) -> bo
         "Status" => { b.kind("s"); b.text(status_of(now)) }
         "WindowId" => { b.kind("i"); b.i32(0i32) }
         "OverlayIconName" | "AttentionIconName" => { b.kind("s"); b.text("") }
-        "IconPixmap" => { b.kind("a(iiay)"); b.close(b.open(8u64)) }
+        "IconPixmap" => put_picture(mut b)
         "ToolTip" => {
             b.kind("(sa(iiay)ss)")
             b.pair()
