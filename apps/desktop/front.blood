@@ -47,9 +47,11 @@ priv fn fore_w(s: App, h: f32) -> f32 { std.num.max<f32>(h * 0.034 * s.art.deep,
 fn moving(s: App) -> bool { s.front.len() > 0u64 && s.front[0].stage != Stage.Shut }
 
 /// The book's own cover image at reading size, or `.None`.
-fn load_cover(item: redwell.library.Item) -> Option<Thumb> needs { std.sys.Fs } {
-    let raw = redwell.epub.cover_bytes(item.text)
-    if raw.len() == 0u64 && !item.audio.is_empty() { raw = redwell.core.read_tags(item.audio, true).cover }
+fn load_cover(item: redwell.library.Item) -> Option<Thumb> needs { std.sys.Fs, std.sys.Env } { cover_from(source_of(item)) }
+
+fn cover_from(at: Source) -> Option<Thumb> needs { std.sys.Fs } {
+    let raw = if !at.file.is_empty() { std.sys.Fs.read(at.file) ?? Vec.new<u8>() } else if at.text.is_empty() { Vec.new<u8>() } else { redwell.epub.cover_bytes(at.text) }
+    if raw.len() == 0u64 && !at.audio.is_empty() { raw = redwell.core.read_tags(at.audio, true).cover }
     if raw.len() == 0u64 { return .None }
     try {
         let full = image.decode(raw, image.Caps.default())?

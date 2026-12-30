@@ -1,9 +1,11 @@
 /// What draws the pictures: asked for now, taken when ready.
 namespace redwell.scene
 
-/// Books whose pictures the card holds at once, and the place for the one large cover.
+/// Books whose pictures the card holds at once, and the large covers beside them. A skin's layer has
+/// the large cover to use in its thousands, from 1.
 pub const LAYERS: u64 = 64u64
 pub const LARGE: u32 = 1000u32
+pub const LARGES: u64 = 3u64
 
 @derive(Copy, Eq, Show)
 pub enum Ready { Starting, Yes, Never }
@@ -14,12 +16,16 @@ pub enum Taken { NotYet, Done, Lost }
 pub service Easel {
     /// Whether pictures can be drawn. The first call makes the card ready, in the background.
     fn ready() -> Ready
+    /// Wakes the window when a picture is there: readable until `ready` is asked for.
+    fn bell() -> Option<i32>
     /// Gives the card a book's pictures, in place `layer`.
     fn hold(layer: u32, look: Look)
-    /// Gives it the cover of the book in hand, at full size.
-    fn hold_large(cover: Picture)
+    /// Gives it a cover at full size, as large cover `n` from 1.
+    fn hold_large(n: u32, cover: Picture)
     /// Asks for a picture; the more `urgent` goes first. Returns its number, 0 when refused.
     fn draw(urgent: u32, w: u64, h: u64, parts: [f32]) -> u32
+    /// Whether `take` would have it.
+    fn done(id: u32) -> Taken
     /// Fills `out` once the picture is there.
     fn take(id: u32, mut out: [u8]) -> Taken
     fn drop(id: u32)
@@ -28,6 +34,8 @@ pub service Easel {
 /// Native calls implemented in `linux/scene_wgpu.c`.
 extern service EaselSys {
     fn state() -> i32 = "redwell_scene_state"
+    fn fd() -> i32 = "redwell_scene_fd"
+    fn done(id: u32) -> i32 = "redwell_scene_done"
     fn book(layer: u32, w: u32, h: u32, cover: [u8], ground: [u8], stamp: [u8]) = "redwell_scene_book"
     fn draw(urgent: u32, w: u32, h: u32, parts: [f32]) -> u32 = "redwell_scene_draw"
     fn take(id: u32, mut out: [u8]) -> i32 = "redwell_scene_take"
@@ -40,9 +48,11 @@ priv fn stop() needs { EaselSys } { EaselSys.stop() }
 pub layer Easel.Card(): Easel needs { EaselSys } {
     defer stop()
     fn ready() -> Ready { let n: i32 = EaselSys.state(); if n > 0 { .Yes } else if n < 0 { .Never } else { .Starting } }
+    fn bell() -> Option<i32> { let n: i32 = EaselSys.fd(); if n >= 0 { .Some(n) } else { .None } }
     fn hold(layer: u32, look: Look) { EaselSys.book(layer, look.cover.w.to_u32(), look.cover.h.to_u32(), look.cover.rgba, look.ground, look.stamp) }
-    fn hold_large(cover: Picture) { let none = Vec.new<u8>(); EaselSys.book(LARGE, cover.w.to_u32(), cover.h.to_u32(), cover.rgba, none, none) }
+    fn hold_large(n: u32, cover: Picture) { let none = Vec.new<u8>(); EaselSys.book(LARGE * n, cover.w.to_u32(), cover.h.to_u32(), cover.rgba, none, none) }
     fn draw(urgent: u32, w: u64, h: u64, parts: [f32]) -> u32 { EaselSys.draw(urgent, w.to_u32(), h.to_u32(), parts) }
+    fn done(id: u32) -> Taken { let n: i32 = EaselSys.done(id); if n > 0 { .Done } else if n < 0 { .Lost } else { .NotYet } }
     fn take(id: u32, mut out: [u8]) -> Taken { let n: i32 = EaselSys.take(id, mut out); if n > 0 { .Done } else if n < 0 { .Lost } else { .NotYet } }
     fn drop(id: u32) { EaselSys.drop(id) }
 }

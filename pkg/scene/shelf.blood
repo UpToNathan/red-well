@@ -123,7 +123,7 @@ pub fn alone(room: Room, c: Colors, t: Tile, fine: f32, clean: u32, b: Put) -> V
     for l in room.lamps { if l.0.x > o.0 - 230.0 && l.0.x < o.1 + 230.0 { near.push(l) } }
     let far = clamp(b.pose.out, 0.0, 1.0)
     let lamps = Vec.new<(V3, f32)>()
-    for l in near { lamps.push((l.0.mix(own, far), mix(l.1, 1.02 / near.len().to_f32(), far))) }
+    if far >= 1.0 { lamps.push((own, 1.02)) } else { for l in near { lamps.push((l.0.mix(own, far), mix(l.1, 1.02 / near.len().to_f32(), far))) } }
     let one = Vec.new<Put>()
     one.push(b)
     let air = Room { kind: 2.0, eye: b.pose.eye, wide: room.wide, tall: room.tall, deep: room.deep, lamps, shift_x: 0.0, shift_y: 0.0, seed: 0.0 }

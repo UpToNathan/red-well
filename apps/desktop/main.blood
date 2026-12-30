@@ -23,13 +23,15 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         return
     }
     sh.every("tick", std.time.millis(if reading(s) { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
-    if s.turning.len() > 0u64 || moving(s) || (!reading(s) && stirring(s)) { sh.every("frame", std.time.millis(8i64), .Frame) }
+    if s.turning.len() > 0u64 || moving(s) || (!reading(s) && stirring(s)) { sh.every("frame", std.time.millis(if reading(s) { 8i64 } else { 4i64 }), .Frame) }
     if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+    // The graphics card says itself when a picture is there.
+    if s.bell is .Some(fd) { sh.fd(fd, .LoadCover) }
 }
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
 /// covers. Runs after every pass, so `update` and `draw` stay simple.
-priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.sys.Clock, ui.WindowHost, redwell.audio.AudioSink, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.sys.Clock, ui.WindowHost, redwell.audio.AudioSink, redwell.scene.Easel, Reader, std.sys.Fs, std.sys.Env, std.sys.Process } {
     s.now_ns = if s.film_ns > 0u64 { s.film_ns } else { r.now_ns() }
     if s.turning.len() == 0u64 && !moving(s) && !stirring(s) { s.last_ns = s.now_ns }
     if r.window(ui.app.MAIN) is .Some(info) {
@@ -110,23 +112,28 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { std.s
 
 /// Everything the shelves need: sizes of books, where they stand, their pictures, and the books that
 /// are off the shelf.
-priv fn tend_shelves(mut win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn tend_shelves(mut win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.WindowHost, redwell.scene.Easel, Reader, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.waiting = false
+    s.bell = redwell.scene.Easel.bell()
     // Only for a moment at a time, so the window stays quick while a new library is read.
     let begun = std.sys.Clock.now()
     let more = true
     while more && std.sys.Clock.now() < begun + 8000000u64 { more = measure(mut s) }
+    if more { s.waiting = true }
+    if s.case.since_ns == 0u64 { s.case.since_ns = s.now_ns }
+    // Where books stand depends on all their sizes. Only a library that takes long to read is shown before.
+    if more && !s.case.whole && s.now_ns < s.case.since_ns + 700000000u64 { let _ = redwell.scene.Easel.ready(); return false }
     let was = s.shelf_for
-    fit_shelf(mut s)
+    let moved = fit_shelf(mut win, mut s)
     let changed = was != s.shelf_for
-    if changed { resettle(mut win, mut s) }
+    if moved { resettle(mut win, mut s) }
     let stirred = stirring(s)
     tend_hand(mut s)
-    // Another round right away, which then keeps time by itself.
-    if stirring(s) && !stirred { changed = true }
     changed = tend_case(mut win, mut s) || changed
     changed = draw_loose(mut win, mut s) || changed
-    changed = sharpen(mut s) || changed
-    if more { s.waiting = true }
+    note_view(mut s)
+    // Another round right away, which then keeps time by itself.
+    if stirring(s) && !stirred { s.last_ns = s.now_ns; changed = true }
     changed
 }
 
@@ -249,7 +256,7 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
     }
 }
 
-priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
     if more { settle(mut r, mut s) }
     more
@@ -258,7 +265,7 @@ priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs {
 priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
 
 /// Runs passes for `ms` of real time.
-priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let end = r.now_ns() + ms * 1000000u64
     let n = 0u64
     while (r.now_ns() < end || n < 6u64) && n < 100000u64 {
@@ -271,7 +278,7 @@ priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) nee
 struct Tape { dir: str, frames: u64, voice: Option<u64> }
 
 /// Records `ms` of the app at exactly 60 frames a second, however long each frame takes to draw.
-priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let left = ms * 60u64 / 1000u64
     while left > 0u64 {
         s.film_ns = s.film_ns + 16666667u64
@@ -289,7 +296,7 @@ priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape,
     }
 }
 
-priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let double = args[2].ends_with("@2")
     if double { s.sharp = 2.0 }
     let size = args[2].replace("@2", "").split("x")
@@ -359,7 +366,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
         else if a == "covers" {
             // Until every cover is on its shelf.
             let end = r.now_ns() + 20000000000u64
-            while r.now_ns() < end && s.waiting { if !pass(mut r, mut s) { return 1u8 } }
+            while r.now_ns() < end && (s.waiting || s.case.busy || s.case.still.on) { if !pass(mut r, mut s) { return 1u8 } }
             wait = 100u64
         }
         else if a == "autoturn" {
@@ -384,7 +391,8 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.N
     if ok { 0u8 } else { std.sys.Stdio.eprintln("redwell: could not capture"); 1u8 }
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, redwell.audio.AudioSink } {
+/// The desktop app. `Reader` works beside it, on another thread.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink } {
     let shot = args.len() >= 3u64 && args[0] == "--shot"
     let desk = if shot { redwell.remote.Remote.none() } else { redwell.remote.Remote.open(true) }
     if desk.taken && args.len() == 0u64 {
@@ -409,7 +417,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Ne
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
         w: 1180.0, h: 820.0
-        now_ns: 0u64, last_ns: 0u64, film_ns: 0u64
+        now_ns: 0u64, last_ns: 0u64, film_ns: 0u64, bell: .None
     }
     apply_settings(mut s)
     s.families = installed_families(s.settings.font)

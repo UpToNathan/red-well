@@ -195,6 +195,8 @@ struct App {
     w: f32
     h: f32
     now_ns: u64
+    /// Readable when the graphics card has a picture ready.
+    bell: Option<i32>
     last_ns: u64
     /// The clock while recording frame by frame; 0 for the real one.
     film_ns: u64
@@ -294,7 +296,7 @@ priv fn advance_turn(mut s: App) {
     let dt = if s.now_ns > s.last_ns { (s.now_ns - s.last_ns).to_f32() / 1.0e9 } else { 0.0 }
     s.last_ns = s.now_ns
     advance_front(mut s, std.num.min<f32>(dt, 0.04))
-    advance_hand(mut s, std.num.min<f32>(dt, 0.04))
+    advance_hand(mut s, std.num.min<f32>(dt, 0.1))
     if s.turning.len() == 0u64 || s.turning[0].dragging { return }
     let step = std.num.min<f32>(dt, 0.05)
     let gap = s.turning[0].target - s.turning[0].u

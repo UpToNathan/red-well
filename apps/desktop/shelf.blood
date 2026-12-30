@@ -77,7 +77,9 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwe
         for i in 0u64..s.case.loose.len() { s.case.loose[i].to = .Home }
         resettle(mut win, mut s)
         for i in 0u64..s.case.held.len() { s.case.held[i].book = 0u64 }
-        s.case.large = 0u64
+        s.case.large.clear()
+        s.case.reading = 0u64
+        while s.case.lifted.len() > 0u64 { drop_lifted(mut win, mut s, 0u64) }
         s.case.over = .None
         s.case.rested = .None
         s.items = redwell.library.with_away(s.items)
@@ -147,12 +149,15 @@ fn row_of(s: App, k: u64) -> u64 {
 }
 
 /// Lays the shelves out again when the window, the covers or the order changed, keeping the scroll.
-fn fit_shelf(mut s: App) {
+/// True when books are somewhere else now.
+fn fit_shelf(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel } {
     // A compartment is about as wide as in the hand-made drawing it was fitted for.
     let cols = if spines(s) { std.num.max(std.f32.round(s.w / 182.0).to_u64(), 1u64) } else { std.num.max(std.f32.floor((s.w - SIDE * 2.0 + 4.0) / (card(s) + ROOM + 2.0)).to_u64(), 1u64) }
     let want = ShelfFor { w: s.w, h: s.h, covers: s.loaded, cols, arranged: s.arranged, wood: wooden(s), spines: spines(s) }
-    if want == s.shelf_for { return }
+    if want == s.shelf_for { return false }
     let moved = want.cols != s.shelf_for.cols || want.arranged != s.shelf_for.arranged || want.spines != s.shelf_for.spines
+    if moved { keep_still(mut win, mut s) }
+    let sized = want.w != s.shelf_for.w || want.h != s.shelf_for.h
     let at = if want.spines != s.shelf_for.spines { 0i64 } else { s.shelf.offset() }
     s.shelf_for = want
     s.rows.clear()
@@ -172,6 +177,8 @@ fn fit_shelf(mut s: App) {
     s.shelf = build_list(hs, s.h - LIBRARY_HEAD)
     let _ = s.shelf.scroll_to(at)
     if moved && s.keys { show_pick(mut s) }
+    write_labels(win, mut s)
+    moved || sized
 }
 
 /// Shelves of covers.
@@ -296,7 +303,7 @@ priv fn bare(s: App, c: u32) -> u32 { if wooden(s) { redwell.theme.mix(c, 0u32, 
 priv fn draw_head(s: App, mut v: ui.View<Msg>, c: Case) {
     let ink = rgb(c.ink)
     v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: LIBRARY_HEAD }, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.board))), clip_children: true }) }) { mut v =>
-        if wooden(s) && piece_image(s, TOP_ROW, 0u64) is .Some(id) { v.image("wood", ui.Size { w: s.w, h: LIBRARY_HEAD }, id) }
+        if wooden(s) && piece_image(s, TOP_ROW, 0u64) is .Some(i) { v.image("wood", ui.Size { w: s.w, h: LIBRARY_HEAD }, i.0) }
         v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + 8.0, right: SIDE - 2.0, bottom: if wooden(s) { 2.0 } else { 0.0 } } }) { mut v =>
             let far = s.far.line(s.items)
             let count = if s.items.len() == 1u64 { "1 book" } else { "${s.items.len()} books" }
@@ -347,7 +354,7 @@ priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
         for p in 0u64..parts_of(s) {
             let w = if spines(s) { std.num.min(TOGETHER, s.shelf_for.cols - p * TOGETHER).to_f32() * each } else { s.w }
             v.col_ix(p, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
-                if piece_image(s, row, p) is .Some(id) { v.image("p", ui.Size { w, h: high }, id) }
+                if piece_image(s, row, p) is .Some(i) { v.image_styled("p", ui.Size { w, h: high }, i.0, v.style(ui.Style { opacity: i.1 })) }
             }
         }
     }
@@ -355,7 +362,114 @@ priv fn draw_pieces(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
         if !g.gap || g.row != row || g.image.is_none() { continue }
         let x = if spines(s) { g.part.to_f32() * each } else { std.num.max<f32>(std.f32.floor(column_x(s, g.part) - 70.0), 0.0) }
         let w = if spines(s) { each } else { std.num.min<f32>(s.w - x, card(s) + 150.0) }
-        v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image("g", ui.Size { w, h: high }, g.image) }
+        v.row_ix(g.part + 100u64, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x } }) { mut v => v.image_styled("g", ui.Size { w, h: high }, g.image, v.style(ui.Style { opacity: g.seen })) }
+    }
+}
+
+/// A title on the shelves, at its place from the top of the first one.
+@derive(Copy, Eq)
+enum Says { Title, Author, Group, Count }
+struct Label { says: Says, x: f32, y: f32, text: str, voice: Option<f32> }
+
+priv fn font_of(l: Says) -> ui.Font {
+    match l {
+        .Title => ui.Font.sized(T_TEXT, FACE_UI_MEDIUM)
+        .Author | .Count => ui.Font.sized(T_SMALL, FACE_UI)
+        .Group => ui.Font.sized(T_LEAD, FACE_BOOK_BOLD)
+    }
+}
+
+/// Text no wider than `width`, cut short where it has to be.
+priv fn fitted(win: ui.Window, text: str, says: Says, width: f32) -> str needs { ui.WindowHost } {
+    let f = font_of(says)
+    if win.measure_text(text, f.size_pt, f.face, "") <= width { return text.clone() }
+    let lo = 0u64
+    let hi = text.len()
+    let best = "…"
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let end = mid
+        while end > 0u64 && !text.is_char_boundary(end) { end = end - 1u64 }
+        let cut = "${text[0..end].trim()}…"
+        if win.measure_text(cut, f.size_pt, f.face, "") <= width { best = cut; lo = mid } else { hi = mid - 1u64 }
+    }
+    best
+}
+
+/// Writes out the titles of groups, on the wall, and of books, on the boards.
+fn write_labels(win: ui.Window, mut s: App) needs { ui.WindowHost } {
+    s.case.labels.clear()
+    if spines(s) { return }
+    let each = card(s) + ROOM + col_gap(s)
+    let top = 0.0f32
+    for row in 0u64..s.rows.len() {
+        let r = s.rows[row]
+        let k0 = 0u64
+        for x in s.sections {
+            let from = k0
+            k0 = k0 + x.items.len()
+            if x.title.is_empty() || from < r.first || from >= r.end { continue }
+            let room = (std.num.min(k0, r.end) - from).to_f32() * each - col_gap(s) - ROOM
+            let many = x.items.len() > 1u64
+            let at = SIDE + 8.0 + (from - r.first).to_f32() * each
+            let title = fitted(win, x.title, .Group, if many { room - 24.0 } else { room })
+            if many {
+                let f = font_of(.Group)
+                let wide = win.measure_text(title, f.size_pt, f.face, "")
+                s.case.labels.push(Label { says: .Count, x: at + wide + 7.0, y: top + 21.0, text: "${x.items.len()}", voice: .None })
+            }
+            s.case.labels.push(Label { says: .Group, x: at, y: top + 16.0, text: title, voice: .None })
+        }
+        let high = row_h(s, row)
+        for k in r.first..r.end {
+            let it = s.items[s.order[k]]
+            let at = SIDE + (k - r.first).to_f32() * each + 8.0
+            s.case.labels.push(Label { says: .Title, x: at, y: top + high - BOARD + 8.0, text: fitted(win, it.title, .Title, card(s)), voice: .None })
+            s.case.labels.push(Label { says: .Author, x: at, y: top + high - BOARD + 9.0, text: fitted(win, it.author, .Author, card(s) - 18.0), voice: if it.audio.is_empty() { .None } else { .Some(card(s)) } })
+        }
+        top = top + high
+    }
+}
+
+/// The titles that are in a stretch of the shelves, `up` its top.
+priv fn draw_labels(mut v: ui.View<Msg>, labels: Vec<Label>, c: Case, up: f32, high: f32) {
+    let title = v.style(ui.Style { color: .Some(rgb(c.ink)), font: font_of(.Title) })
+    let by = v.style(ui.Style { color: .Some(rgb(c.soft)), font: font_of(.Author) })
+    let group = v.style(ui.Style { color: .Some(rgb(c.name)), font: font_of(.Group) })
+    let count = v.style(ui.Style { color: .Some(rgb(c.name).with_alpha(0.85)), font: font_of(.Count) })
+    for i in 0u64..labels.len() {
+        let l = labels[i]
+        let y = l.y - up
+        if y < 0.0 || y >= high { continue }
+        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: l.x, top: y } }) { mut v =>
+            match l.says {
+                .Title => { v.text("t", l.text, title) }
+                .Group => { v.text("t", l.text, group) }
+                .Count => { v.text("t", l.text, count) }
+                .Author => {
+                    // Under the title, however high that comes out.
+                    v.col("a", ui.Box { w: if l.voice is .Some(w) { .Fixed { pt: w } } else { .Hug }, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("over", " ", title)
+                        v.row("by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("t", l.text, by)
+                            v.space()
+                            if l.voice is .Some(_) { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The last view, over the new one until that is drawn; without one, plain wood.
+priv fn draw_still(s: App, mut v: ui.View<Msg>, c: Case) {
+    let t = s.case.still
+    if !t.on || t.seen <= 0.0 { return }
+    v.stack("still", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { group_opacity: true, opacity: t.seen, clip_children: true }) }) { mut v =>
+        v.row("wall", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(bare(s, c.wall))) }) }) { mut v => v.space() }
+        for i in 0u64..t.pics.len() { lay(mut v, i, t.pics[i].0, t.pics[i].1, (0.0, 0.0), 1.0) }
+        v.stack("names", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { top: LIBRARY_HEAD } }) }) { mut v => draw_labels(mut v, t.labels, c, t.up, s.h) }
     }
 }
 
@@ -384,45 +498,16 @@ priv fn draw_spines(s: App, mut v: ui.View<Msg>, row: u64, high: f32) {
     } }
 }
 
-/// Titles of groups on the wall, and of books on the board.
-priv fn draw_names(s: App, mut v: ui.View<Msg>, row: u64, c: Case) {
+/// What can be clicked on a shelf of covers, and the titles on it.
+priv fn draw_covers(s: App, mut v: ui.View<Msg>, row: u64, high: f32, c: Case) {
     let r = s.rows[row]
-    let each = card(s) + ROOM + col_gap(s)
-    let ink = v.style(ui.Style { color: .Some(rgb(c.ink)), font: ui.Font.sized(T_TEXT, FACE_UI_MEDIUM) })
-    let by = v.style(ui.Style { color: .Some(rgb(c.soft)), font: ui.Font.sized(T_SMALL, FACE_UI) })
-    let k0 = 0u64
-    let g = 0u64
-    for x in s.sections {
-        let from = k0
-        k0 = k0 + x.items.len()
-        g = g + 1u64
-        if x.title.is_empty() || from < r.first || from >= r.end { continue }
-        let room = (std.num.min(k0, r.end) - from).to_f32() * each - col_gap(s) - ROOM
-        v.row_ix(g + 1000u64, ui.Box { w: .Fill, h: .Hug, align: .End, gap: 7.0, pad: ui.Insets { left: SIDE + 8.0 + (from - r.first).to_f32() * each, top: 16.0 } }) { mut v =>
-            let font = ui.Font.sized(T_LEAD, FACE_BOOK_BOLD)
-            let many = x.items.len()
-            v.text("t", fit_text(mut v, x.title, font, if many > 1u64 { room - 24.0 } else { room }), v.style(ui.Style { color: .Some(rgb(c.name)), font }))
-            if many > 1u64 { v.text("n", "${many}", v.style(ui.Style { color: .Some(rgb(c.name).with_alpha(0.85)), font: ui.Font.sized(T_SMALL, FACE_UI) })) }
-        }
-    }
+    v.stack("names", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_labels(mut v, s.case.labels, c, row_top(s, row), high) }
     v.row("books", ui.Box { w: .Fill, h: .Fill, gap: col_gap(s), align: .End, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
-        let k = r.first
-        while k < r.end {
+        for k in r.first..r.end {
             let i = s.order[k]
-            let it = s.items[i]
-            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 }, justify: .End }) { mut v =>
-                v.col("label", ui.Box { w: .Fill, h: .Fixed { pt: BOARD }, gap: 1.0, pad: ui.Insets { left: 8.0, right: ROOM - 8.0, top: 8.0 } }) { mut v =>
-                    v.text("t", fit_text(mut v, it.title, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), card(s)), ink)
-                    v.row("by", ui.Box { w: .Fill, align: .Center }) { mut v =>
-                        v.text("a", fit_text(mut v, it.author, ui.Font.sized(T_SMALL, FACE_UI), card(s) - 18.0), by)
-                        v.space()
-                        if !it.audio.is_empty() { icon(mut v, "voice", .Voice, 11.0, rgb(c.soft)) }
-                    }
-                }
-            }
+            v.col_ix(k, ui.Box { w: .Fixed { pt: card(s) + ROOM }, h: .Fixed { pt: front_size(s, i).h + BOARD + 4.0 } }) { mut v => v.space() }
             v.on_click(.TakeUp(i))
-            v.describe_click_label("Take ${it.title} from the shelf")
-            k = k + 1u64
+            v.describe_click_label("Take ${s.items[i].title} from the shelf")
         }
     }
 }
@@ -444,7 +529,7 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
                     let high = row_h(s, row)
                     v.stack_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
                         draw_pieces(s, mut v, row, high)
-                        if spines(s) { draw_spines(s, mut v, row, high) } else { draw_names(s, mut v, row, c) }
+                        if spines(s) { draw_spines(s, mut v, row, high) } else { draw_covers(s, mut v, row, high, c) }
                     }
                 }
             }
@@ -457,6 +542,7 @@ fn draw_library(s: App, mut v: ui.View<Msg>) {
         }
         draw_hand(s, mut v, false)
         draw_head(s, mut v, c)
+        draw_still(s, mut v, c)
         draw_in_hand(s, mut v)
     }
 }

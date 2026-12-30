@@ -1,6 +1,9 @@
 /// Books off the shelf. One under the pointer or the arrow keys comes out to show its cover; a click
-/// or Enter takes it in hand, where it is opened or put back. Each is a solid thing on its way from
-/// one place to another, drawn anew for every step.
+/// or Enter takes it in hand, where it is opened or put back. While a book turns it is drawn anew for
+/// every step. Otherwise one picture of it is moved and scaled, which costs next to nothing.
+///
+/// A book is never missing and never there twice: the shelf goes on showing it until its loose picture
+/// covers it, and the loose one stays until the shelf shows it again.
 namespace redwell.desktop
 
 @derive(Copy, Eq)
@@ -10,6 +13,14 @@ enum Whereto {
     Hand
     Home
 }
+
+/// A picture of a book, and where it belongs from the zero point of the book's place, in points. `face`
+/// is where the side toward the reader is in it and `around` the whole book, to lay it over the book
+/// when that has moved on.
+@derive(Copy)
+struct Shot { image: ui.ImageId, at: ui.Rect, face: ui.Rect, around: ui.Rect, level: bool, key: u64 }
+
+fn Shot.none() -> Shot { let z = ui.Rect.new(0.0, 0.0, 0.0, 0.0); Shot { image: ui.ImageId.none(), at: z, face: z, around: z, level: false, key: 0u64 } }
 
 struct Loose {
     /// Place in the library.
@@ -26,18 +37,31 @@ struct Loose {
     /// How far it is on its way, 0 to 1, and how long that takes in seconds.
     u: f32
     time: f32
-    image: ui.ImageId
-    /// Where the picture belongs, from the zero point of its place, in points, and how it was made.
-    at: ui.Rect
-    drawn: u64
+    /// Whether it leaves its place empty. A cover that only comes nearer does not.
+    gone: bool
+    /// How much of it is seen: it comes in over the shelf's own picture of it, and goes out the same way.
+    seen: f32
+    /// The picture shown, and a better one that comes in over it, `mix` 0 to 1.
+    shot: Shot
+    next: Shot
+    mix: f32
+    /// The one being drawn.
     job: u32
-    job_at: ui.Rect
-    job_drawn: u64
+    job_shot: Shot
     job_w: u64
     job_h: u64
-    /// Whether the card has its large cover.
-    sharp: bool
+    job_live: bool
+    asked_ns: u64
+    /// Which of the card's large covers it has, from 1.
+    large: u32
 }
+
+/// A picture of a cover that has come nearer, ready before the pointer gets there.
+struct Lifted { item: u64, key: u64, shot: Shot, job: u32, job_w: u64, job_h: u64, used: u64 }
+
+/// A large cover on the card. `book` is its place in the library plus one.
+@derive(Copy)
+struct Large { book: u64, used: u64, none: bool }
 
 fn Loose.home_again(l: Loose) -> bool { l.to == Whereto.Home && l.u >= 1.0 }
 
@@ -47,19 +71,22 @@ fn in_hand(s: App) -> Option<u64> {
     .None
 }
 
-/// Whether anything is on its way, or not yet drawn as it should be.
+/// Whether anything is moving, coming in or going out.
 fn stirring(s: App) -> bool {
-    for l in s.case.loose { if l.u < 1.0 || l.job != 0u32 || l.drawn != l.want() || l.home_again() { return true } }
-    s.case.over != s.case.rested
+    for l in s.case.loose { if l.u < 1.0 || l.home_again() || l.seen < 1.0 || (!l.next.image.is_none() && l.mix < 1.0) { return true } }
+    for p in s.case.pieces { if p.seen < 1.0 && (p.gap || !p.image.is_none()) { return true } }
+    s.case.over != s.case.rested || (s.case.whole && s.case.still.on) || s.case.reading > 0u64
 }
 
-/// A number for how it has to look now: every step on the way is another one, and at rest it is drawn finer.
-priv fn Loose.want(l: Loose) -> u64 {
-    let p = l.now
-    let n = 17u64
-    for v in [p.at.x, p.at.y, p.at.z, p.turn, p.lean, p.eye.x, p.eye.y, p.eye.z] { n = ((n ^ v.to_bits().to_u64()) * 1099511u64 + 977u64) & 0xffffffffffu64 }
-    n * 4u64 + (if l.u >= 1.0 { 1u64 } else { 0u64 }) + (if l.sharp { 2u64 } else { 0u64 })
+/// A number for a pose, to tell whether a picture shows it.
+priv fn pose_key(p: redwell.scene.Pose, extra: u64) -> u64 {
+    let n = (17u64 + extra + extra / 0xffffffu64) & 0xffffffffffu64
+    for v in [p.at.x, p.at.y, p.at.z, p.turn, p.lean, p.eye.x, p.eye.y, p.eye.z, p.out] { n = ((n ^ v.to_bits().to_u64()) * 1099511u64 + 977u64) & 0xffffffffffu64 }
+    n
 }
+
+/// Whether the book turns on its way, so that no picture of it can be used again.
+priv fn Loose.turning(l: Loose) -> bool { l.from.turn - l.goal.turn > 0.02 || l.goal.turn - l.from.turn > 0.02 || l.from.lean - l.goal.lean > 0.02 || l.goal.lean - l.from.lean > 0.02 }
 
 priv fn limit(v: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(v, hi), lo) }
 priv fn soft(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
@@ -99,7 +126,8 @@ priv fn send(mut s: App, i: u64, to: Whereto, time: f32) {
     s.case.loose[i].to = to
     s.case.loose[i].u = 0.0
     s.case.loose[i].time = time
-    if to == Whereto.Home { s.case.loose[i].sharp = false }
+    if to == Whereto.Hand || spines(s) { s.case.loose[i].gone = true }
+    if to != Whereto.Hand { s.case.loose[i].large = 0u32 }
 }
 
 priv fn find_loose(s: App, item: u64) -> Option<u64> {
@@ -112,8 +140,7 @@ priv fn pull(mut s: App, item: u64) -> u64 {
     if find_loose(s, item) is .Some(i) { return i }
     let at = spot_of(s, item)
     let home = home_of(s, item)
-    let zero = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-    s.case.loose.push(Loose { item, row: at.0, col: at.1, size: book_size(s, item), to: .Out, home, from: home, goal: home, now: home, u: 1.0, time: 1.0, image: ui.ImageId.none(), at: zero, drawn: 0u64, job: 0u32, job_at: zero, job_drawn: 0u64, job_w: 0u64, job_h: 0u64, sharp: false })
+    s.case.loose.push(Loose { item, row: at.0, col: at.1, size: book_size(s, item), to: .Out, home, from: home, goal: home, now: home, u: 1.0, time: 1.0, gone: spines(s), seen: 0.0, shot: Shot.none(), next: Shot.none(), mix: 0.0, job: 0u32, job_shot: Shot.none(), job_w: 0u64, job_h: 0u64, job_live: false, asked_ns: 0u64, large: 0u32 })
     s.case.loose.len() - 1u64
 }
 
@@ -177,8 +204,8 @@ priv fn under_pointer(s: App) -> Option<u64> {
 fn tend_hand(mut s: App) {
     let over = if s.keys || s.tuning || s.help { Option<u64>.None } else { under_pointer(s) }
     if over != s.case.over { s.case.over = over; s.case.over_ns = s.now_ns }
-    // Only where the pointer rests, not everything it passes.
-    let rest = if over is .None { 90000000u64 } else { 45000000u64 }
+    // A spine only comes out where the pointer rests, not everywhere it passes.
+    let rest = if !spines(s) { 0u64 } else if over is .None { 90000000u64 } else { 45000000u64 }
     if s.case.over != s.case.rested && s.now_ns >= s.case.over_ns + rest { s.case.rested = s.case.over }
     if in_hand(s) is .Some(h) {
         for i in 0u64..s.case.loose.len() { if i != h && s.case.loose[i].to != Whereto.Home { send(mut s, i, .Home, 0.3) } }
@@ -202,12 +229,16 @@ fn advance_hand(mut s: App, dt: f32) {
     let still = s.settings.turn() == redwell.settings.Turn.None
     for i in 0u64..s.case.loose.len() {
         let l = s.case.loose[i]
-        // Not before its place on the shelf is drawn empty, or there would be two of it.
-        if l.u >= 1.0 || l.drawn == 0u64 || !place_empty(s, l) { continue }
+        if l.shot.image.is_none() { continue }
+        if !l.next.image.is_none() { s.case.loose[i].mix = std.num.min<f32>(l.mix + dt / 0.09, 1.0) }
+        // At home it goes out over the shelf's own picture of it, once that is there.
+        if l.home_again() { if !left_out(s, l.item) { s.case.loose[i].seen = std.num.max<f32>(l.seen - dt / 0.08, 0.0) }; continue }
+        s.case.loose[i].seen = std.num.min<f32>(l.seen + dt / 0.035, 1.0)
+        if l.u >= 1.0 { continue }
         let u = if still { 1.0 } else { std.num.min<f32>(l.u + dt / l.time, 1.0) }
         s.case.loose[i].u = u
         if u >= 1.0 { s.case.loose[i].now = l.goal; continue }
-        let turning = l.from.turn - l.goal.turn > 0.02 || l.goal.turn - l.from.turn > 0.02
+        let turning = l.turning()
         let back = l.goal.out < l.from.out
         let go = if !turning { slowing(u) } else if back { both_ends(limit(u / 0.8, 0.0, 1.0)) } else { slowing(limit((u - 0.16) / 0.84, 0.0, 1.0)) * 0.55 + both_ends(limit((u - 0.1) / 0.8, 0.0, 1.0)) * 0.45 }
         let off = if !turning { slowing(u) } else if back { soft(limit((u - 0.35) / 0.65, 0.0, 1.0)) } else { slowing(limit(u / 0.42, 0.0, 1.0)) }
@@ -216,103 +247,274 @@ fn advance_hand(mut s: App, dt: f32) {
         if turning { p.at.z = p.at.z - 24.0 * std.f32.sin(PI * limit(if back { (u - 0.3) / 0.7 } else { u / 0.62 }, 0.0, 1.0)) }
         s.case.loose[i].now = p
     }
+    for k in 0u64..s.case.pieces.len() {
+        let p = s.case.pieces[k]
+        if p.image.is_none() { continue }
+        s.case.pieces[k].seen = if !p.gap { std.num.min<f32>(p.seen + dt / 0.12, 1.0) } else if p.wanted { std.num.min<f32>(p.seen + dt / 0.05, 1.0) } else { std.num.max<f32>(p.seen - dt / 0.08, 0.0) }
+    }
+    if s.case.whole && s.case.still.on { s.case.still.seen = std.num.max<f32>(s.case.still.seen - dt / 0.16, 0.0) }
 }
 
-/// Whether the picture of its place is without it.
-priv fn place_empty(s: App, l: Loose) -> bool {
-    for p in s.case.pieces { if p.gap && p.row == l.row && p.part == l.col { for x in p.without { if x == l.item { return !p.image.is_none() } } } }
+/// Whether the shelf now shows its place without it.
+priv fn left_out(s: App, item: u64) -> bool {
+    for p in s.case.pieces { if p.gap && !p.image.is_none() && p.seen > 0.0 { for x in p.without { if x == item { return true } } } }
     false
 }
 
-/// Whether others are off the same place.
-priv fn others_out(s: App, l: Loose) -> bool {
-    for m in s.case.loose { if m.item != l.item && m.row == l.row && m.col == l.col && !m.home_again() { return true } }
+/// Where a pose is in points from the zero point of its place: the side toward the reader, and all of it.
+priv fn framed(p: redwell.scene.Pose, size: redwell.scene.Size, k: f32) -> (ui.Rect, ui.Rect) {
+    let f = p.face(size)
+    let x0 = std.num.min<f32>(f[0].0, f[3].0)
+    let x1 = std.num.max<f32>(f[1].0, f[2].0)
+    let o = p.outline(size)
+    (ui.Rect.new(x0 * k, 0.0 - (f[2].1 + f[3].1) * 0.5 * k, (x1 - x0) * k, (f[2].1 + f[3].1 - f[0].1 - f[1].1) * 0.5 * k), ui.Rect.new(o.0 * k, 0.0 - o.3 * k, (o.1 - o.0) * k, (o.3 - o.2) * k))
+}
+priv fn is_level(p: redwell.scene.Pose) -> bool { p.turn > redwell.scene.QUARTER * 0.93 }
+
+/// Where to draw a picture of a book that is somewhere else by now.
+priv fn over_book(shot: Shot, now: redwell.scene.Pose, size: redwell.scene.Size, k: f32) -> ui.Rect {
+    let f = framed(now, size, k)
+    let level = shot.level && is_level(now)
+    let a = if level { shot.face } else { shot.around }
+    let b = if level { f.0 } else { f.1 }
+    let x = b.w / std.num.max<f32>(a.w, 0.01)
+    let y = b.h / std.num.max<f32>(a.h, 0.01)
+    ui.Rect.new(b.x + (shot.at.x - a.x) * x, b.y + (shot.at.y - a.y) * y, shot.at.w * x, shot.at.h * y)
+}
+
+/// Takes up a picture from the card, in place of `old` when there is one.
+priv fn fetch(mut win: ui.Window, job: u32, w: u64, h: u64, old: ui.ImageId) -> Option<ui.ImageId> needs { ui.WindowHost, redwell.scene.Easel } {
+    let px = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let got: redwell.scene.Taken = redwell.scene.Easel.take(job, mut px)
+    if got != redwell.scene.Taken.Done { return .None }
+    .Some(if old.is_none() { win.upload_image(px, w, h) } else { win.replace_image(old, px, w, h) })
+}
+
+/// Asks the card for a picture of a book in a pose; `fine` is how many of the window's dots go into
+/// one of it. Returns its number and what it will show.
+priv fn ask_shot(mut s: App, item: u64, row: u64, col: u64, size: redwell.scene.Size, pose: redwell.scene.Pose, urgent: u32, clean: u32, fine: f32, large: u32) -> (u32, Shot, u64, u64) needs { redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let k = unit(s)
+    let zero = zero_of(s, row, col)
+    let dots = s.case.dots * fine
+    let o = pose.outline(size)
+    // Whole dots of the window, so that the picture is as sharp there as here. What is outside the
+    // window is left out only for a book in hand: others may scroll into it.
+    let hand = pose.out >= 1.0
+    let x0 = std.f32.floor((if hand { std.num.max<f32>(zero.0 + o.0 * k - 2.0, 0.0) } else { zero.0 + o.0 * k - 2.0 }) * dots)
+    let y0 = std.f32.floor((if hand { std.num.max<f32>(zero.1 - o.3 * k - 2.0, 0.0) } else { zero.1 - o.3 * k - 2.0 }) * dots)
+    let x1 = std.f32.ceil((if hand { std.num.min<f32>(zero.0 + o.1 * k + 2.0, s.w) } else { zero.0 + o.1 * k + 2.0 }) * dots)
+    let y1 = std.f32.ceil((if hand { std.num.min<f32>(zero.1 - o.2 * k + 2.0, s.h) } else { zero.1 - o.2 * k + 2.0 }) * dots)
+    if x1 <= x0 + 1.0 || y1 <= y0 + 1.0 { return (0u32, Shot.none(), 0u64, 0u64) }
+    let _ = hold_book(mut s, item)
+    let skin = s.covers[item].skin
+    skin.layer = redwell.scene.LARGE * large + skin.layer
+    let w = (x1 - x0).to_u64()
+    let h = (y1 - y0).to_u64()
+    let t = redwell.scene.Tile { x: 0u64, y: 0u64, w, h, left: (x0 / dots - zero.0) / k, top: (zero.1 - y0 / dots) / k }
+    let parts = redwell.scene.alone(room_of(s, row, col), look_of_case(s), t, dots * k, clean, redwell.scene.Put { pose, size, skin })
+    let id: u32 = redwell.scene.Easel.draw(urgent, w, h, parts)
+    let f = framed(pose, size, k)
+    (id, Shot { image: ui.ImageId.none(), at: ui.Rect.new(x0 / dots - zero.0, y0 / dots - zero.1, w.to_f32() / dots, h.to_f32() / dots), face: f.0, around: f.1, level: is_level(pose), key: 0u64 }, w, h)
+}
+
+/// The picture of a lifted cover, or a wish for one. `urgent` ones are asked for at once.
+fn lift(mut s: App, item: u64, urgent: u32) -> Option<Shot> needs { redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let at = spot_of(s, item)
+    let size = book_size(s, item)
+    let pose = home_of(s, item).nearer(1.045, size, 0.25)
+    let key = pose_key(pose, s.covers[item].version * 64u64 + (if wooden(s) { 1u64 } else { 0u64 }) + (s.case.dots * 1000.0).to_u64() * 4096u64 + s.theme.lamp.to_u64() * 16777216u64)
+    for i in 0u64..s.case.lifted.len() {
+        let c = s.case.lifted[i]
+        if c.item != item || c.key != key { continue }
+        s.case.lifted[i].used = s.case.now
+        return if c.shot.image.is_none() { .None } else { .Some(c.shot) }
+    }
+    let a = ask_shot(mut s, item, at.0, at.1, size, pose, urgent, 3u32, 1.0, 0u32)
+    let shot = a.1
+    shot.key = pose_key(pose, 0u64)
+    s.case.lifted.push(Lifted { item, key, shot, job: a.0, job_w: a.2, job_h: a.3, used: s.case.now })
+    .None
+}
+
+/// Takes up lifted covers that are drawn, and lets go of those nobody was near for a while. The number still
+/// being drawn.
+fn tend_lifted(mut win: ui.Window, mut s: App) -> u64 needs { ui.WindowHost, redwell.scene.Easel } {
+    let busy = 0u64
+    let i = 0u64
+    while i < s.case.lifted.len() {
+        let c = s.case.lifted[i]
+        if c.job != 0u32 {
+            let state: redwell.scene.Taken = redwell.scene.Easel.done(c.job)
+            if state == redwell.scene.Taken.NotYet { busy = busy + 1u64 } else {
+                s.case.lifted[i].job = 0u32
+                if fetch(mut win, c.job, c.job_w, c.job_h, ui.ImageId.none()) is .Some(id) { s.case.lifted[i].shot.image = id }
+            }
+        }
+        if s.case.lifted.len() > 160u64 && c.used + 2u64 < s.case.now && !shown_loose(s, s.case.lifted[i].shot.image) { drop_lifted(mut win, mut s, i); continue }
+        i = i + 1u64
+    }
+    busy
+}
+
+priv fn shown_loose(s: App, id: ui.ImageId) -> bool {
+    for l in s.case.loose { if !id.is_none() && (l.shot.image == id || l.next.image == id) { return true } }
     false
+}
+priv fn is_lifted(s: App, id: ui.ImageId) -> bool {
+    for c in s.case.lifted { if c.shot.image == id { return true } }
+    false
+}
+
+fn drop_lifted(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, redwell.scene.Easel } {
+    let c = s.case.lifted[i]
+    if c.job != 0u32 { redwell.scene.Easel.drop(c.job) }
+    if !c.shot.image.is_none() { win.release_image(c.shot.image) }
+    let _ = try { let _ = s.case.lifted.remove(i)?; true } catch { _ => false }
+}
+
+/// Lets go of a picture, unless it is one of the lifted covers.
+priv fn let_go(mut win: ui.Window, s: App, shot: Shot) needs { ui.WindowHost } { if !shot.image.is_none() && !is_lifted(s, shot.image) { win.release_image(shot.image) } }
+
+priv fn drop_loose(mut win: ui.Window, mut s: App, i: u64) needs { ui.WindowHost, redwell.scene.Easel } {
+    if s.case.loose[i].job != 0u32 { redwell.scene.Easel.drop(s.case.loose[i].job) }
+    let_go(mut win, s, s.case.loose[i].shot)
+    let_go(mut win, s, s.case.loose[i].next)
+    let _ = try { let _ = s.case.loose.remove(i)?; true } catch { _ => false }
 }
 
 /// Takes up the pictures of loose books and asks for the next ones. True when something changed.
-fn draw_loose(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let changed = false
+fn draw_loose(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, Reader, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let changed = take_large(mut s)
     let i = 0u64
     while i < s.case.loose.len() {
         let l = s.case.loose[i]
-        // Home again: the shelf shows it once more, so the loose one can go.
-        if l.home_again() && l.drawn == l.want() && (!others_out(s, l) || !place_empty(s, l)) {
-            let id = l.image
-            let job = l.job
-            if job != 0u32 { redwell.scene.Easel.drop(job) }
-            if !id.is_none() { win.release_image(id) }
-            let row = l.row
-            let col = l.col
-            let last = !others_out(s, l)
-            let _ = try { let _ = s.case.loose.remove(i)?; true } catch { _ => false }
-            if last { for k in 0u64..s.case.pieces.len() { if s.case.pieces[k].gap && s.case.pieces[k].row == row && s.case.pieces[k].part == col { drop_piece(mut win, mut s, k); break } } }
-            changed = true
-            continue
-        }
+        if l.home_again() && (l.seen <= 0.0 || l.shot.image.is_none()) { drop_loose(mut win, mut s, i); changed = true; continue }
         if l.job != 0u32 {
-            let px = Vec.filled<u8>(l.job_w * l.job_h * 4u64, 0u8)
-            match redwell.scene.Easel.take(l.job, mut px) {
-                .NotYet => {}
-                .Lost => { s.case.loose[i].job = 0u32; s.case.loose[i].drawn = l.job_drawn }
-                .Done => {
-                    s.case.loose[i].image = if l.image.is_none() { win.upload_image(px, l.job_w, l.job_h) } else { win.replace_image(l.image, px, l.job_w, l.job_h) }
-                    s.case.loose[i].at = l.job_at
-                    s.case.loose[i].drawn = l.job_drawn
-                    s.case.loose[i].job = 0u32
-                    changed = true
+            let state: redwell.scene.Taken = redwell.scene.Easel.done(l.job)
+            if state != redwell.scene.Taken.NotYet {
+                s.case.loose[i].job = 0u32
+                let own = l.job_live && l.next.image.is_none() && !l.shot.image.is_none() && !is_lifted(s, l.shot.image)
+                if fetch(mut win, l.job, l.job_w, l.job_h, if own { l.shot.image } else { ui.ImageId.none() }) is .Some(id) {
+                    let shot = l.job_shot
+                    shot.image = id
+                    if l.job_live {
+                        // How long a step takes decides how fine the next one is.
+                        let ns = (s.now_ns - std.num.min(l.asked_ns, s.now_ns)).to_f32() / (l.job_w * l.job_h).to_f32()
+                        s.case.pace = s.case.pace * 0.7 + ns * 0.3
+                        if !own { let_go(mut win, s, l.shot) }
+                        if !l.next.image.is_none() { let_go(mut win, s, l.next); s.case.loose[i].next = Shot.none() }
+                        s.case.loose[i].shot = shot
+                    } else { show_next(mut win, mut s, i, shot) }
                 }
+                changed = true
             }
         }
-        if s.case.loose[i].job == 0u32 && s.case.loose[i].drawn != s.case.loose[i].want() { ask_loose(mut s, i) }
+        if s.case.loose[i].mix >= 1.0 && !s.case.loose[i].next.image.is_none() {
+            let_go(mut win, s, s.case.loose[i].shot)
+            s.case.loose[i].shot = s.case.loose[i].next
+            s.case.loose[i].next = Shot.none()
+            changed = true
+        }
+        if s.case.loose[i].job == 0u32 { changed = ask_loose(mut win, mut s, i) || changed }
         i = i + 1u64
     }
     changed
 }
 
-/// Asks for the picture of a loose book as it is now: only the part that is inside the window.
-priv fn ask_loose(mut s: App, i: u64) needs { redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let l = s.case.loose[i]
-    let k = unit(s)
-    let zero = zero_of(s, l.row, l.col)
-    let dots = s.case.dots
-    let o = l.now.outline(l.size)
-    // Whole dots of the window, so that the picture is as sharp there as here.
-    let x0 = std.f32.floor(std.num.max<f32>(zero.0 + o.0 * k - 2.0, 0.0) * dots)
-    let y0 = std.f32.floor(std.num.max<f32>(zero.1 - o.3 * k - 2.0, 0.0) * dots)
-    let x1 = std.f32.ceil(std.num.min<f32>(zero.0 + o.1 * k + 2.0, s.w) * dots)
-    let y1 = std.f32.ceil(std.num.min<f32>(zero.1 - o.2 * k + 2.0, s.h) * dots)
-    let want = l.want()
-    if x1 <= x0 + 1.0 || y1 <= y0 + 1.0 { s.case.loose[i].drawn = want; return }
-    let _ = hold_book(mut s, l.item)
-    let skin = s.covers[l.item].skin
-    if l.sharp { skin.layer = redwell.scene.LARGE + skin.layer }
-    let w = (x1 - x0).to_u64()
-    let h = (y1 - y0).to_u64()
-    let t = redwell.scene.Tile { x: 0u64, y: 0u64, w, h, left: (x0 / dots - zero.0) / k, top: (zero.1 - y0 / dots) / k }
-    let parts = redwell.scene.alone(room_of(s, l.row, l.col), look_of_case(s), t, dots * k, if l.u >= 1.0 { 3u32 } else { 2u32 }, redwell.scene.Put { pose: l.now, size: l.size, skin })
-    let id: u32 = redwell.scene.Easel.draw(9u32, w, h, parts)
-    s.case.loose[i].job = id
-    s.case.loose[i].job_drawn = want
-    s.case.loose[i].job_at = ui.Rect.new(x0 / dots - zero.0, y0 / dots - zero.1, w.to_f32() / dots, h.to_f32() / dots)
-    s.case.loose[i].job_w = w
-    s.case.loose[i].job_h = h
-    if id == 0u32 { s.case.loose[i].drawn = want }
+/// Brings a better picture in over the one shown.
+priv fn show_next(mut win: ui.Window, mut s: App, i: u64, shot: Shot) needs { ui.WindowHost } {
+    if s.case.loose[i].shot.image.is_none() { s.case.loose[i].shot = shot; return }
+    let_go(mut win, s, s.case.loose[i].next)
+    s.case.loose[i].next = shot
+    s.case.loose[i].mix = 0.0
 }
 
-/// Once a book is before the reader: its cover at full size, which takes a moment to read.
-fn sharpen(mut s: App) -> bool needs { redwell.scene.Easel, std.sys.Fs } {
-    for i in 0u64..s.case.loose.len() {
-        let l = s.case.loose[i]
-        if l.sharp || l.u < 1.0 || l.to != Whereto.Hand || l.drawn != l.want() { continue }
-        if s.case.large == l.item + 1u64 { s.case.loose[i].sharp = true; return true }
-        s.case.large = l.item + 1u64
-        let .Some(t) = load_cover(s.items[l.item]) else { continue }
-        redwell.scene.Easel.hold_large(redwell.scene.whole_cover(redwell.scene.Picture { w: t.w.to_u64(), h: t.h.to_u64(), rgba: t.rgba }))
-        s.case.loose[i].sharp = true
+/// Asks for the picture a loose book needs next, if any. True when one was there already.
+priv fn ask_loose(mut win: ui.Window, mut s: App, i: u64) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let l = s.case.loose[i]
+    if l.home_again() { return false }
+    let have = if l.next.image.is_none() { l.shot.key } else { l.next.key }
+    if l.u < 1.0 && l.turning() {
+        let key = pose_key(l.now, 1u64)
+        if l.shot.key == key { return false }
+        // As fine as can be drawn in time for the next step; at rest it is always as fine as the window.
+        let o = l.now.outline(l.size)
+        let k = unit(s) * s.case.dots
+        let takes = s.case.pace * (o.1 - o.0) * k * (o.3 - o.2) * k
+        let fine = if takes <= 9.0e6 { 1.0 } else if takes <= 1.6e7 { 0.75 } else { 0.5 }
+        let a = ask_shot(mut s, l.item, l.row, l.col, l.size, l.now, 9u32, 2u32, fine, 0u32)
+        s.case.loose[i].job = a.0
+        s.case.loose[i].job_shot = a.1
+        s.case.loose[i].job_shot.key = key
+        s.case.loose[i].job_w = a.2
+        s.case.loose[i].job_h = a.3
+        s.case.loose[i].job_live = true
+        s.case.loose[i].asked_ns = s.now_ns
+        return false
+    }
+    if !spines(s) && l.to != Whereto.Hand {
+        // Near its place it is one of the lifted covers. On the way home the change is made when it is small again.
+        if have == pose_key(l.home.nearer(1.045, l.size, 0.25), 0u64) || (l.to == Whereto.Home && !l.shot.image.is_none() && l.u < 0.35) { return false }
+        let .Some(shot) = lift(mut s, l.item, 9u32) else { return false }
+        if shot.key == have { return false }
+        show_next(mut win, mut s, i, shot)
         return true
     }
+    if l.shot.image.is_none() {
+        // Straight from the shelf into the hand: how it stands there comes first.
+        if !spines(s) { if lift(mut s, l.item, 9u32) is .Some(shot) { s.case.loose[i].shot = shot; return true }; return false }
+    }
+    if l.to == Whereto.Home { return false }
+    let n = if l.to == Whereto.Hand { large_of(s, l.item) } else { 0u32 }
+    // Its large cover is on its way: one picture with that, not two.
+    if l.to == Whereto.Hand && n == 0u32 && reading_large(s, l.item) { return false }
+    let key = pose_key(l.goal, n.to_u64() * 8u64)
+    if have == key { return false }
+    let a = ask_shot(mut s, l.item, l.row, l.col, l.size, l.goal, 8u32, 3u32, 1.0, n)
+    s.case.loose[i].job = a.0
+    s.case.loose[i].job_shot = a.1
+    s.case.loose[i].job_shot.key = key
+    s.case.loose[i].job_w = a.2
+    s.case.loose[i].job_h = a.3
+    s.case.loose[i].job_live = false
+    s.case.loose[i].large = n
+    if a.0 == 0u32 { s.case.loose[i].shot.key = key }
     false
+}
+
+/// The large cover the card has of a book, from 1; 0 when it has none.
+priv fn large_of(s: App, item: u64) -> u32 {
+    for i in 0u64..s.case.large.len() { if s.case.large[i].book == item + 1u64 && !s.case.large[i].none { return i.to_u32() + 1u32 } }
+    0u32
+}
+priv fn reading_large(s: App, item: u64) -> bool { s.case.reading == item + 1u64 }
+
+/// Has the large cover of a book read, once: when it rests before the reader or is taken in hand.
+priv fn want_large(mut s: App, item: u64) needs { Reader, std.sys.Env } {
+    if s.case.reading != 0u64 { return }
+    for i in 0u64..s.case.large.len() { if s.case.large[i].book == item + 1u64 { s.case.large[i].used = s.case.now; return } }
+    s.case.reading = item + 1u64
+    Reader.ask(Wish { key: s.items[item].key.clone(), from: source_of(s.items[item]) })
+}
+
+priv fn take_large(mut s: App) -> bool needs { Reader, redwell.scene.Easel, std.sys.Env } {
+    for l in s.case.loose { if l.to == Whereto.Hand || (l.to == Whereto.Out && l.u >= 1.0) { want_large(mut s, l.item) } }
+    let .Some(r) = Reader.take() else { return false }
+    let item = s.case.reading
+    s.case.reading = 0u64
+    if item == 0u64 || item > s.items.len() || s.items[item - 1u64].key != r.key { return true }
+    while s.case.large.len() < redwell.scene.LARGES { s.case.large.push(Large { book: 0u64, used: 0u64, none: false }) }
+    let best = 0u64
+    let used = 0xffffffffffffffffu64
+    for i in 0u64..s.case.large.len() {
+        let taken = false
+        for l in s.case.loose { if l.large == i.to_u32() + 1u32 { taken = true } }
+        if !taken && s.case.large[i].used < used { best = i; used = s.case.large[i].used }
+    }
+    let none = r.cover is .None
+    s.case.large[best] = Large { book: item, used: s.case.now, none }
+    if r.cover is .Some(c) { redwell.scene.Easel.hold_large(best.to_u32() + 1u32, c) }
+    true
 }
 
 /// The shelves moved under the books: those on their way are put back at once, and the one in hand
@@ -334,12 +536,12 @@ fn resettle(mut win: ui.Window, mut s: App) needs { ui.WindowHost, redwell.scene
             s.case.loose[i].from = goal
             s.case.loose[i].goal = if leaving { s.case.loose[i].home } else { goal }
             s.case.loose[i].u = if leaving { 0.0 } else { 1.0 }
+            if s.case.loose[i].job != 0u32 { redwell.scene.Easel.drop(s.case.loose[i].job); s.case.loose[i].job = 0u32 }
+            s.case.loose[i].gone = true
             i = i + 1u64
             continue
         }
-        if s.case.loose[i].job != 0u32 { redwell.scene.Easel.drop(s.case.loose[i].job) }
-        if !s.case.loose[i].image.is_none() { win.release_image(s.case.loose[i].image) }
-        let _ = try { let _ = s.case.loose.remove(i)?; true } catch { _ => false }
+        drop_loose(mut win, mut s, i)
     }
     let k = 0u64
     while k < s.case.pieces.len() { if s.case.pieces[k].gap { drop_piece(mut win, mut s, k) } else { k = k + 1u64 } }
@@ -352,15 +554,23 @@ fn draw_hand(s: App, mut v: ui.View<Msg>, held: bool) {
         for pass in [Whereto.Home, .Out, .Hand] {
             for i in 0u64..s.case.loose.len() {
                 let l = s.case.loose[i]
-                if l.to != pass || (pass == Whereto.Hand) != held || l.image.is_none() { continue }
+                if l.to != pass || (pass == Whereto.Hand) != held || l.shot.image.is_none() { continue }
                 let zero = zero_of(s, l.row, l.col)
-                // At the very start its own shadow is still on it: the shelf's picture fades over.
-                let see = v.style(ui.Style { opacity: if l.home_again() { 0.0 } else { std.num.min<f32>(l.now.out * 14.0, 1.0) } })
-                v.row_ix(l.item, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(zero.0 + l.at.x, 0.0), top: std.num.max<f32>(zero.1 + l.at.y, 0.0) } }) { mut v =>
-                    v.image_styled("b", ui.Size { w: l.at.w, h: l.at.h }, l.image, see)
-                }
+                let k = unit(s)
+                lay(mut v, l.item * 2u64, l.shot.image, over_book(l.shot, l.now, l.size, k), zero, l.seen)
+                if !l.next.image.is_none() { lay(mut v, l.item * 2u64 + 1u64, l.next.image, over_book(l.next, l.now, l.size, k), zero, l.seen * l.mix) }
             }
         }
+    }
+}
+
+/// A picture at its place in the window, also where that begins outside of it: it ends where the box does.
+priv fn lay(mut v: ui.View<Msg>, id: u64, image: ui.ImageId, r: ui.Rect, zero: (f32, f32), alpha: f32) {
+    let right = zero.0 + r.x + r.w
+    let bottom = zero.1 + r.y + r.h
+    if right <= 0.0 || bottom <= 0.0 { return }
+    v.col_ix(id, ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: bottom }, align: .End, justify: .End }) { mut v =>
+        v.image_styled("b", ui.Size { w: r.w, h: r.h }, image, v.style(ui.Style { opacity: alpha }))
     }
 }
 
