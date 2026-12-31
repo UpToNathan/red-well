@@ -10,7 +10,7 @@ and turns the pages for you.
 
 | System | |
 |---|---|
-| Linux, x64 and arm64 | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), Wayland, Vulkan |
+| Linux, x64 and arm64 | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), Wayland or X11, Vulkan |
 | macOS 15 and newer, Apple silicon and Intel | |
 | Windows 10 and 11 | no linking of voices to texts |
 

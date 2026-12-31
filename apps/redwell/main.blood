@@ -29,9 +29,10 @@ const HELP: str = """
 priv fn for_terminal(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env } {
     let asked = args.len() > 0u64 && args[0] == "--tui"
     let shot = args.len() > 0u64 && args[0] == "--shot"
-    // macOS and Windows always have one, unless this is a terminal on another computer.
+    // macOS and Windows always have one, unless this is a terminal on another computer. An X11 desktop
+    // that such a terminal brings along would be too slow for this.
     let far = (std.sys.Env.var("SSH_CONNECTION") ?? "") != ""
-    let display = if redwell.system.native() { !far } else { (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != "" }
+    let display = if redwell.system.native() { !far } else { (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != "" || (!far && (std.sys.Env.var("DISPLAY") ?? "") != "") }
     if !asked && (display || shot) { return .None }
     let rest = Vec.new<str>()
     for i in (if asked { 1u64 } else { 0u64 })..args.len() { rest.push(args[i].clone()) }

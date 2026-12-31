@@ -5,7 +5,7 @@ and turns the pages for you. Written in [Blood](https://github.com/anomalyco/blo
 
 Your books stand on wooden shelves, covers or spines facing you, drawn from the files themselves. There
 is a desktop app and a terminal app, both driven by keyboard, and your other computers can read from
-the same library.
+the same library. The desktop app also takes a mouse, a touchpad or a finger on a touchscreen.
 
     redwell            desktop app, or the terminal app where there is no display
     redwell --tui      terminal app
@@ -39,7 +39,7 @@ cannot link voices to texts yet, but shows the links a server with Linux or macO
 ### npm
     npm install -g redwell
 
-Or the same with bun, pnpm or yarn. For Linux (glibc 2.35 or newer, Wayland, Vulkan), macOS 15 or newer, and
+Or the same with bun, pnpm or yarn. For Linux (glibc 2.35 or newer, Wayland or X11, Vulkan), macOS 15 or newer, and
 Windows 10 and 11.
 
 ### Download
