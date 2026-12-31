@@ -1,7 +1,7 @@
 /// Says why an audiobook cannot be opened: `redwell-check FILE...`.
 Package {
     name: "redwell-check"
-    version: "0.1.4"
+    version: "0.1.5"
     src: "."
     entry: "redwell.check.main"
     ffi: Ffi {}
