@@ -9,7 +9,7 @@ also works where install scripts are blocked. Arguments, signals and exit codes 
 | `redwell` | all; needs Node 18 or newer, or Bun in its place (`bunx --bun redwell`) |
 | `redwell-linux-x64`, `redwell-linux-arm64` | glibc 2.35 or newer; the desktop's libraries come from the system, and missing ones are named |
 | `redwell-darwin-arm64`, `redwell-darwin-x64` | macOS 15 or newer |
-| `redwell-win32-x64` | Windows 10 and 11, also on ARM |
+| `redwell-windows-x64` | Windows 10 and 11, also on ARM |
 
 ## Making and trying them
     blood build apps/redwell -o target/redwell

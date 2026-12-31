@@ -5,8 +5,7 @@ const { spawn, spawnSync } = require("node:child_process")
 const path = require("node:path")
 
 // Windows on ARM runs programs for x64.
-const cpu = process.platform === "win32" ? "x64" : process.arch
-const system = `${process.platform}-${cpu}`
+const system = process.platform === "win32" ? "windows-x64" : `${process.platform}-${process.arch}`
 const name = `${require("./package.json").name}-${system}`
 const exe = process.platform === "win32" ? "redwell.exe" : "redwell"
 

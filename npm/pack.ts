@@ -7,13 +7,14 @@ import path from "node:path"
 
 // A scope would go here: "@scope/redwell".
 const NAME = "redwell"
-// Named as Node names them, so that redwell.cjs finds its package without a table.
+// Named as Node names them, so that redwell.cjs finds its package without a table; but npm takes names
+// that end in win32-x64 for spam.
 const TARGETS: Record<string, { name: string; os: string; cpu: string[]; libc?: string[] }> = {
   "linux-x64": { name: "linux-x64", os: "linux", cpu: ["x64"], libc: ["glibc"] },
   "linux-arm64": { name: "linux-arm64", os: "linux", cpu: ["arm64"], libc: ["glibc"] },
   "macos-x64": { name: "darwin-x64", os: "darwin", cpu: ["x64"] },
   "macos-arm64": { name: "darwin-arm64", os: "darwin", cpu: ["arm64"] },
-  "windows-x64": { name: "win32-x64", os: "win32", cpu: ["x64", "arm64"] },
+  "windows-x64": { name: "windows-x64", os: "win32", cpu: ["x64", "arm64"] },
 }
 
 const here = import.meta.dir
