@@ -7,7 +7,7 @@ pub struct AudioError {
     pub code: i32
 }
 
-/// A single output stream. The app's `main` provides a layer (`AudioSink.Pulse`); the stream is
+/// A single output stream. The app's `main` provides a layer (`AudioSink.Native`); the stream is
 /// opened by `start` and closed when the layer ends. (Only `main` may provide FFI-backed layers.)
 pub service AudioSink {
     /// Opens the output stream in this format, closing any earlier one (the clock restarts at 0).
@@ -28,8 +28,8 @@ pub service AudioSink {
     fn queued_bytes() -> u64
 }
 
-/// Native calls implemented in `linux/audio_pulse.c`.
-extern service PulseSys {
+/// Native calls, implemented once for each system: `linux/`, `mac/` and `win/`.
+extern service AudioSys {
     fn open(rate: u32, channels: u32, latency_ms: u32) -> i32 = "redwell_audio_open"
     fn write(bytes: [u8]) -> u64 = "redwell_audio_write"
     fn set_paused(paused: u32) = "redwell_audio_set_paused"
@@ -41,23 +41,23 @@ extern service PulseSys {
     fn close() = "redwell_audio_close"
 }
 
-priv fn open_checked(rate: u32, channels: u32, latency_ms: u32) needs { PulseSys } fails { AudioError } {
-    let rc: i32 = PulseSys.open(rate, channels, latency_ms)
+priv fn open_checked(rate: u32, channels: u32, latency_ms: u32) needs { AudioSys } fails { AudioError } {
+    let rc: i32 = AudioSys.open(rate, channels, latency_ms)
     if rc != 0 { fail AudioError { code: rc } }
 }
 
-priv fn close_stream() needs { PulseSys } {
-    PulseSys.close()
+priv fn close_stream() needs { AudioSys } {
+    AudioSys.close()
 }
 
-pub layer AudioSink.Pulse(latency_ms: u32): AudioSink needs { PulseSys } {
+pub layer AudioSink.Native(latency_ms: u32): AudioSink needs { AudioSys } {
     defer close_stream()
     fn start(rate: u32, channels: u32) fails { AudioError } { open_checked(rate, channels, latency_ms)? }
-    fn write(bytes: [u8]) -> u64 { PulseSys.write(bytes) }
-    fn set_paused(paused: bool) { PulseSys.set_paused(if paused { 1u32 } else { 0u32 }) }
-    fn set_volume(percent: u32) { PulseSys.set_volume(percent) }
-    fn flush() { PulseSys.flush() }
-    fn drain() { PulseSys.drain() }
-    fn frames_played() -> u64 { PulseSys.frames_played() }
-    fn queued_bytes() -> u64 { PulseSys.queued_bytes() }
+    fn write(bytes: [u8]) -> u64 { AudioSys.write(bytes) }
+    fn set_paused(paused: bool) { AudioSys.set_paused(if paused { 1u32 } else { 0u32 }) }
+    fn set_volume(percent: u32) { AudioSys.set_volume(percent) }
+    fn flush() { AudioSys.flush() }
+    fn drain() { AudioSys.drain() }
+    fn frames_played() -> u64 { AudioSys.frames_played() }
+    fn queued_bytes() -> u64 { AudioSys.queued_bytes() }
 }

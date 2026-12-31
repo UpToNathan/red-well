@@ -16,7 +16,7 @@ pub enum Taken { NotYet, Done, Lost }
 pub service Easel {
     /// Whether pictures can be drawn. The first call makes the card ready, in the background.
     fn ready() -> Ready
-    /// Wakes the window when a picture is there: readable until `ready` is asked for.
+    /// Wakes the window when a picture is there: readable until `ready` is asked for. Only on Linux.
     fn bell() -> Option<i32>
     /// Gives the card a book's pictures, in place `layer`.
     fn hold(layer: u32, look: Look)

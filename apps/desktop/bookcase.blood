@@ -137,7 +137,7 @@ fn Bookcase.forget(mut b: Bookcase) {
 }
 
 /// Whether the shelves show spines, not covers.
-fn spines(s: App) -> bool { s.settings.pick(.View) == 1u64 }
+fn spines(s: App) -> bool { s.settings.pick(.View) == 1u64 && !s.case.broken }
 
 fn letters_of(s: App, i: u64) -> f32 { s.covers[i].pages * LETTERS_PER_PAGE }
 
@@ -346,7 +346,7 @@ priv fn facts(s: App, i: u64) -> redwell.scene.Facts {
 /// Works out how a book looks, from its cover and its names.
 priv fn look_at(mut s: App, i: u64) -> redwell.scene.Look needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if s.case.faces.len() == 0u64 {
-        s.case.faces.push(redwell.scene.Type { serif: face_file("${redwell.settings.DEFAULT_FONT},serif:semibold").0, sans: face_file("Bellona Sans,sans-serif:semibold").0, other: Vec.new<u8>(), other_index: 0u32 })
+        s.case.faces.push(if redwell.system.native() { redwell.scene.Type { serif: first_file([redwell.settings.DEFAULT_FONT, "Georgia"], 600u32, .None).0, sans: first_file(["Bellona Sans", "Segoe UI", "Arial"], 600u32, .None).0, other: Vec.new<u8>(), other_index: 0u32 } } else { redwell.scene.Type { serif: face_file("${redwell.settings.DEFAULT_FONT},serif:semibold").0, sans: face_file("Bellona Sans,sans-serif:semibold").0, other: Vec.new<u8>(), other_index: 0u32 } })
     }
     let f = facts(s, i)
     let faces = s.case.faces[0]
@@ -357,11 +357,11 @@ priv fn look_at(mut s: App, i: u64) -> redwell.scene.Look needs { std.sys.Fs, st
 }
 
 /// The faces for a book in another alphabet, by one of its letters.
-priv fn face_with(mut s: App, c: u32, one: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+priv fn face_with(mut s: App, c: u32, one: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     for k in 1u64..s.case.faces.len() { if redwell.scene.covers(s.case.faces[k].other, s.case.faces[k].other_index, one) { return k } }
     // Letters that no face has are looked for once.
     for p in s.case.scripts { if p.0 == c / 128u32 { return p.1 } }
-    let other = face_file("serif:semibold:charset=${std.text.fmt_hex_u64(c.to_u64(), 4u64)}")
+    let other = if redwell.system.native() { with_letter(c) } else { face_file("serif:semibold:charset=${std.text.fmt_hex_u64(c.to_u64(), 4u64)}") }
     s.case.faces.push(redwell.scene.Type { serif: s.case.faces[0].serif.clone(), sans: s.case.faces[0].sans.clone(), other: other.0, other_index: other.1 })
     s.case.scripts.push((c / 128u32, s.case.faces.len() - 1u64))
     s.case.faces.len() - 1u64
@@ -399,11 +399,29 @@ fn measure(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
+/// Where shelves cannot be drawn: the covers by themselves, one at a time, near what is in view.
+priv fn show_flat(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let shown = s.shelf.shown()
+    for row in 0u64..s.rows.len() {
+        let near = row + 2u64 >= shown.first && row < shown.end + 2u64
+        for n in s.rows[row].first..s.rows[row].end {
+            let i = s.order[n]
+            if !near && !s.covers[i].image.is_none() { win.release_image(s.covers[i].image); s.covers[i].image = ui.ImageId.none(); s.covers[i].flat_tried = false }
+            if !near || s.covers[i].flat_tried { continue }
+            s.covers[i].flat_tried = true
+            s.waiting = true
+            if load_thumb(s.items[i]) is .Some(t) { s.covers[i].image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64()) }
+            return true
+        }
+    }
+    false
+}
+
 /// Takes up finished pictures and asks for the ones that are missing. True when the window looks
 /// different now; `s.waiting` says whether there is more to do right away.
 fn tend_case(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let ready: redwell.scene.Ready = redwell.scene.Easel.ready()
-    if ready == redwell.scene.Ready.Never { s.case.broken = true; s.case.whole = true; s.case.busy = false; s.case.shift.out = 1.0; end_still(mut win, mut s); return false }
+    if ready == redwell.scene.Ready.Never { s.case.broken = true; s.case.whole = true; s.case.busy = false; s.case.shift.out = 1.0; end_still(mut win, mut s); return show_flat(mut win, mut s) }
     for id in s.case.orphans { redwell.scene.Easel.drop(id) }
     s.case.orphans.clear()
     let changed = false

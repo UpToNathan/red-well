@@ -32,7 +32,7 @@ pub fn link_next(item: redwell.library.Item, at_ns: i64) -> str needs { std.sys.
     match now.why {
         "paused" => "Linking is paused. `redwell map resume` goes on."
         "battery" => "${item.title} is linked once this computer is plugged in."
-        "hex" => "Linking voice to text needs Hex on this computer."
+        "hex" => if std.os.target() is .Windows { "Voices cannot be linked to texts on Windows yet, only on a server with Linux or macOS." } else { "Linking voice to text needs Hex on this computer." }
         _ => if redwell.library.links().len() > 0u64 { "No server is linking books now; ${item.title} is first in line." } else { "A server links voice to text: start `redwell serve`." }
     }
 }

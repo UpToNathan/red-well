@@ -4,11 +4,33 @@
 /// `map` is about linking voices to texts.
 namespace redwell
 
+/// The same number as in package.blood, which is the one that counts; `npm/pack.ts` compares them.
+const VERSION: str = "0.1.0"
+
+const HELP: str = """
+    Reads EPUBs, plays M4B audiobooks, and highlights each word as it is read aloud.
+
+    redwell [FOLDER or BOOK ...]   the desktop app, or the terminal app where there is no display
+    redwell --tui [...]            the terminal app
+    redwell serve [FOLDER ...]     share this computer's library with your other computers
+    redwell pair                   on the server: show a code for one more computer
+    redwell connect HOST CODE      on the other computer: use that library
+    redwell disconnect NAME        stop using it
+    redwell devices                who may use this library
+    redwell forget NAME            no longer let that one in
+    redwell map                    how far linking voices to texts is
+    redwell --version
+
+    A folder is added to the library, a book is opened. Press ? in either app for its keys.
+    """
+
 /// The arguments after `--tui`, or nothing when the desktop app should open.
 priv fn for_terminal(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env } {
     let asked = args.len() > 0u64 && args[0] == "--tui"
     let shot = args.len() > 0u64 && args[0] == "--shot"
-    let display = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
+    // macOS and Windows always have one, unless this is a terminal on another computer.
+    let far = (std.sys.Env.var("SSH_CONNECTION") ?? "") != ""
+    let display = if redwell.system.native() { !far } else { (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != "" }
     if !asked && (display || shot) { return .None }
     let rest = Vec.new<str>()
     for i in (if asked { 1u64 } else { 0u64 })..args.len() { rest.push(args[i].clone()) }
@@ -26,9 +48,15 @@ priv fn command(args: Vec<str>) -> Option<(str, Vec<str>)> {
     .Some((args[0].clone(), args.slice(1u64, args.len())))
 }
 
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${text}\n")?; 0u8 } catch { _ => 1u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() > 0u64 && (args[0] == "--help" || args[0] == "-h") { return say(HELP) }
+        if args.len() > 0u64 && args[0] == "--version" { return say(VERSION) }
         if command(args) is .Some(c) {
             match c.0 {
                 "serve" => { return redwell.server.serve(c.1) }
@@ -56,7 +84,7 @@ pub fn main() -> u8 {
             }
         }
         if for_terminal(args) is .Some(rest) {
-            return provide { redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32), std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
+            return provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
         }
         // The desktop app, and beside it a thread that reads what would hold the window up.
         let asked = std.sync.Channel.new<redwell.desktop.Wish>(8u64)
@@ -65,7 +93,7 @@ pub fn main() -> u8 {
         provide { std.tasks.PoolTasks } {
             scope {
                 let reader = fork { redwell.desktop.read_all(asked, made) }
-                provide { redwell.audio.PulseSys, redwell.audio.AudioSink.Pulse(100u32), ui.WindowHost, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
+                provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), ui.WindowHost, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
                     code = redwell.desktop.run(args)
                 }
                 std.sync.Channel.close(asked)

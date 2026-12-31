@@ -2,14 +2,14 @@ namespace redwell.server
 
 test "a device is known by its token until it is forgotten" {
     provide { std.sys.Host } {
-        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/redwell-test-${std.sys.Clock.now()}"
+        let dir = "${std.sys.temp_dir()}/redwell-test-${std.sys.Clock.now()}"
         provide { std.sys.Env.Test } {
-            std.sys.Env.Test.set("XDG_STATE_HOME", dir)
+            std.sys.Env.Test.set(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "XDG_STATE_HOME" }, dir)
             ensure_keys()?
             let key = std.sys.Fs.read("${server_dir()}/key.pem")?
             ensure_keys()?
             assert std.sys.Fs.read("${server_dir()}/key.pem")? == key
-            assert (std.sys.Fs.stat("${server_dir()}/key.pem")?.mode & 0o777u16) == 0o600u16
+            if !(std.os.target() is .Windows) { assert (std.sys.Fs.stat("${server_dir()}/key.pem")?.mode & 0o777u16) == 0o600u16 }
             let a = add_device("laptop")?
             let b = add_device("\x1b[31mphone\n")?
             assert a != b
@@ -29,11 +29,11 @@ test "a device is known by its token until it is forgotten" {
 
 test "a private file is written where there is no folder yet" {
     provide { std.sys.Host } {
-        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/redwell-private-${std.sys.Clock.now()}"
+        let dir = "${std.sys.temp_dir()}/redwell-private-${std.sys.Clock.now()}"
         redwell.library.write_private("${dir}/state/redwell/link.json", std.bytes.of_str("one"))?
         redwell.library.write_private("${dir}/state/redwell/link.json", std.bytes.of_str("two"))?
         assert std.sys.Fs.read_text("${dir}/state/redwell/link.json")? == "two"
-        assert (std.sys.Fs.stat("${dir}/state/redwell/link.json")?.mode & 0o777u16) == 0o600u16
+        if !(std.os.target() is .Windows) { assert (std.sys.Fs.stat("${dir}/state/redwell/link.json")?.mode & 0o777u16) == 0o600u16 }
         std.sys.Fs.remove_tree(dir)?
     }
 }

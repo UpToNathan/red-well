@@ -367,7 +367,7 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
 }
 
 /// Does what media keys and the desktop's player controls ask.
-priv fn heed(mut s: App) needs { std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+priv fn heed(mut s: App) needs { redwell.system.Native, std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
     let asks = s.desk.poll(s.book, true, false)
     if s.book.len() == 0u64 { return }
     for a in asks {
@@ -386,13 +386,13 @@ priv fn heed(mut s: App) needs { std.sys.Net, std.sys.Clock, redwell.audio.Audio
     }
 }
 
-priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     s.frame = s.frame + 1u64
     if s.frame % 60u64 == 0u64 { 
         s.settings = redwell.settings.Settings.parse(redwell.settings.read_file(s.settings_path))
         s.theme = s.settings.colors(s.theme_path, s.mode.dark)
     }
-    if s.mode.poll() { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
+    if s.mode.poll(std.sys.Clock.now()) { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
     if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick() }
     heed(mut s)
     watch_server(mut s)
@@ -506,7 +506,7 @@ priv fn on_key(mut s: App, ev: terminal.Event) -> tui.Action needs { redwell.aud
     .None
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, redwell.audio.AudioSink } {
+pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, redwell.audio.AudioSink } {
     let begin = redwell.library.start(args)
     for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
     if begin.unknown.len() > 0u64 { return 2u8 }

@@ -8,8 +8,7 @@
 // Clock: redwell_audio_frames_played() = frames handed to the server minus the server's
 // reported latency, refreshed after every ~20 ms chunk.
 //
-// Other platforms (future): macOS would implement the same redwell_audio_* symbols with
-// AudioToolbox, Windows with WASAPI. Nothing outside this directory depends on Pulse.
+// Nothing outside this directory depends on Pulse; macOS and Windows have `../mac` and `../win`.
 
 #include <pulse/error.h>
 #include <pulse/simple.h>

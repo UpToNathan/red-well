@@ -7,3 +7,5 @@ build/
 *.sync.json
 target/
 /redwell
+/pkg/scene/vendor
+/npm/dist

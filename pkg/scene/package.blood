@@ -1,8 +1,8 @@
 /// Red Well scene: draws hardcover books on wooden shelves under lamps, as pictures. Where books
 /// stand and what their spines look like is worked out here in Blood; the drawing itself runs on the
 /// graphics card, through the `Easel` service.
-/// Linux: the wgpu library Blood's own window uses, C shim in `linux/`. macOS and Windows are possible
-/// later: add a `macos:` / `windows:` `Link` that implements the same `redwell_scene_*` symbols.
+/// `linux/scene_wgpu.c` draws on every system. On Linux it uses the wgpu library Blood's own window
+/// uses; for macOS and Windows `npm/wgpu.ts` puts its release into `vendor/`.
 Package {
     name: "redwell.scene"
     src: "."
@@ -14,6 +14,21 @@ Package {
             c_flags: ["-std=c23", "-pthread"]
             libs: ["wgpu_native"]
             ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: ["linux/scene_wgpu.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c23"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["wgpu_native"]
+            frameworks: ["Metal", "QuartzCore", "Foundation", "CoreGraphics", "IOKit", "IOSurface"]
+        }
+        windows: Link {
+            c_sources: ["linux/scene_wgpu.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["wgpu_native", "d3d12", "dxgi", "d3dcompiler", "dxguid", "opengl32", "user32", "gdi32", "ole32", "oleaut32", "advapi32", "bcrypt", "ntdll", "userenv", "ws2_32", "propsys", "runtimeobject"]
         }
     } }
     deps: [Dep { name: "text.font", source: .Blood }]

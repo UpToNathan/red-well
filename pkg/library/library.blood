@@ -89,8 +89,7 @@ priv fn safe_key(name: str) -> str {
 }
 
 priv fn stem(path: str) -> str {
-    let slash = (try path.rfind("/")).ok()
-    let name = match slash { .Some(i) => path[i + 1u64..path.len()].clone(), .None => path.clone() }
+    let name = std.path.file_name(path) ?? path
     let dot = name.rfind(".") ?? name.len()
     name[0..dot].clone()
 }
@@ -154,7 +153,7 @@ pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
     let unknown = Vec.new<str>()
     let added = false
     for a in args {
-        let path = try { std.path.resolve(a)? } catch { _ => a.clone() }
+        let path = whole_path(a)
         let book = path.ends_with(".m4b") || path.ends_with(".m4a") || path.ends_with(".epub")
         if book && (std.sys.Fs.exists(path) ?? false) { files.push(path) }
         else if !book && (try { std.sys.Fs.list(path)? }) is .Ok(_) {
@@ -168,11 +167,23 @@ pub fn start(args: Vec<str>) -> Start needs { std.sys.Fs, std.sys.Env } {
     let open: Option<u64> = .None
     let i = 0u64
     while i < items.len() {
-        if open is .None && files.len() > 0u64 && (items[i].audio == files[0] || items[i].text == files[0]) { open = .Some(i) }
+        if open is .None && files.len() > 0u64 && (same_file(items[i].audio, files[0]) || same_file(items[i].text, files[0])) { open = .Some(i) }
         i = i + 1u64
     }
     Start { items: move items, open, unknown: move unknown }
 }
+
+/// Whether both lead to the same file. A folder in library.txt may be a link.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    (std.path.file_name(a) ?? "") == (std.path.file_name(b) ?? "") && whole_path(a) == whole_path(b)
+}
+
+/// The full path of what the user named, without links, or the name as it is.
+pub fn whole_path(path: str) -> str needs { std.sys.Fs } { slashes(try { std.path.resolve(path)? } catch { _ => path.clone() }) }
+
+/// A path with `/` between its parts, which Windows takes too and all code here counts on.
+pub fn slashes(path: str) -> str { if std.os.target() is .Windows && !path.starts_with("\\\\?\\") { path.replace("\\", "/") } else { path.clone() } }
 
 /// Finds every book under `folders` (files are accepted too), pairing audio with text: first the two
 /// that share a folder of their own, then those whose titles and authors agree.
@@ -275,7 +286,11 @@ pub struct Progress {
 }
 
 pub fn state_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.state_dir() ?? ".", "redwell") }
-pub fn cache_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.cache_dir() ?? ".", "redwell") }
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let dir = std.path.join(std.sys.cache_dir() ?? ".", "redwell")
+    // Windows has one folder for both, and some names are the same.
+    if std.os.target() is .Windows { std.path.join(dir, "cache") } else { dir }
+}
 priv fn config_file(name: str) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(std.sys.config_dir() ?? ".", "redwell"), name)
 }
@@ -320,7 +335,7 @@ pub fn load_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     if body is .Some(b) {
         for line in b.lines() {
             let l = line.trim()
-            if !l.is_empty() && !l.starts_with("#") { out.push(l.clone()) }
+            if !l.is_empty() && !l.starts_with("#") { out.push(slashes(l)) }
         }
     }
     out
@@ -381,6 +396,19 @@ pub fn set_last_read(key: str, at_ns: i64) needs { std.sys.Fs, std.sys.Env } {
 
 pub fn save_progress(key: str, p: Progress) needs { std.sys.Fs, std.sys.Env } {
     let _ = write_file(progress_path(key), "${p.audio_ms} ${p.sec} ${p.blk} ${p.off}\n")
+}
+
+test "a file is known by any way to it" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "redwell-same-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "A Book.epub"), "x")?
+        let there = whole_path("${dir}/A Book.epub")
+        assert std.path.file_name(there)? == "A Book.epub"
+        assert same_file("${slashes(dir)}/A Book.epub", there)
+        assert !same_file(dir, there)
+        std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 test "pairs editions but not sequels" {

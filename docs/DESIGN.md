@@ -2,14 +2,14 @@
 
 An EPUB reader and M4B player that links the narration to the text. Two apps, desktop and terminal,
 are thin views over shared packages. Blood only; external libraries are what Blood's own `ui` needs
-on Linux, plus libpulse.
+on Linux, plus libpulse. macOS and Windows need nothing but the system; wgpu is linked in.
 
 ## Packages
 | Package | Job |
 |---|---|
 | `media` | MP4 demuxer and AAC decoder |
 | `core` | audiobook: open, seek, decode, chapters, tags. Memory-maps to index, then reads in 256 KiB windows |
-| `audio` | `AudioSink` service; Linux backend over libpulse (PipeWire too). macOS and Windows could be added as other backends |
+| `audio` | `AudioSink` service; libpulse on Linux (PipeWire too), CoreAudio on macOS, WASAPI on Windows. The last two share `queue.h` |
 | `text`, `epub` | sections of headings, paragraphs and pictures, with italics, bold and links; names come from the NCX contents |
 | `layout` | line breaking and pages, in any unit (points or cells) |
 | `library` | finds books and pairs audio with text: a folder with one of each, else titles and authors that agree. A book is known by its contents, so it keeps its place and links when files are renamed, moved or tagged anew. Progress, command-line arguments |
@@ -18,7 +18,8 @@ on Linux, plus libpulse.
 | `linker` | which book is linked next, shared with the other servers; `redwell map` |
 | `bus` | a small D-Bus client: calls, answers, signals and names |
 | `scene` | the bookcase and its books as solid things: how a book looks from its cover and names, and the drawing, on the graphics card |
-| `remote` | media keys and player controls (MPRIS), and the tray icon with its menu |
+| `remote` | media keys and player controls, and the tray icon with its menu: over D-Bus (MPRIS) on Linux, through `system` elsewhere |
+| `system` | what macOS and Windows do through their own calls: Now Playing or the media controls, the menu bar or tray icon, one window for all starts, dark mode |
 | `wire`, `pairing` | what server and apps say to each other; the one-time code and the certificates made from it |
 | `server` | `redwell serve` and `pair`: keys, paired devices, and the answers |
 | `link` | the other side: `connect`, and the helper process that fetches a server's books into the cache |
@@ -50,6 +51,11 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   list of the blocks that are there, so the same code opens it; playback waits at a missing block.
 - **Blood** moves with `nix/update-blood.sh`: `nix/blood.json` has the version, and everything that
   builds Red Well reads it there.
+- **Files** are where each system has them: `~/.config`, `~/.local/state` and `~/.cache` on Linux and macOS,
+  `%APPDATA%` and `%LOCALAPPDATA%` on Windows.
+- **Version**: `apps/redwell/package.blood` has it; Nix and npm read it there, and packing stops when
+  `redwell --version` says something else.
+- **npm** ([NPM.md](NPM.md)): one package per system with the programs, and a small one that starts the right one.
 - **Audio** is gapless: encoder padding is trimmed.
 
 ## Known limits
@@ -57,6 +63,11 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   the 40-byte samples (offset and size are enough for constant-duration AAC) would cut most of it.
 - Of a book's style sheet, only slant, weight, alignment, raised letters, scene gaps and picture
   widths are used. Tables are shown as lines of text.
+- Windows links no voices to texts: Hex is not there. On macOS and Windows the terminal app has no media keys,
+  and the player controls do not get the sentence being read.
+- On Windows the shelves are drawn through Vulkan. Without it they use Direct3D, whose shader compiler takes
+  about half a minute for them at each start; pages are there at once. A Windows without a graphics card
+  shows the covers flat, as does any system where the shelves cannot be drawn.
 - The terminal app draws pictures with the kitty graphics protocol, or as colored blocks where the
   terminal does not have it.
 - Highlight timing inside a window is approximate.

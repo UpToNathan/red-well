@@ -474,7 +474,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
     }
 }
 
-fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
     if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Point || m is .PointAway || m is .Sized) { c.focus(ui.Id.none()) }
     if m is .Open(_) || m is .Page || m is .Point { s.keys = false }
@@ -539,7 +539,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, s
         .Desk => { heed(mut s, mut c); return }
         .Sized { w, h, scale } => { take_size(mut s, w, h, scale); return }
         .Tick => {
-            if s.mode.poll() { apply_settings(mut s) }
+            if s.mode.poll(s.now_ns) { apply_settings(mut s) }
             watch_files(mut s)
             watch_server(mut s)
             if s.book.len() > 0u64 {

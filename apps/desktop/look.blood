@@ -10,6 +10,9 @@ const T_LEAD: f32 = 13.0
 /// The one large line on a screen.
 const T_TITLE: f32 = 20.0
 
+/// Room at the left end of a window's top for the buttons macOS puts there.
+fn lights() -> f32 { if std.os.target() is .MacOs { 62.0 } else { 0.0 } }
+
 /// What lies behind the pages: darker than paper, whichever way round the theme is.
 fn desk(t: redwell.theme.Theme) -> u32 { redwell.theme.mix(t.background, 0u32, if t.dark { 30u32 } else { 6u32 }) }
 

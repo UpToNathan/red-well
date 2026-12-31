@@ -1,27 +1,71 @@
-// Draws the bookcase on the graphics card, Linux backend: the same wgpu library Blood's window
-// draws with. One thread of its own does all of it, so the window never waits: Blood asks for a
-// picture, goes on, and takes it when it is ready.
+// Draws the bookcase on the graphics card through wgpu: Vulkan on Linux, where Blood's window uses
+// the same library, Metal on macOS, Vulkan or else Direct3D 12 on Windows. One thread of its own does
+// all of it, so the window never waits: Blood asks for a picture, goes on, and takes it when it is ready.
 //
 // A picture is drawn in slices of a few milliseconds, each its own piece of work for the card, and a
 // more urgent picture goes in between. That keeps the window and the animation smooth while shelves
 // are drawn, also on a small card that is busy with other things. Two slices are always on their
-// way, so the card never waits for this thread. A file descriptor wakes the window for each picture.
-//
-// Other platforms (future): implement the same redwell_scene_* symbols; the shader is plain WGSL.
+// way, so the card never waits for this thread. On Linux a file descriptor wakes the window for each
+// picture; elsewhere the window asks.
 
-#include <errno.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
-#include <time.h>
-#include <unistd.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+
+#ifdef _WIN32
+#include <windows.h>
+// Direct3D works everywhere, but Windows' own shader compiler takes many seconds for the shelves.
+#define CARDS WGPUBackendType_Vulkan, WGPUBackendType_D3D12
+// As much of pthread as is used here.
+typedef SRWLOCK pthread_mutex_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+typedef HANDLE pthread_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
+#define pthread_mutex_lock AcquireSRWLockExclusive
+#define pthread_mutex_unlock ReleaseSRWLockExclusive
+#define pthread_cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
+#define pthread_cond_signal WakeConditionVariable
+static void *drawing(void *arg);
+static DWORD WINAPI begin(void *arg) { drawing(arg); return 0; }
+static int pthread_create(pthread_t *t, void *a, void *(*f)(void *), void *arg) { (void)a; (void)f; return (*t = CreateThread(NULL, 0, begin, arg, 0, NULL)) ? 0 : 1; }
+static void pthread_join(pthread_t t, void **r) { (void)r; WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+static void rest(void) { Sleep(1); }
+static uint64_t now_ns(void) {
+    LARGE_INTEGER t, per;
+    QueryPerformanceCounter(&t); QueryPerformanceFrequency(&per);
+    uint64_t n = (uint64_t)t.QuadPart, f = (uint64_t)per.QuadPart;
+    return n / f * 1000000000u + n % f * 1000000000u / f;
+}
+#else
+#include <pthread.h>
+#include <time.h>
+#ifdef __APPLE__
+#define CARDS WGPUBackendType_Metal
+#else
+#define CARDS WGPUBackendType_Vulkan
+#endif
+static void rest(void) { nanosleep(&(struct timespec){ 0, 1000000 }, NULL); }
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+#endif
+
+#ifdef __linux__
+#include <errno.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+static int bell(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+static void ring(int fd) { uint64_t one = 1; if (fd >= 0) while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {} }
+static void hush(int fd) { uint64_t n; if (fd >= 0) while (read(fd, &n, sizeof n) < 0 && errno == EINTR) {} }
+#else
+static int bell(void) { return -1; }
+static void ring(int fd) { (void)fd; }
+static void hush(int fd) { (void)fd; }
+#endif
 
 static const char SHADER[] = {
 #embed "scene.wgsl"
@@ -88,6 +132,7 @@ static struct {
     int flying;
     uint64_t landed;   // when the last slice came back
     double per_ms;     // dots drawn in a millisecond
+    bool soft;         // no card: the processor draws, a thousand times slower
     atomic_bool broken;
 } D;
 
@@ -105,7 +150,8 @@ static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m
     atomic_store((atomic_bool *)done, true);
 }
 static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason r, WGPUStringView m, void *u1, void *u2) {
-    (void)d; (void)r; (void)m; (void)u1; (void)u2;
+    (void)d; (void)u1; (void)u2;
+    if (r != WGPUDeviceLostReason_Destroyed) fprintf(stderr, "redwell: shelves: %.*s\n", (int)m.length, m.data ? m.data : "");
     atomic_store(&D.broken, true);
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {
@@ -116,7 +162,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, voi
 static bool wait_for(atomic_bool *done) {
     for (int i = 0; i < 5000 && !atomic_load(done); i++) {
         wgpuInstanceProcessEvents(D.inst);
-        if (!atomic_load(done)) nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+        if (!atomic_load(done)) rest();
     }
     return atomic_load(done);
 }
@@ -196,16 +242,35 @@ static void bind_art(int slot) {
 
 static bool start(void) {
     WGPUInstanceDescriptor id = WGPU_INSTANCE_DESCRIPTOR_INIT;
+#ifdef _WIN32
+    // This flag is how wgpu tells that compiler not to optimize, which takes longest and which the
+    // card's driver does anyway.
+    WGPUInstanceExtras quick = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Debug, .backends = WGPUInstanceBackend_Vulkan | WGPUInstanceBackend_DX12 };
+    id.nextInChain = &quick.chain;
+#endif
     // Never let go again: NVIDIA's driver breaks other windows when an instance goes away.
     D.inst = wgpuCreateInstance(&id);
     if (!D.inst) return false;
     atomic_bool done = false;
-    WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    ao.backendType = WGPUBackendType_Vulkan;
-    WGPURequestAdapterCallbackInfo ac = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    ac.mode = WGPUCallbackMode_AllowSpontaneous; ac.callback = on_adapter; ac.userdata1 = &done;
-    wgpuInstanceRequestAdapter(D.inst, &ao, ac);
-    if (!wait_for(&done) || !D.adapter) return false;
+    const WGPUBackendType cards[] = { CARDS };
+    for (size_t i = 0; i < sizeof cards / sizeof *cards && !D.adapter; i++) {
+        WGPURequestAdapterOptions ao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        ao.backendType = cards[i];
+        WGPURequestAdapterCallbackInfo ac = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        ac.mode = WGPUCallbackMode_AllowSpontaneous; ac.callback = on_adapter; ac.userdata1 = &done;
+        done = false;
+        wgpuInstanceRequestAdapter(D.inst, &ao, ac);
+        if (!wait_for(&done)) return false;
+    }
+    if (!D.adapter) return false;
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(D.adapter, &info) == WGPUStatus_Success) {
+        D.soft = info.adapterType == WGPUAdapterType_CPU;
+        // What Direct3D has in place of a card takes minutes for the shelves, and at times gives up.
+        bool hopeless = D.soft && info.backendType == WGPUBackendType_D3D12;
+        wgpuAdapterInfoFreeMembers(info);
+        if (hopeless) return false;
+    }
     done = false;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -271,7 +336,7 @@ static bool start(void) {
     D.grounds = texture(LAYERS, GROUND, 1, 1, WGPUTextureFormat_RGBA8Unorm);
     D.covers_v = view_of(D.covers, true); D.stamps_v = view_of(D.stamps, true); D.grounds_v = view_of(D.grounds, false);
     for (int i = 0; i < LARGES; i++) { D.large[i] = texture(4, 4, 1, 1, WGPUTextureFormat_RGBA8Unorm); D.large_v[i] = view_of(D.large[i], false); bind_art(i); }
-    D.per_ms = 40000;
+    D.per_ms = D.soft ? 20 : 40000;
     return D.pipe && D.art_bg[0] && D.scene_bg && !atomic_load(&D.broken);
 }
 
@@ -293,8 +358,6 @@ static void take_art(Art *a) {
     }
     free(a->cover); free(a->ground); free(a->stamp); free(a);
 }
-
-static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 
 static void end_canvas(Canvas *c) {
     if (c->view) wgpuTextureViewRelease(c->view);
@@ -345,9 +408,10 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *flight, void *
     atomic_store(&f->mapped, true);
 }
 
-enum { SLICE_MS = 3, NOW = 9 };
+enum { SLICE_MS = 3, SOFT_MS = 100, NOW = 9 };
 
-// Sends the next slice of a picture to the card. One of a book on the move goes in one piece.
+// Sends the next slice of a picture to the card. One of a book on the move goes in one piece, but
+// not without a card: a system may give up on a piece of work that takes seconds.
 static void send_slice(Job *j) {
     Flight *f = &D.air[D.flying];
     *f = (Flight){ .job = j };
@@ -368,8 +432,8 @@ static void send_slice(Job *j) {
         if (w > j->w - x) w = j->w - x;
         if (h > j->h - y) h = j->h - y;
         uint32_t rows = h - j->row;
-        if (j->urgent < NOW) {
-            double fit = D.per_ms * SLICE_MS / w;
+        if (j->urgent < NOW || D.soft) {
+            double fit = D.per_ms * (D.soft ? SOFT_MS : SLICE_MS) / w;
             uint32_t most = fit < 8 ? 8 : fit > 8192 ? 8192 : (uint32_t)fit;
             if (rows > most + most / 4) rows = most;
         }
@@ -399,6 +463,8 @@ static void send_slice(Job *j) {
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
+    // wgpu ends the whole program when it is given work for a card that is gone.
+    if (atomic_load(&D.broken)) { if (cb) wgpuCommandBufferRelease(cb); return; }
     f->sent = now_ns();
     f->ix = wgpuQueueSubmitForIndex(D.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -410,6 +476,8 @@ static void send_slice(Job *j) {
 static bool land(uint8_t **px) {
     Flight *f = &D.air[0];
     Job *j = f->job;
+    *px = NULL;
+    if (atomic_load(&D.broken)) return false;
     if (f->tray.buf) {
         WGPUBufferMapCallbackInfo ci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         ci.mode = WGPUCallbackMode_AllowSpontaneous; ci.callback = on_map; ci.userdata1 = f;
@@ -417,13 +485,12 @@ static bool land(uint8_t **px) {
     }
     wgpuDevicePoll(D.dev, true, &f->ix);
     uint64_t now = now_ns(), from = f->sent > D.landed ? f->sent : D.landed;
-    if (f->dots > 20000 && now > from) {
-        double v = (double)f->dots * 1e6 / (double)(now - from);
-        D.per_ms = D.per_ms * 0.7 + (v < 8000 ? 8000 : v > 4e6 ? 4e6 : v) * 0.3;
+    if (f->dots > (D.soft ? 500 : 20000) && now > from) {
+        double v = (double)f->dots * 1e6 / (double)(now - from), least = D.soft ? 1 : 8000;
+        D.per_ms = D.per_ms * 0.7 + (v < least ? least : v > 4e6 ? 4e6 : v) * 0.3;
     }
     D.landed = now;
     bool whole = f->tray.buf != NULL;
-    *px = NULL;
     if (whole) {
         for (int i = 0; i < 1000 && !atomic_load(&f->mapped); i++) wgpuDevicePoll(D.dev, true, NULL);
         uint32_t line = (j->w * 4 + 255) & ~255u;
@@ -442,7 +509,7 @@ static bool land(uint8_t **px) {
 
 static void unlink_job(Job *j) { for (Job **p = &G.jobs; *p; p = &(*p)->next) if (*p == j) { *p = j->next; return; } }
 static void free_job(Job *j) { free(j->scene); free(j->px); free(j); }
-static void wake(void) { uint64_t one = 1; if (G.fd >= 0) while (write(G.fd, &one, sizeof one) < 0 && errno == EINTR) {} }
+static void wake(void) { ring(G.fd); }
 
 static bool still_used(const Art *a) {
     uint64_t bit = a->layer >= LARGE ? 0 : 1ull << a->layer;
@@ -494,12 +561,11 @@ int32_t redwell_scene_state(void) {
     pthread_mutex_lock(&G.mu);
     if (!G.started) {
         G.started = true;
-        if (G.fd < 0) G.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (G.fd < 0) G.fd = bell();
         if (pthread_create(&G.th, NULL, drawing, NULL) != 0) { G.state = -1; G.started = false; }
     }
     int32_t s = G.state;
-    uint64_t n;
-    if (G.fd >= 0) while (read(G.fd, &n, sizeof n) < 0 && errno == EINTR) {}
+    hush(G.fd);
     pthread_mutex_unlock(&G.mu);
     return s;
 }

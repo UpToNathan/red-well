@@ -10,7 +10,7 @@ const WELL_48: str = "89504e470d0a1a0a0000000d4948445200000030000000300806000000
 
 priv fn digit(c: u8) -> u8 { if c >= 97u8 { c - 87u8 } else { c - 48u8 } }
 
-priv fn unhex(s: str) -> Vec<u8> {
+fn unhex(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..s.len() / 2u64 { out.push(digit(s.byte(i * 2u64)) * 16u8 + digit(s.byte(i * 2u64 + 1u64))) }
     out

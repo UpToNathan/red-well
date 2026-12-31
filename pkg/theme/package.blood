@@ -4,5 +4,8 @@ Package {
     name: "redwell.theme"
     src: "."
     caps: [.Fs, .Env, .Net]
-    deps: [Dep { name: "redwell.bus", caps: [.Env, .Net] }]
+    deps: [
+        Dep { name: "redwell.bus", caps: [.Env, .Net] }
+        Dep { name: "redwell.system", allow_ffi: true }
+    ]
 }

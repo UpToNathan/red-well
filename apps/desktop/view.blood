@@ -114,11 +114,11 @@ priv fn draw_top(s: App, mut v: ui.View<Msg>) {
     let b = s.book[0]
     let title_font = ui.Font.aligned(T_TEXT, FACE_UI_MEDIUM, .Center)
     let st = v.style(ui.Style { color: .Some(rgb(s.theme.foreground_muted)), font: title_font })
-    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: BAR_TOP }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: BAR_TOP }, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0 + lights(), right: 10.0 } }) { mut v =>
         icon_button(s, mut v, "back", "Back to library", .Back, 16.0, .Back)
         icon_button(s, mut v, "toc", "Contents", .List, 16.0, .Contents)
         v.space()
-        v.text("title", fit_text(mut v, b.item.title, title_font, std.num.max<f32>(s.w - 250.0, 100.0)), st)
+        v.text("title", fit_text(mut v, b.item.title, title_font, std.num.max<f32>(s.w - 250.0 - lights(), 100.0)), st)
         v.space()
         text_button(s, mut v, "keys", "?", T_LEAD, .Help)
         text_button(s, mut v, "tune", "Aa", T_LEAD, .Settings)
