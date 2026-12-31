@@ -17,6 +17,8 @@ if (missing.length) throw new Error(`not packed: ${missing.join(", ")}`)
 for (const name of all) {
   const there = await $`npm view ${name}@${main.version} version`.nothrow().quiet()
   if (there.stdout.toString().trim() === main.version) { console.log(`${name} ${main.version} is there already`); continue }
-  if (really) await $`npm publish ${file(name)} --access public`
-  else console.log(`would publish ${path.basename(file(name))}`)
+  if (!really) { console.log(`would publish ${path.basename(file(name))}`); continue }
+  // With the terminal itself: npm asks for the second factor only when it sees one.
+  const sent = Bun.spawnSync(["npm", "publish", file(name), "--access", "public"], { stdio: ["inherit", "inherit", "inherit"] })
+  if (!sent.success) throw new Error(`${name} was not published; the ones before it were`)
 }
