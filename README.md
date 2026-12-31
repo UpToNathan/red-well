@@ -1,13 +1,18 @@
 # Red Well
 
 Reads EPUBs, plays M4B audiobooks, and when you have both, highlights each word as it is read aloud
-and turns the pages for you. Written in Blood.
+and turns the pages for you. Written in [Blood](https://github.com/anomalyco/blood).
+
+Your books stand on wooden shelves, covers or spines facing you, drawn from the files themselves. There
+is a desktop app and a terminal app, both driven by keyboard, and your other computers can read from
+the same library.
 
     redwell            desktop app, or the terminal app where there is no display
     redwell --tui      terminal app
     redwell serve      share this computer's library with your other computers
 
-Give it a folder to add it to the library, or a book to open it. Press `?` for the keys.
+Give it a folder to add it to the library, or a book to open it. Press `?` for the keys; `redwell --help`
+has the other commands.
 Settings and file locations: [docs/SETTINGS.md](docs/SETTINGS.md). Themes: [docs/THEMES.md](docs/THEMES.md).
 How it is built: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -23,20 +28,27 @@ book goes both ways. Any number of computers can be servers and readers at once.
 
 ## Status
 Early. Reading, listening, the shelf, themes and both apps work. Linking voice to text works but is
-still being tuned. Linux is where it is used every day; macOS (15 or newer) and Windows are new. Windows
+still being tuned. Linux is where it is used every day; macOS and Windows are new and little tried. Windows
 cannot link voices to texts yet, but shows the links a server with Linux or macOS made.
 
-## Installing with Nix
+## Installing
+### npm
+    npm install -g redwell
+
+Or the same with bun, pnpm or yarn. For Linux (glibc 2.35 or newer, Wayland, Vulkan), macOS 15 or newer, and
+Windows 10 and 11.
+
+### Download
+The same programs are on the [Releases page](https://github.com/UpToNathan/red-well/releases/latest), for
+x64 and arm64 on Linux and macOS, and x64 on Windows. Keep `redwell` and `redwell-sync` in one folder.
+They are not signed by a known developer, so macOS and Windows may warn about them.
+
+### Nix
     nix run https://github.com/UpToNathan/red-well/archive/main.tar.gz
 
 The same address works as a flake input. The short `github:` form does not: Nix cannot read this
-repository's SHA-256 commit ids.
-
-## Installing with npm
-    npm install -g redwell
-
-Or the same with bun, pnpm or yarn. For Linux, macOS 15 or newer, and Windows 10 and 11; macOS and Windows are
-new and little tried. [docs/NPM.md](docs/NPM.md) has how the packages are made and published.
+repository's SHA-256 commit ids. On NixOS there is also a module that runs the server:
+[docs/SERVER.md](docs/SERVER.md).
 
 ## Building
 Everything comes from `devenv` (Blood itself is installed into `.blood`, not globally).
@@ -49,11 +61,11 @@ Everything comes from `devenv` (Blood itself is installed into `.blood`, not glo
     blood build apps/sync -o target/redwell-sync    # links voice to text; must sit beside redwell
 
 On macOS and Windows, install Blood and Bun, run `bun npm/wgpu.ts macos-arm64` (or `windows-x64`) once, then
-the same two builds.
+the same two builds. How the packages and releases are made: [docs/NPM.md](docs/NPM.md).
 
 ## Linking voice to text
 `redwell serve` does this by itself, one book after the other, with
-[Hex](https://github.com/anomalyco/hex) (`hex` on the PATH); servers that know each other share the work.
+[Hex](https://github.com/anomalyco/hex), which has to be installed (`hex` on the PATH); servers that know each other share the work.
 `redwell map` shows how far it is. On a single computer `redwell serve --local` is enough.
 
 ## License
