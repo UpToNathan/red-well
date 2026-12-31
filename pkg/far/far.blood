@@ -136,7 +136,7 @@ priv fn own_server() -> Option<std.sys.SocketAddr> needs { std.sys.Fs, std.sys.E
 priv fn address(addr: u32, port: u16) -> std.sys.SocketAddr { if addr == 0u32 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port) } }
 
 /// Lets the ones among `friends` through to `target` who know how to introduce themselves.
-priv fn Hub.welcome(mut h: Hub, news: Vec<LineEvent>, friends: Vec<Friend>, target: Option<std.sys.SocketAddr>, mut visits: Vec<[u8; 16]>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+priv fn Hub.welcome(mut h: Hub, news: Vec<LineEvent>, friends: Vec<Friend>, target: Option<std.sys.SocketAddr>, mut visits: Vec<[u8; 16]>, now: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
     for e in news {
         let .Offer { from, text } = e else { continue }
         for f in friends {
@@ -158,7 +158,7 @@ priv fn Hub.welcome(mut h: Hub, news: Vec<LineEvent>, friends: Vec<Friend>, targ
 
 /// Beside this computer's server for as long as that one runs. Also starts what calls other servers,
 /// for a server that may not use the internet itself.
-pub fn run_door() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup, tls.Tls, crypto.Crypto } {
+pub fn run_door() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup, tls.Tls, crypto.Crypto } {
     let far = redwell.library.own_far()
     let .Some(seed) = hex32((std.sys.Fs.read_text(redwell.library.far_key_file()) ?? "").trim()) else { return 1u8 }
     if !far.good() { return 1u8 }
@@ -210,7 +210,7 @@ priv fn start_calls() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
 }
 
 /// While `redwell pair` waits: lets in whoever knows the code, and nobody else.
-pub fn run_pairing() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+pub fn run_pairing() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
     let path = redwell.library.pairing_file()
     let .Some(p) = redwell.library.load_pairing(path) else { return 1u8 }
     if !redwell.wire.good_relay(p.relay) { return 1u8 }
@@ -240,7 +240,7 @@ pub fn run_pairing() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys
 }
 
 /// Calls the server with this id for as long as its helper asks for it.
-pub fn run_call(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+pub fn run_call(id: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
     let .Some(l) = redwell.library.load_link(id) else { return 1u8 }
     let .Some(key) = hex32(l.far.key) else { return 1u8 }
     if !l.far.good() { return 1u8 }
@@ -254,7 +254,7 @@ pub fn run_call(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std
 }
 
 /// Calls the server that shows the code `redwell connect` was given.
-pub fn run_meeting() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+pub fn run_meeting() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
     let path = redwell.library.meeting_file()
     let .Some(p) = redwell.library.load_pairing(path) else { return 1u8 }
     if !redwell.wire.good_relay(p.relay) { return 1u8 }
@@ -265,7 +265,7 @@ pub fn run_meeting() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys
 }
 
 /// Keeps a way to `server` open and says in the file `told` where it begins on this computer.
-priv fn call(relay: str, seed: [u8; 32], server: Friend, told: str, goes_on: || -> bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+priv fn call(relay: str, seed: [u8; 32], server: Friend, told: str, goes_on: || -> bool) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
     std.sys.Fs.remove(told) ?? ()
     let opened: Option<std.os.Fd> = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? }
     let .Some(door) = move opened else { return 1u8 }

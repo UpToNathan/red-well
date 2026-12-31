@@ -80,7 +80,7 @@ pub fn main() -> u8 {
                 }
                 "--far" => {
                     let what = if c.1.len() > 0u64 { c.1[0].clone() } else { "door" }
-                    return provide { crypto.awslc.Sys, crypto.awslc.Live, redwell.secure.Sys, redwell.secure.Web, http.DnsLookup } {
+                    return provide { std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, redwell.secure.Sys, redwell.secure.Web, http.DnsLookup } {
                         match what {
                             "door" => redwell.far.run_door()
                             "pair" => redwell.far.run_pairing()

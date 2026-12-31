@@ -91,9 +91,20 @@ fn own_addresses() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
     out
 }
 
-priv fn open_socket(a: std.sys.Ipv4Addr, token: u64, mut poller: std.sys.Poller) -> Option<Sock> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+/// Room for what arrives in one go. What a computer keeps by default overflows on a way of some length,
+/// and all that is lost slows the rest down. Some refuse a size that is too large instead of giving less.
+priv fn widen(fd: std.os.Fd) needs { std.os.Libc } {
+    for name in [std.os.SO_RCVBUF, std.os.SO_SNDBUF] {
+        for size in [4194304i32, 2097152i32, 1048576i32] {
+            if (try { std.os.set_option(fd, std.os.SOL_SOCKET, name, size)?; true } catch { _ => false }) { break }
+        }
+    }
+}
+
+priv fn open_socket(a: std.sys.Ipv4Addr, token: u64, mut poller: std.sys.Poller) -> Option<Sock> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let bound: Option<std.os.Fd> = try { std.sys.bind_udp(std.sys.SocketAddr.v4(a, 0u16))? }
     let .Some(fd) = move bound else { return .None }
+    widen(fd)
     let port = try {
         std.sys.Net.set_nonblocking(fd, true)?
         std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
@@ -106,7 +117,7 @@ priv fn open_socket(a: std.sys.Ipv4Addr, token: u64, mut poller: std.sys.Poller)
 }
 
 /// `seed` is this computer's own; `visit` the number of the attempt.
-fn Peer.new(friend: Friend, seed: [u8; 32], visit: [u8; 16], guest: bool, target: Option<std.sys.SocketAddr>, offer: str, now: u64, mut tokens: u64, mut poller: std.sys.Poller) -> Peer needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+fn Peer.new(friend: Friend, seed: [u8; 32], visit: [u8; 16], guest: bool, target: Option<std.sys.SocketAddr>, offer: str, now: u64, mut tokens: u64, mut poller: std.sys.Poller) -> Peer needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let r = random32()
     let tie = std.bytes.load_u64_be(random32(), 0u64)
     let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0u32, gen: 1u64 }, seed, guest, std.enc.hex_str(r[0u64..8u64]), std.enc.hex_str(r[8u64..24u64]), tie)
