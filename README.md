@@ -33,7 +33,10 @@ The same address works as a flake input. The short `github:` form does not: Nix 
 repository's SHA-256 commit ids.
 
 ## Installing with npm
-Not published yet. [docs/NPM.md](docs/NPM.md) has how the packages are made, tried and published.
+    npm install -g redwell
+
+Or the same with bun, pnpm or yarn. For Linux, macOS 15 or newer, and Windows 10 and 11; macOS and Windows are
+new and little tried. [docs/NPM.md](docs/NPM.md) has how the packages are made and published.
 
 ## Building
 Everything comes from `devenv` (Blood itself is installed into `.blood`, not globally).
