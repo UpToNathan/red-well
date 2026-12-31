@@ -107,7 +107,7 @@ pub fn main() -> u8 {
         provide { std.tasks.PoolTasks } {
             scope {
                 let reader = fork { redwell.desktop.read_all(asked, made) }
-                provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), ui.WindowHost, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
+                provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), ui.WindowHost, redwell.touch.Screen, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
                     code = redwell.desktop.run(args)
                 }
                 std.sync.Channel.close(asked)

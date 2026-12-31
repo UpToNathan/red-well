@@ -181,6 +181,7 @@ foreach ($s in (Get-Now ($m::RequestAsync()) $m).GetSessions()) { (Get-Now ($s.T
     const said = (await new Response(got.stdout).text()) + (await new Response(got.stderr).text())
     report("Windows knows what is open", said.includes("Three Lamps"), said.replace(/\s+/g, " ").slice(0, 400))
   }
+  if (windows && early === null) await fingers(path.join(top, "here"), out)
   // A second one only brings up the first.
   const second = await run(here, [], 15000)
   report("a second start leaves it to the first", early !== null || second.code === 0, `code ${second.code}`)
@@ -192,6 +193,53 @@ await Bun.sleep(500)
 await rm(top, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
 console.log(bad ? `${bad} failed` : "all good")
 process.exit(bad ? 1 : 0)
+
+/** A made-up touchscreen: turns a page of the open book, goes back to the shelf and opens another book there. */
+async function fingers(home: string, out: string) {
+  const { dlopen, ptr } = await import("bun:ffi")
+  const { symbols: user32 } = dlopen("user32.dll", {
+    InitializeTouchInjection: { args: ["u32", "u32"], returns: "i32" },
+    InjectTouchInput: { args: ["u32", "ptr"], returns: "i32" },
+    FindWindowW: { args: ["ptr", "ptr"], returns: "u64" },
+    GetClientRect: { args: ["u64", "ptr"], returns: "i32" },
+    ClientToScreen: { args: ["u64", "ptr"], returns: "i32" },
+    SetForegroundWindow: { args: ["u64"], returns: "i32" },
+    GetDpiForWindow: { args: ["u64"], returns: "u32" },
+  })
+  const window = user32.FindWindowW(ptr(Buffer.from("BloodUiWindowClass\0", "utf16le")), null)
+  const size = new Int32Array(4), corner = new Int32Array(2)
+  user32.GetClientRect(window, ptr(size))
+  user32.ClientToScreen(window, ptr(corner))
+  const [w, h] = [size[2], size[3]]
+  const point = user32.GetDpiForWindow(window) / 96
+  if (!user32.InitializeTouchInjection(1, 3)) return report("Windows takes a made-up finger", false)
+  user32.SetForegroundWindow(window)
+  let taken = true
+  // POINTER_TOUCH_INFO. The flags: in range, in contact, and going down, moving or up.
+  const touch = (flags: number, x: number, y: number) => {
+    const b = Buffer.alloc(144), px = Math.round(corner[0] + x), py = Math.round(corner[1] + y)
+    b.writeUInt32LE(2, 0); b.writeUInt32LE(flags, 12); b.writeInt32LE(px, 32); b.writeInt32LE(py, 36)
+    b.writeUInt32LE(7, 100); b.writeInt32LE(px - 2, 104); b.writeInt32LE(py - 2, 108); b.writeInt32LE(px + 2, 112); b.writeInt32LE(py + 2, 116)
+    b.writeUInt32LE(90, 136); b.writeUInt32LE(512, 140)
+    if (!user32.InjectTouchInput(1, ptr(b))) taken = false
+  }
+  const drag = async (x: number, y: number, tx: number, ty: number, steps = 12) => {
+    touch(0x10006, x, y)
+    for (let i = 1; i <= steps; i++) { await Bun.sleep(16); touch(0x20006, x + ((tx - x) * i) / steps, y + ((ty - y) * i) / steps) }
+    await Bun.sleep(16)
+    touch(0x40000, tx, ty)
+  }
+  const photo = async (name: string) => {
+    const file = path.join(out, `${name}.png`)
+    await Bun.spawn(["powershell", "-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $p=New-Object Drawing.Bitmap ${w},${h}; [Drawing.Graphics]::FromImage($p).CopyFromScreen(${corner[0]},${corner[1]},0,0,$p.Size); $p.Save('${file}')`], { stdout: "inherit", stderr: "inherit" }).exited
+    return Bun.hash(await Bun.file(file).bytes())
+  }
+  const seen = [await photo("touch-0-before")]
+  const step = async (what: string, name: string) => { await Bun.sleep(4000); seen.push(await photo(name)); report(what, taken && seen.at(-1) !== seen.at(-2), `${w}x${h}`) }
+  await drag(w * 0.8, h * 0.5, w * 0.2, h * 0.5); await step("a finger turns a page", "touch-1-page")
+  await drag(24 * point, 20 * point, 24 * point, 20 * point, 1); await step("a finger presses a button", "touch-2-shelf")
+  await drag(w * 0.5, h * 0.8, w * 0.5, h * 0.4); await step("a finger scrolls the shelf", "touch-3-scrolled")
+}
 
 function epub(title: string, author: string, color: number, chapters: number) {
   const page = (head: string, body: string) => `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head><body><h1>${head}</h1>${body}</body></html>`

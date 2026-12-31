@@ -27,10 +27,53 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("tick", std.time.millis(if reading(s) || s.low { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
     if s.turning.len() > 0u64 || moving(s) || gliding(s) || (!reading(s) && stirring(s)) { sh.every("frame", std.time.millis(if reading(s) { 8i64 } else { 4i64 }), .Frame) }
     if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+    if s.touches is .Some(fd) { sh.fd(fd, .Touch) }
+    if s.finger.glides() { sh.every("glide", std.time.millis(4i64), .Touch) }
     // The graphics card says itself when a picture is there.
     if s.bell is .Some(fd) { sh.fd(fd, .LoadCover) }
     // macOS and Windows have no such bell, so there it is asked.
     else if s.case.busy && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
+}
+
+/// Whether a finger scrolls what fills the window. The pages, the playing buttons and the volume are
+/// pressed and dragged instead.
+priv fn scrolls(s: App) -> bool { !reading(s) || s.contents || s.tuning || s.help }
+
+/// Hands the window what a finger does as what a pointer would do.
+priv fn feel(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwell.touch.Screen, ui.WindowHost } {
+    if s.trial || s.hidden { return }
+    s.touches = redwell.touch.listen()
+    let now = r.now_ns()
+    let k = if s.loaded_scale == 0u32 { 1.0f32 } else { s.loaded_scale.to_f32() / 100.0 }
+    if s.finger.glides() {
+        if now > s.glided_ns { hand_over(r, s.finger.glide((now - s.glided_ns).to_f32() / 1000000000.0)) }
+    }
+    s.glided_ns = now
+    while redwell.touch.next() is .Some(e) {
+        let k = if e.pixels { k * pixels_in_point(r) } else { k }
+        hand_over(r, s.finger.feel(redwell.touch.Event { did: e.did, finger: e.finger, x: e.x / k, y: e.y / k, ms: e.ms }, scrolls(s)))
+    }
+}
+
+priv fn pixels_in_point(r: ui.app.Runner<ui.app.Main, Msg>) -> f32 needs { ui.WindowHost } {
+    let on = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(r.window_handle(ui.app.MAIN), mut on) == 0u64 || on[0].scale <= 0.0 { return 1.0 }
+    on[0].scale
+}
+
+priv fn hand_over(r: ui.app.Runner<ui.app.Main, Msg>, acts: Vec<redwell.touch.Act>) needs { ui.WindowHost } {
+    let host = r.window_handle(ui.app.MAIN)
+    if host == 0u64 { return }
+    // The window counts in sixteenths of a point.
+    for a in acts {
+        let (kind, mods, x, y) = match a {
+            .Move { x, y } => (ui.engine.EV_MOVE, 0u32, x, y)
+            .Press { x, y } => (ui.engine.EV_DOWN, 0u32, x, y)
+            .Release { x, y } => (ui.engine.EV_UP, 0u32, x, y)
+            .Scroll { dy } => (ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0.0f32, dy)
+        }
+        let _ = ui.WindowHost.post_event(host, kind.to_u64(), mods.to_u64(), std.f32.round(x * 16.0).to_i64(), std.f32.round(y * 16.0).to_i64())
+    }
 }
 
 /// Work that needs the window: measuring text to lay out pages, starting page turns, uploading
@@ -282,16 +325,16 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
     }
 }
 
-priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
-    if more { settle(mut r, mut s) }
+    if more { feel(mut r, mut s); settle(mut r, mut s) }
     more
 }
 
 priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
 
 /// Runs passes for `ms` of real time.
-priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) needs { redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let end = r.now_ns() + ms * 1000000u64
     let n = 0u64
     while (r.now_ns() < end || n < 6u64) && n < 100000u64 {
@@ -304,7 +347,7 @@ priv fn run_for(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, ms: u64) nee
 struct Tape { dir: str, frames: u64, voice: Option<u64> }
 
 /// Records `ms` of the app at exactly 60 frames a second, however long each frame takes to draw.
-priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape, ms: u64) needs { redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let left = ms * 60u64 / 1000u64
     while left > 0u64 {
         s.film_ns = s.film_ns + 16666667u64
@@ -322,7 +365,7 @@ priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, mut tape: Tape,
     }
 }
 
-priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let double = args[2].ends_with("@2")
     if double { s.sharp = 2.0 }
     let size = args[2].replace("@2", "").split("x")
@@ -421,7 +464,7 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.system.Native, s
 }
 
 /// The desktop app. `Reader` works beside it, on another thread.
-pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink } {
+pub fn run(args: Vec<str>) -> u8 needs { redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink } {
     let shot = args.len() >= 3u64 && args[0] == "--shot"
     let desk = if shot { redwell.remote.Remote.none() } else { redwell.remote.Remote.open(true) }
     if desk.taken && args.len() == 0u64 {
@@ -447,6 +490,7 @@ pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, s
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
         w: 1180.0, h: 820.0
         now_ns: 0u64, last_ns: 0u64, film_ns: 0u64, bell: .None
+        finger: redwell.touch.Finger.new(), touches: .None, glided_ns: 0u64
     }
     apply_settings(mut s)
     s.families = installed_families(s.settings.font)

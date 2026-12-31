@@ -17,6 +17,7 @@ Package {
         Dep { name: "redwell.audio", allow_ffi: true }
         Dep { name: "redwell.system", allow_ffi: true }
         Dep { name: "redwell.scene", allow_ffi: true }
+        Dep { name: "redwell.touch", allow_ffi: true }
         Dep { name: "redwell.server", caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "redwell.link", caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }

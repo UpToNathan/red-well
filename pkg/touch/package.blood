@@ -1,0 +1,21 @@
+/// Red Well touch: fingers on a touchscreen. Blood's window hears the keyboard and the pointer but not
+/// the touchscreen, so the C beside this listens for that on the same window, and what one finger does
+/// becomes what a pointer would do (`Finger`). macOS has no touchscreens.
+Package {
+    name: "redwell.touch"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["redwell_touch_*"]
+        linux: Link {
+            c_sources: ["linux/touch_wayland.c", "linux/touch_x11.c"]
+            c_flags: ["-std=c23"]
+            libs: ["optional=wayland-client", "optional=xcb"]
+        }
+        windows: Link {
+            c_sources: ["win/touch_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32"]
+        }
+    } }
+}

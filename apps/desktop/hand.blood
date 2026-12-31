@@ -305,7 +305,8 @@ fn clicked(s: App) -> Option<(u64, bool)> {
         let r = plate_rect(s, l)
         if l.plate > 0.3 && inside(r, p.0, p.1) { return .Some((l.item, p.0 > r.x + r.w * PLATE_PART)) }
     } }
-    if s.case.over is .Some(i) { return .Some((i, false)) }
+    // Asked anew: a finger was nowhere before it tapped, and `over` is as old as the last picture.
+    if under_pointer(s) is .Some(i) { return .Some((i, false)) }
     .None
 }
 

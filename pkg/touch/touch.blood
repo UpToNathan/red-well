@@ -1,0 +1,225 @@
+/// One finger as the pointer. Where nothing scrolls it presses as it lands, drags and lets go. Where
+/// something does, a tap presses when it lifts, and a drag up or down scrolls and glides on.
+namespace redwell.touch
+
+/// Native calls, in `linux/` and `win/`. They belong on the window's thread.
+extern service Screen {
+    fn listen() -> i32 = "redwell_touch_listen"
+    fn next(mut out: [i64]) -> u32 = "redwell_touch_next"
+}
+
+/// Listens for fingers on the window that is open now; fine to ask often. What it returns is readable
+/// once there are some. None where the window wakes by itself, there is no touchscreen or no window yet.
+pub fn listen() -> Option<i32> needs { Screen } {
+    if std.os.target() is .MacOs { return .None }
+    let n: i32 = Screen.listen()
+    if n >= 0i32 { .Some(n) } else { .None }
+}
+
+pub enum Did { Down, Move, Up, Cancel }
+
+/// What a finger did, in points of the window or in its `pixels`, at a time in milliseconds of the
+/// system's choosing.
+pub struct Event { did: Did, finger: i64, x: f32, y: f32, ms: i64, pixels: bool = false }
+
+pub fn next() -> Option<Event> needs { Screen } {
+    if std.os.target() is .MacOs { return .None }
+    let a: [i64; 6] = [0i64; 6]
+    if Screen.next(mut a) == 0u32 { return .None }
+    let did = if a[0] == 1i64 { Did.Down } else if a[0] == 2i64 { Did.Move } else if a[0] == 3i64 { Did.Up } else { Did.Cancel }
+    .Some(Event { did, finger: a[1], x: a[2].to_f32() / 256.0, y: a[3].to_f32() / 256.0, ms: a[4], pixels: a[5] == 1i64 })
+}
+
+/// What a pointer does instead.
+@derive(Eq)
+pub enum Act {
+    Move { x: f32, y: f32 }
+    Press { x: f32, y: f32 }
+    Release { x: f32, y: f32 }
+    /// What lies there goes down by `dy`, as with two fingers on a touchpad.
+    Scroll { dy: f32 }
+}
+
+priv enum Doing { Nothing, Pressing, Waiting, Scrolling, Ignored }
+
+/// How far a finger may stray and still tap.
+priv const STRAY: f32 = 10.0
+/// The time that counts for how fast a finger was, in milliseconds.
+priv const LATELY: i64 = 90i64
+/// How quickly a glide wears off, in seconds, and between which speeds there is one, in points a second.
+priv const WEARS: f32 = 0.32
+priv const SLOWEST: f32 = 60.0
+priv const FASTEST: f32 = 6000.0
+
+priv struct Spot { y: f32, ms: i64 }
+
+pub struct Finger {
+    priv doing: Doing
+    priv finger: i64
+    priv from: (f32, f32)
+    priv at: (f32, f32)
+    priv trail: Vec<Spot>
+    priv speed: f32
+}
+
+pub fn Finger.new() -> Finger { Finger { doing: .Nothing, finger: 0i64, from: (0.0, 0.0), at: (0.0, 0.0), trail: Vec.new<Spot>(), speed: 0.0 } }
+
+/// Whether `glide` has something to do.
+pub fn Finger.glides(f: Finger) -> bool { f.speed != 0.0 }
+
+/// Stops a glide, as when a book is opened.
+pub fn Finger.still(mut f: Finger) { f.speed = 0.0 }
+
+/// Nothing is pointed at once the finger is gone.
+priv fn away() -> Act { .Move { x: -1.0, y: -1.0 } }
+
+/// Scrolls what the finger came down on, and leaves nothing pointed at.
+priv fn Finger.scroll(f: Finger, dy: f32) -> Vec<Act> { [.Move { x: f.from.0, y: f.from.1 }, .Scroll { dy }, away()] }
+
+/// `scrolls`: whether what fills the window scrolls. Only asked as the finger lands.
+pub fn Finger.feel(mut f: Finger, e: Event, scrolls: bool) -> Vec<Act> {
+    if e.did is .Down {
+        // One finger at a time.
+        if !(f.doing is .Nothing) { return [] }
+        let gliding = f.speed != 0.0
+        f.speed = 0.0
+        f.finger = e.finger
+        f.from = (e.x, e.y)
+        f.at = f.from
+        f.trail.clear()
+        f.trail.push(Spot { y: e.y, ms: e.ms })
+        if !scrolls { f.doing = .Pressing; return [.Move { x: e.x, y: e.y }, .Press { x: e.x, y: e.y }] }
+        f.doing = .Waiting
+        // A finger that stops a glide holds it from the start, and opens nothing.
+        if gliding { f.doing = .Scrolling }
+        return []
+    }
+    if f.doing is .Nothing { return [] }
+    if e.did is .Cancel {
+        let was = f.doing
+        f.doing = .Nothing
+        // Let go beside the window, straight above: no button is chosen, and what is dragged sideways stays.
+        return if was is .Pressing { [.Release { x: f.at.0, y: -10000.0 }, away()] } else { [] }
+    }
+    if e.finger != f.finger { return [] }
+    if e.did is .Move {
+        let was = f.at
+        f.at = (e.x, e.y)
+        f.trail.push(Spot { y: e.y, ms: e.ms })
+        while f.trail.len() > 2u64 && e.ms - f.trail[0].ms > LATELY { let _ = f.trail.try_remove(0u64) }
+        match f.doing {
+            .Pressing => { return [.Move { x: e.x, y: e.y }] }
+            .Scrolling => { return if e.y == was.1 { [] } else { f.scroll(e.y - was.1) } }
+            .Waiting => {
+                let dx = e.x - f.from.0
+                let dy = e.y - f.from.1
+                if dy > STRAY || dy < 0.0 - STRAY { f.doing = .Scrolling; return f.scroll(dy) }
+                if dx > STRAY || dx < 0.0 - STRAY { f.doing = .Ignored }
+            }
+            _ => {}
+        }
+        return []
+    }
+    let was = f.doing
+    f.doing = .Nothing
+    match was {
+        .Pressing => [.Release { x: f.at.0, y: f.at.1 }, away()]
+        .Waiting => [.Move { x: f.from.0, y: f.from.1 }, .Press { x: f.from.0, y: f.from.1 }, .Release { x: f.from.0, y: f.from.1 }, away()]
+        .Scrolling => {
+            let n = f.trail.len()
+            let over = f.trail[n - 1u64].ms - f.trail[0].ms
+            // One that rested before it lifted throws nothing.
+            if over > 0i64 && e.ms - f.trail[n - 1u64].ms < 50i64 {
+                let v = (f.trail[n - 1u64].y - f.trail[0].y) * 1000.0 / over.to_f32()
+                if v > SLOWEST || v < 0.0 - SLOWEST { f.speed = std.num.min<f32>(std.num.max<f32>(v, 0.0 - FASTEST), FASTEST) }
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+/// Goes on scrolling for `s` seconds after the finger threw it.
+pub fn Finger.glide(mut f: Finger, s: f32) -> Vec<Act> {
+    if f.speed == 0.0 || s <= 0.0 { return [] }
+    let left = std.f32.exp(0.0 - s / WEARS)
+    let dy = f.speed * WEARS * (1.0 - left)
+    f.speed = f.speed * left
+    if f.speed < 20.0 && f.speed > -20.0 { f.speed = 0.0 }
+    f.scroll(dy)
+}
+
+priv fn ev(move did: Did, x: f32, y: f32, ms: i64) -> Event { Event { did, finger: 0i64, x, y, ms } }
+priv fn scrolled(acts: Vec<Act>) -> f32 {
+    let sum: f32 = 0.0
+    for a in acts { if a is .Scroll { dy } { sum = sum + dy } }
+    sum
+}
+priv fn presses(acts: Vec<Act>) -> bool { for a in acts { if a is .Press { x: _, y: _ } { return true } }; false }
+
+test "a finger on a page is the pointer" {
+    let f = Finger.new()
+    assert f.feel(ev(.Down, 500.0, 300.0, 0i64), false) == [Act.Move { x: 500.0, y: 300.0 }, Act.Press { x: 500.0, y: 300.0 }]
+    assert f.feel(ev(.Move, 400.0, 340.0, 16i64), false) == [Act.Move { x: 400.0, y: 340.0 }]
+    assert f.feel(ev(.Up, 0.0, 0.0, 30i64), false) == [Act.Release { x: 400.0, y: 340.0 }, Act.Move { x: -1.0, y: -1.0 }]
+    assert !f.glides()
+}
+
+test "a tap where something scrolls presses when it lifts" {
+    let f = Finger.new()
+    assert f.feel(ev(.Down, 50.0, 60.0, 0i64), true).len() == 0u64
+    assert f.feel(ev(.Move, 54.0, 57.0, 20i64), true).len() == 0u64
+    assert f.feel(ev(.Up, 0.0, 0.0, 40i64), true) == [Act.Move { x: 50.0, y: 60.0 }, Act.Press { x: 50.0, y: 60.0 }, Act.Release { x: 50.0, y: 60.0 }, Act.Move { x: -1.0, y: -1.0 }]
+}
+
+test "a drag scrolls as far as the finger goes, then glides and comes to rest" {
+    let f = Finger.new()
+    let sum = scrolled(f.feel(ev(.Down, 50.0, 400.0, 0i64), true))
+    for i in 1i64..11i64 {
+        let acts = f.feel(ev(.Move, 50.0, 400.0 - i.to_f32() * 20.0, i * 10i64), true)
+        assert !presses(acts)
+        sum = sum + scrolled(acts)
+    }
+    assert sum == -200.0
+    assert !presses(f.feel(ev(.Up, 0.0, 0.0, 105i64), true))
+    assert f.glides()
+    let far: f32 = 0.0
+    let n = 0u64
+    while f.glides() && n < 1000u64 { far = far + scrolled(f.glide(0.008)); n = n + 1u64 }
+    assert !f.glides() && far < -500.0 && far > -700.0
+}
+
+test "a finger that rests before it lifts throws nothing" {
+    let f = Finger.new()
+    let _ = f.feel(ev(.Down, 50.0, 400.0, 0i64), true)
+    let _ = f.feel(ev(.Move, 50.0, 300.0, 30i64), true)
+    let _ = f.feel(ev(.Up, 0.0, 0.0, 200i64), true)
+    assert !f.glides()
+}
+
+test "a finger that stops a glide opens nothing" {
+    let f = Finger.new()
+    let _ = f.feel(ev(.Down, 50.0, 400.0, 0i64), true)
+    let _ = f.feel(ev(.Move, 50.0, 300.0, 30i64), true)
+    let _ = f.feel(ev(.Up, 0.0, 0.0, 40i64), true)
+    assert f.glides()
+    assert f.feel(ev(.Down, 50.0, 200.0, 90i64), true).len() == 0u64
+    assert !f.glides()
+    assert f.feel(ev(.Up, 0.0, 0.0, 130i64), true).len() == 0u64
+}
+
+test "a finger that goes sideways over a list chooses nothing" {
+    let f = Finger.new()
+    let _ = f.feel(ev(.Down, 50.0, 400.0, 0i64), true)
+    assert f.feel(ev(.Move, 90.0, 402.0, 30i64), true).len() == 0u64
+    assert f.feel(ev(.Up, 0.0, 0.0, 40i64), true).len() == 0u64
+}
+
+test "more fingers are ignored, and a cancelled one presses no button" {
+    let f = Finger.new()
+    let _ = f.feel(ev(.Down, 50.0, 400.0, 0i64), false)
+    assert f.feel(Event { did: .Down, finger: 1i64, x: 9.0, y: 9.0, ms: 5i64 }, false).len() == 0u64
+    assert f.feel(Event { did: .Up, finger: 1i64, x: 0.0, y: 0.0, ms: 9i64 }, false).len() == 0u64
+    assert f.feel(ev(.Cancel, 0.0, 0.0, 0i64), false) == [Act.Release { x: 50.0, y: -10000.0 }, Act.Move { x: -1.0, y: -1.0 }]
+    assert f.feel(ev(.Up, 0.0, 0.0, 12i64), false).len() == 0u64
+}

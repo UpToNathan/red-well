@@ -44,6 +44,8 @@ enum Msg {
     Ends(bool)
     Enter
     Wheel { list: Scrolled, dy: f32 }
+    /// A finger did something; `feel` hears it after this pass.
+    Touch
     Help
     ScrubTo { at: f32, done: bool }
     Voice
@@ -212,6 +214,10 @@ struct App {
     now_ns: u64
     /// Readable when the graphics card has a picture ready.
     bell: Option<i32>
+    /// The finger on a touchscreen, and what is readable when it does something.
+    finger: redwell.touch.Finger
+    touches: Option<i32>
+    glided_ns: u64
     last_ns: u64
     /// The clock while recording frame by frame; 0 for the real one.
     film_ns: u64
@@ -493,7 +499,7 @@ priv fn on_move(mut s: App, dx: i64, dy: i64) needs { std.sys.Fs } {
 
 fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.system.Native, std.sys.Clock, std.sys.Net, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // A clicked button must not keep the keyboard, or Space would press it again instead of playing.
-    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Point || m is .PointAway || m is .Sized) { c.focus(ui.Id.none()) }
+    if !(m is .Tick || m is .Frame || m is .LoadCover || m is .Desk || m is .Touch || m is .Point || m is .PointAway || m is .Sized) { c.focus(ui.Id.none()) }
     if m is .Open(_) || m is .Page || m is .Point { s.keys = false }
     match m {
         .Open(i) => { open_book(mut s, i); return }
@@ -524,10 +530,11 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.system.N
             return
         }
         .Wheel { list, dy } => {
+            // At the end of a list there is nothing left to glide over.
             match list {
-                .Shelf => { let _ = s.shelf.scroll_by(dy) }
-                .Contents => { let _ = s.toc.scroll_by(dy) }
-                .Settings => { let _ = s.tune.scroll_by(dy) }
+                .Shelf => { if !s.shelf.scroll_by(dy) { s.finger.still() } }
+                .Contents => { if !s.toc.scroll_by(dy) { s.finger.still() } }
+                .Settings => { if !s.tune.scroll_by(dy) { s.finger.still() } }
                 .Page => {
                     s.wheel = s.wheel + dy
                     if (s.wheel > 40.0 || s.wheel < -40.0) && s.turning.len() == 0u64 {
@@ -574,6 +581,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { redwell.system.N
             return
         }
         .LoadCover => { return }
+        .Touch => { return }
         _ => {}
     }
     if m is .Back && s.help { s.help = false; return }
