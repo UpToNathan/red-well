@@ -367,6 +367,8 @@ fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
                     v.col("hit", ui.Box { w: .Fixed { pt: shut.w }, h: .Fixed { pt: shut.h } }) { mut v => v.space() }
                     v.on_click(.Turn(1i64))
                     v.describe_click_label("Open the book")
+                    // Pulled open like a page, or tapped: what can be dragged gets no clicks from the pointer.
+                    v.on_drag({ e => if e.kind is .End && e.dx <= 10.0 && e.y >= 0.0 { .Some(Msg.Turn(1i64)) } else { .None } })
                     on_wheel(mut v, .Page)
                 }
             }
