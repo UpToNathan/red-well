@@ -100,6 +100,9 @@ priv struct Opf {
     spine: Vec<str>
     /// Path of the table of contents (NCX), or empty.
     ncx: str
+    /// Path of the cover image, and of the page made for it, or empty.
+    cover: str
+    cover_page: str
 }
 
 priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
@@ -107,7 +110,8 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
     let dir = std.path.parent(opf_path) ?? ""
     let manifest = Map.new<str, str>()
     let spine_ids = Vec.new<str>()
-    let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "" }
+    let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "" }
+    let cover_id = ""
     let want = 0u8   // 1 = reading dc:title, 2 = reading dc:creator
     scan(data, { t, buf =>
         if t.kind is .StartTag && t.named(buf, "title") && opf.title.is_empty() { want = 1u8 }
@@ -122,7 +126,16 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
                 if t.attr(buf, "href") is .Some(hv) {
                     manifest.insert(idv.value(buf), hv.value(buf))
                     if t.attr(buf, "media-type") is .Some(mt) && mt.value(buf) == "application/x-dtbncx+xml" { opf.ncx = resolve(dir, hv.value(buf)) }
+                    if t.attr(buf, "properties") is .Some(pv) && pv.value(buf).contains("cover-image") { opf.cover = resolve(dir, hv.value(buf)) }
                 }
+            }
+        } else if is_start(t) && t.named(buf, "meta") {
+            if t.attr(buf, "name") is .Some(n) && n.value(buf) == "cover" {
+                if t.attr(buf, "content") is .Some(c) { cover_id = c.value(buf) }
+            }
+        } else if is_start(t) && t.named(buf, "reference") {
+            if t.attr(buf, "type") is .Some(k) && k.value(buf) == "cover" {
+                if t.attr(buf, "href") is .Some(hv) { opf.cover_page = resolve(dir, hv.value(buf)) }
             }
         } else if is_start(t) && t.named(buf, "itemref") {
             let linear = if t.attr(buf, "linear") is .Some(lv) { lv.value(buf) } else { "yes" }
@@ -138,6 +151,7 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
             .None => {}
         }
     }
+    if opf.cover.is_empty() { if manifest.lookup(cover_id) is .Some(href) { opf.cover = resolve(dir, href) } }
     opf
 }
 
@@ -414,7 +428,22 @@ pub fn Epub.open(path: str) -> Epub needs { std.sys.Fs } fails { EpubError } {
         }
     }
     let Reading { file, marks, .. } = move rd
+    hide_cover(mut sections, opf.cover, opf.cover_page)
     Epub { title: opf.title, author: opf.author, sections, file, marks }
+}
+
+/// The book is shown with its cover on the outside, so the page that only repeats it is left empty. It
+/// stays in its place: saved places and links to the voice count the sections.
+priv fn hide_cover(mut sections: Vec<redwell.text.Section>, cover: str, page: str) {
+    for i in 0u64..sections.len() {
+        if sections[i].has_words() { return }
+        if sections[i].blocks.len() != 1u64 { continue }
+        let .Some(p) = sections[i].blocks[0].picture else { continue }
+        if !cover.is_empty() && p.path == cover || !page.is_empty() && sections[i].path == page {
+            sections[i].blocks.clear()
+            sections[i].title = ""
+        }
+    }
 }
 
 /// The bytes of an image in the book (`Picture.path`), or empty.
@@ -476,26 +505,9 @@ priv fn find_cover(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EpubError 
     let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
     let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
     let opf_path = rootfile_path(a)?
-    let data = part(a, opf_path)?
-    let dir = std.path.parent(opf_path) ?? ""
-    let by_id = Map.new<str, str>()
-    let meta_id = ""
-    let href = ""
-    scan(data, { t, buf =>
-        if is_start(t) && t.named(buf, "meta") {
-            if t.attr(buf, "name") is .Some(n) && n.value(buf) == "cover" {
-                if t.attr(buf, "content") is .Some(c) { meta_id = c.value(buf) }
-            }
-        } else if is_start(t) && t.named(buf, "item") {
-            let h = if t.attr(buf, "href") is .Some(hv) { hv.value(buf) } else { "" }
-            if t.attr(buf, "id") is .Some(i) { by_id.insert(i.value(buf), h.clone()) }
-            if t.attr(buf, "properties") is .Some(p) && p.value(buf).contains("cover-image") { href = h.clone() }
-        }
-        false
-    })?
-    if href.is_empty() { href = by_id.lookup(meta_id) ?? "" }
-    if href.is_empty() { fail .MissingPart }
-    part(a, resolve(dir, href))?
+    let opf = read_opf(a, opf_path)?
+    if opf.cover.is_empty() { fail .MissingPart }
+    part(a, opf.cover)?
 }
 
 test "italics, links and pictures" {
@@ -514,4 +526,21 @@ test "italics, links and pictures" {
     assert b[1].spans[2].look == redwell.text.RAISED
     assert b[2].align is .Center
     assert rd.marks.lookup("t/a.xhtml#p1") is .Some(t) && t.blk == 1u32
+}
+
+test "the page that only repeats the cover is left empty" {
+    let sections = Vec.new<redwell.text.Section>()
+    for name in ["cover.jpg", "title.jpg", "", "cover.jpg"] {
+        let b = redwell.text.Block.plain(if name.is_empty() { .Paragraph } else { .Picture }, "")
+        if !name.is_empty() { b.picture = .Some(redwell.text.Picture { path: "t/${name}", alt: "", w: 600u32, h: 900u32, share: 0.0, href: "" }) }
+        let blocks = Vec.new<redwell.text.Block>()
+        blocks.push(b)
+        sections.push(redwell.text.Section { path: "t/a.xhtml", title: "Cover", blocks })
+    }
+    hide_cover(mut sections, "t/cover.jpg", "")
+    assert sections.len() == 4u64
+    assert sections[0].blocks.len() == 0u64 && sections[0].title.is_empty()
+    assert sections[1].blocks.len() == 1u64
+    assert sections[2].blocks.len() == 1u64
+    assert sections[3].blocks.len() == 1u64
 }

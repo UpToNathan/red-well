@@ -234,8 +234,11 @@ pub fn Session.open_entry(mut s: Session, e: Entry) needs { redwell.audio.AudioS
 
 /// Goes to a section (table of contents).
 pub fn Session.go_to_section(mut s: Session, sec: u64) {
-    if sec < section_len(s) {
-        s.place = Place { sec: sec.to_u32() }
+    // An empty one has no page to show.
+    let to = sec
+    while to + 1u64 < section_len(s) && s.text[0].sections[to].blocks.len() == 0u64 { to = to + 1u64 }
+    if to < section_len(s) {
+        s.place = Place { sec: to.to_u32() }
         s.follow = false
     }
 }

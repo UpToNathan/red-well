@@ -111,6 +111,7 @@ priv fn Session.exists(s: Session, p: Place) -> bool {
     if s.text.len() == 0u64 { return true }
     if p.sec.to_u64() >= s.text[0].sections.len() { return false }
     let blocks = s.text[0].sections[p.sec.to_u64()].blocks
+    if blocks.len() == 0u64 { return false }
     p.blk == 0u32 && p.off == 0u32 || p.blk.to_u64() < blocks.len() && p.off.to_u64() <= blocks[p.blk.to_u64()].text.len()
 }
 

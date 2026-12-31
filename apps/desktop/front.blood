@@ -338,7 +338,8 @@ fn draw_front(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
     let spine = left + (if g.step == 2u64 { g.page_w } else { 0.0 })
     // It goes out under the solid book it has become.
     let seen = if f.stage == Stage.Away { std.num.min<f32>((1.0 - f.u) / (1.0 - SHUT_BY - 0.09), 1.0) } else { 1.0 }
-    let over = v.style(ui.Style { overlay: true, blocks_input: f.stage != Stage.Away, group_opacity: seen < 1.0, opacity: seen })
+    // Only the shelf is kept from clicks: beside the closed book the bars work as they always do.
+    let over = v.style(ui.Style { overlay: true, blocks_input: f.stage == Stage.Rise, group_opacity: seen < 1.0, opacity: seen })
     v.stack("front", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
         match f.stage {
             .Rise => {
