@@ -5,7 +5,6 @@ name: Packages
 
 on:
   push:
-    branches: [cross-platform]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
