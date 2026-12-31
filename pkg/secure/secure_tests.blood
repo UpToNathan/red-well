@@ -1,0 +1,94 @@
+namespace redwell.secure
+
+/// Whether `data` holds `part` anywhere.
+priv fn holds(data: [u8], part: [u8]) -> bool {
+    let i = 0u64
+    while i + part.len() <= data.len() {
+        if std.bytes.eq(data[i..i + part.len()], part) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv const HOST: str = "server.test"
+
+priv fn dates() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 0i64 }, not_after: std.time.Timestamp { ns: 4102444800i64 * 1000000000i64 } }
+}
+
+priv fn seed(n: u8) -> [u8; 32] { [n; 32] }
+
+priv fn authority(n: u8) -> Vec<u8> needs { Certs } fails { CertError } { Certs.authority("Test", seed(n), [n; 16], dates())? }
+
+/// Whether a client that trusts `trusted` gets through to a server whose certificate is from the
+/// authority `n`, both sides agreeing.
+priv fn meets(trusted: Vec<u8>, n: u8) -> bool needs { Sys, Certs } fails { CertError, tls.Error, tls.ServerConfigError } {
+    let cert = Certs.server(HOST, seed(100u8), authority(n)?, seed(n), [9u8; 16], dates())?
+    let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let pem = std.bytes.to_str(tls.cert_pem(trusted)) ?? ""
+    provide { Live(pem) } {
+        let id = identity(cert, seed(100u8), HOST)
+        let server = tls.Tls.open_server(tls.ServerConfig { identities: [move id] })?
+        defer tls.Tls.close_server(move server)
+        let there = tls.Tls.accept(server, [0u8; 32])?
+        defer tls.Tls.close(move there)
+        let here = tls.Tls.open_client(.Dns { name: HOST }, roots, [], [], [0u8; 32], std.time.Timestamp { ns: 1800000000i64 * 1000000000i64 })?
+        defer tls.Tls.close(move here)
+        let to_there: Vec<u8> = []
+        let to_here: Vec<u8> = []
+        let (client, service) = (false, false)
+        for _ in 0u32..4u32 {
+            if !client {
+                let r = try tls.Tls.step(here, mut to_here, mut to_there)
+                match r { .Err(_) => return false, .Ok(.NeedMore) => (), .Ok(_) => { client = true } }
+            }
+            if !service {
+                let r = try tls.Tls.step(there, mut to_there, mut to_here)
+                match r { .Err(_) => return false, .Ok(.NeedMore) => (), .Ok(_) => { service = true } }
+            }
+        }
+        client && service
+    }
+}
+
+test "a client meets the server it trusts and no other" {
+    provide { Sys, MlDsa } {
+        assert meets(authority(1u8)?, 1u8)?
+        // The same authority made anew, as in pairing: only its signature differs.
+        assert authority(1u8)? != authority(1u8)?
+        // Another one with the same name.
+        assert !meets(authority(2u8)?, 1u8)?
+    }
+}
+
+test "an authority with an older key is not trusted" {
+    provide { Sys, MlDsa } {
+        let old = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test", key: seed(1u8), serial: [1u8; 16], validity: dates() })?
+        let with_old: Option<bool> = try { meets(old, 1u8)? }
+        assert with_old is .None
+        let with_none: Option<bool> = try { meets([], 1u8)? }
+        assert with_none is .None
+    }
+}
+
+test "only the hybrid key exchange and ML-DSA are offered" {
+    let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    provide { Sys, MlDsa } { provide { Live(std.bytes.to_str(tls.cert_pem(authority(1u8)?)) ?? "") } {
+        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [0u8; 32], std.time.Timestamp { ns: 0i64 })?
+        defer tls.Tls.close(move conn)
+        let rx: Vec<u8> = []
+        let hello: Vec<u8> = []
+        assert tls.Tls.step(conn, mut rx, mut hello)? is .NeedMore
+        // supported_groups (extension 10): 4 bytes, a list of 2 bytes, X25519MLKEM768 alone.
+        let groups: [u8; 8] = [0u8, 10u8, 0u8, 4u8, 0u8, 2u8, 0x11u8, 0xecu8]
+        assert holds(hello.view_of(), groups)
+        // Its key share: 1184 bytes for ML-KEM-768 and 32 for X25519.
+        let share: [u8; 4] = [0x11u8, 0xecu8, 0x04u8, 0xc0u8]
+        assert holds(hello.view_of(), share)
+        // signature_algorithms (extension 13): ML-DSA-65 alone.
+        let signs: [u8; 8] = [0u8, 13u8, 0u8, 4u8, 0u8, 2u8, 0x09u8, 0x05u8]
+        assert holds(hello.view_of(), signs)
+    } }
+}

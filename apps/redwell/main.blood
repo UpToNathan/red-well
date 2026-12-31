@@ -59,25 +59,25 @@ pub fn main() -> u8 {
         if args.len() > 0u64 && args[0] == "--version" { return say(VERSION) }
         if command(args) is .Some(c) {
             match c.0 {
-                "serve" => { return redwell.server.serve(c.1) }
-                "pair" => { return redwell.server.pair() }
+                "serve" => { return provide { redwell.secure.Sys, redwell.secure.MlDsa, redwell.secure.Live("") } { redwell.server.serve(c.1) } }
+                "pair" => { return provide { redwell.secure.Sys, redwell.secure.MlDsa, redwell.secure.Live("") } { redwell.server.pair() } }
                 "devices" => { return redwell.server.list_devices() }
                 "forget" => { return redwell.server.forget(c.1) }
                 "disconnect" => { return redwell.link.disconnect(c.1) }
                 "map" => { return redwell.linker.command(c.1) }
                 "connect" => {
-                    let .Some(m) = redwell.link.read_connect(c.1) else { return 2u8 }
-                    let met = provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(m.ca.clone()) } { provide { redwell.link.At(one(m.host), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                    let .Some(m) = provide { redwell.secure.Sys, redwell.secure.MlDsa } { redwell.link.read_connect(c.1) } else { return 2u8 }
+                    let met = provide { redwell.secure.Sys, redwell.secure.Live(m.ca.clone()), http.DnsLookup, std.sys.TlsRoots.Empty } { provide { redwell.link.At(one(m.host), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
                         redwell.link.meet(m)
                     } } }
                     let .Some(l) = met else { return 1u8 }
-                    return provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(l.ca.clone()) } { provide { redwell.link.At(l.all_routes(), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                    return provide { redwell.secure.Sys, redwell.secure.Live(l.ca.clone()), http.DnsLookup, std.sys.TlsRoots.Empty } { provide { redwell.link.At(l.all_routes(), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
                         redwell.link.greet(l)
                     } } }
                 }
                 _ => {
                     let .Some(l) = redwell.library.load_link(if c.1.len() > 0u64 { c.1[0].clone() } else { "" }) else { return 1u8 }
-                    return provide { tls.Unaudited, http.DnsLookup, redwell.link.Only(l.ca.clone()) } { provide { redwell.link.At(l.all_routes(), redwell.library.away_file(l.id(), "first")) } { provide { http.ClientFetch(redwell.link.dialing()) } {
+                    return provide { redwell.secure.Sys, redwell.secure.Live(l.ca.clone()), http.DnsLookup, std.sys.TlsRoots.Empty } { provide { redwell.link.At(l.all_routes(), redwell.library.away_file(l.id(), "first")) } { provide { http.ClientFetch(redwell.link.dialing()) } {
                         redwell.link.run_helper(l, c.1.len() > 1u64)
                     } } }
                 }

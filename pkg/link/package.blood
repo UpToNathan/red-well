@@ -7,8 +7,9 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "redwell.secure", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "redwell.wire", caps: [] }
-        Dep { name: "redwell.pairing", caps: [.Fs, .Random] }
+        Dep { name: "redwell.pairing", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "redwell.server", caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
     ]

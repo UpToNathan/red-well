@@ -1,15 +1,15 @@
 namespace redwell.server
 
 test "a device is known by its token until it is forgotten" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, redwell.secure.Sys, redwell.secure.MlDsa } {
         let dir = "${std.sys.temp_dir()}/redwell-test-${std.sys.Clock.now()}"
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "XDG_STATE_HOME" }, dir)
             ensure_keys()?
-            let key = std.sys.Fs.read("${server_dir()}/key.pem")?
+            let key = std.sys.Fs.read("${server_dir()}/${KEY_FILE}")?
             ensure_keys()?
-            assert std.sys.Fs.read("${server_dir()}/key.pem")? == key
-            if !(std.os.target() is .Windows) { assert (std.sys.Fs.stat("${server_dir()}/key.pem")?.mode & 0o777u16) == 0o600u16 }
+            assert std.sys.Fs.read("${server_dir()}/${KEY_FILE}")? == key
+            if !(std.os.target() is .Windows) { assert (std.sys.Fs.stat("${server_dir()}/${KEY_FILE}")?.mode & 0o777u16) == 0o600u16 }
             let a = add_device("laptop")?
             let b = add_device("\x1b[31mphone\n")?
             assert a != b

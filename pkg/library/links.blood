@@ -94,9 +94,12 @@ pub fn held(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// The certificate that says who this computer's own server is.
+pub fn own_ca() -> str needs { std.sys.Env } { "${server_dir()}/mldsa-ca.pem" }
+
 /// What this computer's own server is known by; empty when it never ran one.
 pub fn own_id() -> str needs { std.sys.Fs, std.sys.Env } {
-    let ca: Option<str> = try { std.sys.Fs.read_text("${server_dir()}/ca.pem")? }
+    let ca: Option<str> = try { std.sys.Fs.read_text(own_ca())? }
     if ca is .Some(c) { link_id(c) } else { "" }
 }
 

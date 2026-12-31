@@ -158,7 +158,7 @@ priv fn take_ask(key: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std
 
 /// Another way to a server that this computer's reader paired with would be a way to take its place.
 fn peer_ok(p: redwell.wire.Peer) -> bool {
-    if p.port == 0u16 || p.token.len() != 64u64 || p.ca.len() > 4096u64 || !p.ca.starts_with("-----BEGIN CERTIFICATE-----") { return false }
+    if p.port == 0u16 || p.token.len() != 64u64 || p.ca.len() > 12288u64 || !p.ca.starts_with("-----BEGIN CERTIFICATE-----") { return false }
     if p.routes.len() == 0u64 || p.routes.len() > redwell.library.MOST_ROUTES { return false }
     for r in p.routes { if !redwell.wire.good_route(r) { return false } }
     true

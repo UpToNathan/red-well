@@ -42,25 +42,20 @@ pub fn clean_code(typed: str) -> Option<str> {
     (try out.to_str()).ok()
 }
 
-/// The key of the certificate authority that exists only while pairing. Both sides make it from
+/// The seed of the certificate authority that exists only while pairing. Both sides make it from
 /// the code, so each proves to the other that it knows the code before anything is said.
 pub fn pair_key(code: str) -> [u8; 32] {
-    let prk = std.crypto.hkdf_sha256_extract("red well pairing 1", code)
+    let prk = std.crypto.hkdf_sha256_extract("red well pairing 2", code)
     let key: [u8; 32] = [0u8; 32]
-    let round = 0u8
-    loop {
-        let info: [u8; 1] = [round]
-        std.crypto.hkdf_sha256_expand_into(prk, info, mut key) ?? ()
-        // All but one in 2^32 candidates are good keys.
-        if tls.p256_scalar_valid(key) || round == 255u8 { return key }
-        round = round + 1u8
-    }
+    std.crypto.hkdf_sha256_expand_into(prk, "ml-dsa-65", mut key) ?? ()
+    key
 }
 
-/// That authority's certificate. The dates are fixed so that both sides make the same one.
-pub fn pair_authority(code: str) -> Vec<u8> fails { tls.CertWriteError } {
+/// That authority's certificate. Its signature differs each time; its name and key, which are what
+/// counts, do not.
+pub fn pair_authority(code: str) -> Vec<u8> needs { redwell.secure.Certs } fails { redwell.secure.CertError } {
     let serial: [u8; 16] = [7u8; 16]
-    tls.cert_ca_p256(tls.CertAuthority { common_name: "Red Well pairing", key: pair_key(code), serial, validity: always() })?
+    redwell.secure.Certs.authority("Red Well pairing", pair_key(code), serial, always())?
 }
 
 /// From 2020 to 2100: pairing again replaces a certificate, not a date.

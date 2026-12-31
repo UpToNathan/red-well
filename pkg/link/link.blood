@@ -19,7 +19,7 @@ pub enum Trouble {
 }
 
 /// Whatever name is asked for is at one of these `routes`: the client tries one address after the
-/// other. With `Only`, it reaches one server and no other. A file in the cache says where to begin.
+/// other. The certificate it trusts lets it reach one server and no other. A file in the cache says where to begin.
 pub layer At(routes: Vec<str>, first: str): http.HostLookup needs { http.HostLookup, std.sys.Fs } {
     fn resolve(_name: str) -> Vec<str> fails { http.FetchError } {
         let out = Vec.new<str>()
@@ -36,15 +36,6 @@ pub layer At(routes: Vec<str>, first: str): http.HostLookup needs { http.HostLoo
 
 priv fn first_route(path: str) -> u64 needs { std.sys.Fs } {
     if path.is_empty() { 0u64 } else { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64 }
-}
-
-/// Trusts `ca` and nobody else: not what the system trusts, and no company.
-pub layer Only(ca: str): std.sys.TlsRoots {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        let b = std.bytes.Bytes.new()
-        b.push_bytes(ca)
-        std.sys.RootSource.Pem { bytes: b }
-    }
 }
 
 /// How the client may dial: home addresses too, but only ever with TLS.
@@ -131,7 +122,7 @@ fn read_address(text: str) -> Option<(str, u16)> {
 /// What `redwell connect HOST CODE` was asked to do.
 pub struct Meeting { pub host: str, pub port: u16, pub code: str, pub ca: str }
 
-pub fn read_connect(args: Vec<str>) -> Option<Meeting> needs { std.sys.Stdio } {
+pub fn read_connect(args: Vec<str>) -> Option<Meeting> needs { redwell.secure.Certs, std.sys.Stdio } {
     let at = if args.len() == 2u64 { read_address(args[0]) } else { Option<(str, u16)>.None }
     let .Some((host, port)) = at else { std.sys.Stdio.eprintln("usage: redwell connect HOST CODE\nThe server shows the code: run `redwell pair` there."); return .None }
     let .Some(code) = redwell.pairing.clean_code(args[1]) else { std.sys.Stdio.eprintln("redwell: that is not a pairing code"); return .None }
@@ -141,14 +132,14 @@ pub fn read_connect(args: Vec<str>) -> Option<Meeting> needs { std.sys.Stdio } {
 }
 
 /// Meets the server that shows this code, trusting nothing that does not know it, and keeps what
-/// it takes to recognize that server from now on. Runs `At` the host and with `Only` the code's CA.
+/// it takes to recognize that server from now on. Runs `At` the host, trusting only the code's authority.
 pub fn meet(m: Meeting) -> Option<redwell.library.Link> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let met = try { introduce(m)? }
     match met {
         .Err(t) => {
             std.sys.Stdio.eprintln(match t {
                 .Away => "redwell: ${m.host} does not answer. Is `redwell pair` still waiting there, and can this computer reach it?"
-                .Stranger | .Refused => "redwell: this is not the code ${m.host} shows"
+                .Stranger | .Refused => "redwell: this is not the code ${m.host} shows, or ${m.host} runs an older version of Red Well"
                 .Gone | .Known | .Odd => "redwell: ${m.host} runs another version of Red Well"
             })
             .None

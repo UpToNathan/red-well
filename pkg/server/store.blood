@@ -5,16 +5,18 @@ namespace redwell.server
 fn server_dir() -> str needs { std.sys.Env } { redwell.library.server_dir() }
 priv fn devices_dir() -> str needs { std.sys.Env } { "${server_dir()}/devices" }
 
+/// Its certificate and the seed of its key. The files of versions before these had other names.
+priv const CERT_FILE: str = "mldsa-cert.hex"
+priv const KEY_FILE: str = "mldsa-key.hex"
+
 pub enum KeyError { Io, Random, Certificate }
 
 priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { KeyError } {
-    loop {
-        let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .Random }
-        let key: [u8; 32] = [0u8; 32]
-        let i = 0u64
-        while i < 32u64 { key[i] = raw[i]; i = i + 1u64 }
-        if tls.p256_scalar_valid(key) { return key }
-    }
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .Random }
+    let key: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 { key[i] = raw[i]; i = i + 1u64 }
+    key
 }
 
 priv fn random_serial() -> [u8; 16] needs { std.sys.Random } fails { KeyError } {
@@ -27,54 +29,52 @@ priv fn random_serial() -> [u8; 16] needs { std.sys.Random } fails { KeyError } 
     out
 }
 
-/// The certificate for the server's one name under this authority: chain and key, as PEM.
-priv fn issue(ca: Vec<u8>, ca_key: [u8; 32]) -> (Vec<u8>, Vec<u8>) needs { std.sys.Random } fails { KeyError } {
+/// The certificate for the server's one name under this authority, and the seed of its key.
+priv fn issue(ca: Vec<u8>, ca_key: [u8; 32]) -> (Vec<u8>, [u8; 32]) needs { std.sys.Random, redwell.secure.Certs } fails { KeyError } {
     let key = random_key()?
     let serial = random_serial()?
-    try {
-        let leaf = tls.cert_leaf_p256(redwell.wire.HOST, redwell.pairing.always(), ca, ca_key, key, serial)?
-        (tls.cert_pem(leaf), tls.p256_pkcs8_pem(key)?)
-    } catch { _ => fail .Certificate }
+    try { (redwell.secure.Certs.server(redwell.wire.HOST, key, ca, ca_key, serial, redwell.pairing.always())?, key) } catch { _ => fail .Certificate }
 }
 
 /// Makes the server's own certificate authority and certificate, the first time. The authority's
 /// key is forgotten at once, so it can never vouch for another server.
-pub fn ensure_keys() needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { KeyError } {
+pub fn ensure_keys() needs { std.sys.Fs, std.sys.Env, std.sys.Random, redwell.secure.Certs } fails { KeyError } {
     let dir = server_dir()
     try { redwell.library.private_dir(dir)?; redwell.library.private_dir(devices_dir())? } catch { _ => fail .Io }
-    if std.sys.Fs.exists("${dir}/key.pem") ?? false { return }
+    if std.sys.Fs.exists("${dir}/${KEY_FILE}") ?? false { return }
     let ca_key = random_key()?
     let serial = random_serial()?
-    let ca = try {
-        tls.cert_ca_p256(tls.CertAuthority { common_name: "Red Well", key: ca_key, serial, validity: redwell.pairing.always() })?
-    } catch { _ => fail .Certificate }
+    let ca = try { redwell.secure.Certs.authority("Red Well", ca_key, serial, redwell.pairing.always())? } catch { _ => fail .Certificate }
     let made = issue(ca, ca_key)?
     std.crypto.Wipe.wipe_in_place(mut ca_key)
     try {
-        redwell.library.write_private("${dir}/ca.pem", tls.cert_pem(ca))?
-        redwell.library.write_private("${dir}/chain.pem", made.0)?
-        redwell.library.write_private("${dir}/key.pem", made.1)?
+        redwell.library.write_private(redwell.library.own_ca(), tls.cert_pem(ca))?
+        redwell.library.write_private("${dir}/${CERT_FILE}", std.bytes.of_str(std.enc.hex_str(made.0)))?
+        redwell.library.write_private("${dir}/${KEY_FILE}", std.bytes.of_str(std.enc.hex_32(made.1)))?
     } catch { _ => fail .Io }
 }
 
 /// What `run_tls` presents: this certificate, for the one name there is.
-fn identity(chain: Vec<u8>, key: Vec<u8>) -> tls.ServerConfig fails { KeyError } {
-    let id = try { tls.ServerIdentity.from_pem(chain, key, [redwell.wire.HOST])? } catch { _ => fail .Certificate }
+fn identity(cert: Vec<u8>, key: [u8; 32]) -> tls.ServerConfig {
+    let id = redwell.secure.identity(cert, key, redwell.wire.HOST)
     tls.ServerConfig { identities: [move id], alpn: ["http/1.1"] }
 }
 
 fn own_identity() -> tls.ServerConfig needs { std.sys.Fs, std.sys.Env } fails { KeyError } {
     let dir = server_dir()
-    let chain = try { std.sys.Fs.read("${dir}/chain.pem")? } catch { _ => fail .Io }
-    let key = try { std.sys.Fs.read("${dir}/key.pem")? } catch { _ => fail .Io }
-    identity(chain, key)?
+    let cert = try { std.enc.hex_decode_vec(std.sys.Fs.read_text("${dir}/${CERT_FILE}")?)? } catch { _ => fail .Io }
+    let raw = try { std.enc.hex_decode_vec(std.sys.Fs.read_text("${dir}/${KEY_FILE}")?)? } catch { _ => fail .Io }
+    if raw.len() != 32u64 { fail .Certificate }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = raw[i] }
+    identity(cert, key)
 }
 
 /// The identity that only someone with the pairing code accepts, and can be sure of.
-fn pair_identity(code: str) -> tls.ServerConfig needs { std.sys.Random } fails { KeyError } {
+fn pair_identity(code: str) -> tls.ServerConfig needs { std.sys.Random, redwell.secure.Certs } fails { KeyError } {
     let ca = try { redwell.pairing.pair_authority(code)? } catch { _ => fail .Certificate }
     let made = issue(ca, redwell.pairing.pair_key(code))?
-    identity(made.0, made.1)?
+    identity(made.0, made.1)
 }
 
 /// A paired device. Its file is named by the SHA-256 of its token.

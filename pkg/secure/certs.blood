@@ -1,0 +1,44 @@
+/// Making Red Well's certificates. Their keys and signatures are ML-DSA-65, which a quantum
+/// computer cannot forge; a key is kept as the 32 random bytes it grows from.
+namespace redwell.secure
+
+pub enum CertError { Refused }
+
+pub service Certs {
+    /// An authority called `name`, whose key grows from `seed`.
+    fn authority(name: str, seed: [u8; 32], serial: [u8; 16], valid: tls.CertValidity) -> Vec<u8> fails { CertError }
+    /// A certificate for the server `host`, whose key grows from `seed`, under that authority.
+    fn server(host: str, seed: [u8; 32], ca: [u8], ca_seed: [u8; 32], serial: [u8; 16], valid: tls.CertValidity) -> Vec<u8> fails { CertError }
+}
+
+pub layer MlDsa: Certs needs { Sys } {
+    fn authority(name: str, seed: [u8; 32], serial: [u8; 16], valid: tls.CertValidity) -> Vec<u8> fails { CertError } {
+        make(name, [], seed, seed, serial, valid)?
+    }
+    fn server(host: str, seed: [u8; 32], ca: [u8], ca_seed: [u8; 32], serial: [u8; 16], valid: tls.CertValidity) -> Vec<u8> fails { CertError } {
+        if ca.len() == 0u64 { fail .Refused }
+        make(host, ca, ca_seed, seed, serial, valid)?
+    }
+}
+
+priv fn make(name: str, ca: [u8], ca_seed: [u8; 32], seed: [u8; 32], serial: [u8; 16], valid: tls.CertValidity) -> Vec<u8> needs { Sys } fails { CertError } {
+    // A key and a signature take 5261 bytes together.
+    let out: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let len = 0u64
+    let raw_name: [u8] = name
+    if Sys.make_cert(raw_name, ca, ca_seed, seed, serial, floor_unix_seconds(valid.not_before), floor_unix_seconds(valid.not_after), mut out.slice_mut(0u64, 8192u64), mut len) != 1i32 { fail .Refused }
+    std.slice.to_vec(out.view_range(0u64, len))
+}
+
+/// What a server needs to show who it is: its certificate and the seed of its key. `tls.ServerKey`
+/// has no ML-DSA, so the seed travels as its other kind of 32-byte seed; `Live` takes no real one.
+pub fn identity(cert: Vec<u8>, seed: [u8; 32], host: str) -> tls.ServerIdentity {
+    tls.ServerIdentity { chain: [cert.clone()], key: tls.ServerKey.ed25519(seed), names: [host.clone()] }
+}
+
+/// The certificate in a PEM text that holds just one; nothing when there is none.
+priv fn pem_der(pem: str) -> Vec<u8> {
+    let body = ""
+    for line in pem.split("\n") { if !line.starts_with("-----") { body = "${body}${line.trim()}" } }
+    std.enc.base64_decode_vec(body, .Standard) ?? []
+}
