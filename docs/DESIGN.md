@@ -21,6 +21,7 @@ on Linux, plus libpulse. macOS and Windows need nothing but the system; wgpu is 
 | `scene` | the bookcase and its books as solid things: how a book looks from its cover and names, and the drawing, on the graphics card |
 | `remote` | media keys and player controls, and the tray icon with its menu: over D-Bus (MPRIS) on Linux, through `system` elsewhere |
 | `system` | what macOS and Windows do through their own calls: Now Playing or the media controls, the menu bar or tray icon, one window for all starts, dark mode |
+| `touch` | fingers on a touchscreen, which Blood's window does not hear: what they do becomes what a pointer would do |
 | `wire`, `pairing` | what server and apps say to each other; the one-time code and the certificates made from it |
 | `server` | `redwell serve` and `pair`: keys, paired devices, and the answers |
 | `link` | the other side: `connect`, and the helper process that fetches a server's books into the cache |
@@ -80,6 +81,6 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - `blood lint` reports style warnings (mostly caught errors that are dropped on purpose).
 
 ## Checking
-- Tests: `blood test pkg/{bus,epub,far,layout,library,link,linker,pairing,remote,secure,server,settings,sync,theme,wire}`
+- Tests: `blood test pkg/{bus,epub,far,layout,library,link,linker,pairing,remote,secure,server,settings,sync,theme,touch,wire}`
 - `redwell --shot out.png 1180x820 "open=TITLE" next half` draws off-screen; it saves nothing and
   starts no jobs. `REDWELL_SETTINGS` and `REDWELL_THEME` point it at other files.
