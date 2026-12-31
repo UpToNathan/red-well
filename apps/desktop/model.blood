@@ -166,6 +166,11 @@ struct App {
     /// Asked for by a message, done by `settle` once text can be measured.
     want_turn: i64
     drag_dx: f32
+    /// Whether the page is held, and whether this hold had its turn already: one hold turns one page.
+    drag_on: bool
+    drag_used: bool
+    /// The reader was put back after a drag, which shows nothing new: the next `flow` does not animate.
+    drag_undone: bool
     drag_before: redwell.session.Place
     drag_follow: bool
     contents: bool
@@ -368,22 +373,41 @@ priv fn advance_turn(mut s: App) {
     let dist = if gap < 0.0 { 0.0 - gap } else { gap }
     let speed = std.num.min<f32>(2.6, 0.35 + dist * 5.0) * step
     if dist <= speed {
-        // A drag that was let go early: put the reader back where it was.
-        let undone = (s.turning[0].dir > 0i64) == (s.turning[0].target < 0.5)
         s.turning.clear()
-        if undone && s.book.len() > 0u64 {
-            s.book[0].place = s.drag_before
-            s.book[0].follow = s.drag_follow
-        }
     } else {
         s.turning[0].u = s.turning[0].u + (if gap < 0.0 { 0.0 - speed } else { speed })
     }
+}
+
+/// Moves the held page to where the pointer is.
+fn pull_page(mut s: App) {
+    let g = geometry(s)
+    let span = g.page_w * g.step.to_f32() * 0.9
+    let p = if s.turning[0].dir > 0i64 { (0.0 - s.drag_dx) / span } else { s.drag_dx / span }
+    let c = std.num.min<f32>(std.num.max<f32>(p, 0.0), 1.0)
+    s.turning[0].u = if s.turning[0].dir > 0i64 { c } else { 1.0 - c }
+}
+
+/// Lets go of the held page: from where it is it goes on over, or back when it was hardly moved, and
+/// then the reader is put back too. A hold that is broken off, as when the pointer goes to another
+/// window, counts the same: the page is where the hand left it.
+fn drop_page(mut s: App) {
+    s.turning[0].dragging = false
+    let done = if s.turning[0].dir > 0i64 { s.turning[0].u } else { 1.0 - s.turning[0].u }
+    let keep = done > 0.18
+    s.turning[0].target = if (s.turning[0].dir > 0i64) == keep { 1.0 } else { 0.0 }
+    if keep || s.book.len() == 0u64 { return }
+    s.book[0].place = s.drag_before
+    s.book[0].follow = s.drag_follow
+    s.drag_undone = true
 }
 
 priv fn on_page(mut s: App, kind: u8, x: f32, y: f32, dx: f32) needs { redwell.audio.AudioSink, std.sys.Process } {
     let g = geometry(s)
     if kind == 0u8 {
         s.drag_dx = 0.0
+        s.drag_on = true
+        s.drag_used = false
         s.drag_before = s.book[0].place
         s.drag_follow = s.book[0].follow
         return
@@ -393,22 +417,15 @@ priv fn on_page(mut s: App, kind: u8, x: f32, y: f32, dx: f32) needs { redwell.a
         let far = dx > 10.0 || dx < -10.0
         if s.turning.len() == 0u64 {
             // With turns set to instant there is nothing to drag; the page changes on release.
-            if far && s.settings.turn() != redwell.settings.Turn.None { s.want_turn = if dx < 0.0 { 2i64 } else { -2i64 } }
-        } else if s.turning[0].dragging {
-            let span = g.page_w * g.step.to_f32() * 0.9
-            let p = if s.turning[0].dir > 0i64 { (0.0 - dx) / span } else { dx / span }
-            let c = std.num.min<f32>(std.num.max<f32>(p, 0.0), 1.0)
-            s.turning[0].u = if s.turning[0].dir > 0i64 { c } else { 1.0 - c }
-        }
+            if far && !s.drag_used && s.settings.turn() != redwell.settings.Turn.None {
+                s.want_turn = if dx < 0.0 { 2i64 } else { -2i64 }
+                s.drag_used = true
+            }
+        } else if s.turning[0].dragging { pull_page(mut s) }
         return
     }
-    if s.turning.len() > 0u64 && s.turning[0].dragging {
-        s.turning[0].dragging = false
-        let done = if s.turning[0].dir > 0i64 { s.turning[0].u } else { 1.0 - s.turning[0].u }
-        let keep = kind == 2u8 && done > 0.18
-        s.turning[0].target = if (s.turning[0].dir > 0i64) == keep { 1.0 } else { 0.0 }
-        return
-    }
+    s.drag_on = false
+    if s.turning.len() > 0u64 && s.turning[0].dragging { drop_page(mut s); return }
     if kind == 2u8 && s.settings.turn() == redwell.settings.Turn.None && (s.drag_dx > 40.0 || s.drag_dx < -40.0) {
         s.want_turn = if s.drag_dx < 0.0 { 1i64 } else { -1i64 }
         return

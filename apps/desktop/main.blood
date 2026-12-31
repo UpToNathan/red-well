@@ -174,7 +174,10 @@ priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
     let laid = s.reader.laid
     let dir = 0i64
     let dragging = false
-    if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing {
+    let undone = s.drag_undone
+    s.drag_undone = false
+    if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing && !undone {
+        s.drag_used = true
         dir = if s.reader.sec > before.sec || (s.reader.sec == before.sec && s.reader.page > before.first) { 1i64 } else { -1i64 }
     } else if s.want_turn != 0i64 {
         dragging = s.want_turn == 2i64 || s.want_turn == -2i64
@@ -194,6 +197,11 @@ priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
         Turning { early: move after, late: move before, u: 1.0, target: 0.0, dragging, dir }
     }
     s.turning.push(move t)
+    if dragging {
+        pull_page(mut s)
+        // Quick hands let go before the page was there to hold.
+        if !s.drag_on { drop_page(mut s) }
+    }
     true
 }
 
@@ -351,6 +359,9 @@ priv fn shoot(mut s: App, args: Vec<str>) -> u8 needs { redwell.system.Native, s
         else if a == "openhalf" { msg = .Turn(1i64); wait = 1u64 }
         else if a == "next" { msg = .Turn(1i64); wait = 1200u64 }
         else if a == "prev" { msg = .Turn(-1i64); wait = 1200u64 }
+        else if a == "grab" { msg = .Page { kind: 0u8, x: 300.0, y: 300.0, dx: 0.0 } }
+        else if a.starts_with("pull=") { msg = .Page { kind: 1u8, x: 300.0, y: 300.0, dx: 0.0 - number(a[5..a.len()]).to_f32() } }
+        else if a == "drop" || a == "lose" { msg = .Page { kind: if a == "drop" { 2u8 } else { 3u8 }, x: 300.0, y: 300.0, dx: 0.0 } }
         else if a == "half" { msg = .Turn(1i64); wait = 230u64 }
         else if a.starts_with("play=") { msg = .PlayPause; wait = number(a[5..a.len()]) * 1000u64 }
         else if a.starts_with("seek=") { if s.book.len() > 0u64 { s.book[0].seek_ms(number(a[5..a.len()])) } }
@@ -431,7 +442,7 @@ pub fn run(args: Vec<str>) -> u8 needs { redwell.system.Native, std.sys.Clock, s
         desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false, low: false }, silk: Silk.none(), order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
         reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
-        drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
+        drag_on: false, drag_used: false, drag_undone: false, drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
         w: 1180.0, h: 820.0
