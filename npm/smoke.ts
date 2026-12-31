@@ -194,7 +194,7 @@ await rm(top, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
 console.log(bad ? `${bad} failed` : "all good")
 process.exit(bad ? 1 : 0)
 
-/** A made-up touchscreen: turns a page of the open book, goes back to the shelf and opens another book there. */
+/** A made-up touchscreen: turns a page of the open book, goes back to the shelf and scrolls it. */
 async function fingers(home: string, out: string) {
   const { dlopen, ptr } = await import("bun:ffi")
   const { symbols: user32 } = dlopen("user32.dll", {
@@ -204,6 +204,7 @@ async function fingers(home: string, out: string) {
     GetClientRect: { args: ["u64", "ptr"], returns: "i32" },
     ClientToScreen: { args: ["u64", "ptr"], returns: "i32" },
     SetForegroundWindow: { args: ["u64"], returns: "i32" },
+    WindowFromPoint: { args: ["i64"], returns: "u64" },
     GetDpiForWindow: { args: ["u64"], returns: "u32" },
   })
   const window = user32.FindWindowW(ptr(Buffer.from("BloodUiWindowClass\0", "utf16le")), null)
@@ -214,6 +215,10 @@ async function fingers(home: string, out: string) {
   const point = user32.GetDpiForWindow(window) / 96
   if (!user32.InitializeTouchInjection(1, 3)) return report("Windows takes a made-up finger", false)
   user32.SetForegroundWindow(window)
+  await Bun.sleep(500)
+  // A new Windows may still show its own first questions over everything.
+  const middle = (BigInt(corner[1] + (h >> 1)) << 32n) | BigInt(corner[0] + (w >> 1))
+  if (BigInt(user32.WindowFromPoint(middle)) !== BigInt(window)) return console.log("note a finger was not tried: something else lies over the window")
   let taken = true
   // POINTER_TOUCH_INFO. The flags: in range, in contact, and going down, moving or up.
   const touch = (flags: number, x: number, y: number) => {
@@ -234,9 +239,10 @@ async function fingers(home: string, out: string) {
     await Bun.spawn(["powershell", "-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $p=New-Object Drawing.Bitmap ${w},${h}; [Drawing.Graphics]::FromImage($p).CopyFromScreen(${corner[0]},${corner[1]},0,0,$p.Size); $p.Save('${file}')`], { stdout: "inherit", stderr: "inherit" }).exited
     return Bun.hash(await Bun.file(file).bytes())
   }
+  // The book is closed, in the middle.
   const seen = [await photo("touch-0-before")]
   const step = async (what: string, name: string) => { await Bun.sleep(4000); seen.push(await photo(name)); report(what, taken && seen.at(-1) !== seen.at(-2), `${w}x${h}`) }
-  await drag(w * 0.8, h * 0.5, w * 0.2, h * 0.5); await step("a finger turns a page", "touch-1-page")
+  await drag(w * 0.6, h * 0.5, w * 0.2, h * 0.5); await step("a finger turns a page", "touch-1-page")
   await drag(24 * point, 20 * point, 24 * point, 20 * point, 1); await step("a finger presses a button", "touch-2-shelf")
   await drag(w * 0.5, h * 0.8, w * 0.5, h * 0.4); await step("a finger scrolls the shelf", "touch-3-scrolled")
 }
