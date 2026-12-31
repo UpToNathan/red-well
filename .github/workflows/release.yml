@@ -1,0 +1,50 @@
+# Makes a release: Actions, Release, Run workflow, and the new version. It writes the version into the
+# sources, tags that commit and starts Packages on the tag, which builds, tries, waits for a review and
+# publishes to npm and to the Releases page.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version, like 0.2.0
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: release
+
+jobs:
+  tag:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Set the version
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::a version looks like 0.2.0"; exit 1; }
+          if [ -n "$(git tag -l "v$VERSION")" ]; then echo "::error::v$VERSION is there already"; exit 1; fi
+          old=$(sed -n 's/.*version: "\(.*\)".*/\1/p' apps/redwell/package.blood)
+          if [ "$(printf '%s\n' "$old" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then echo "::error::$VERSION is older than $old"; exit 1; fi
+          sed -i "s/^\( *version: \)\"$old\"/\1\"$VERSION\"/" apps/*/package.blood
+          sed -i "s/^const VERSION: str = \"$old\"/const VERSION: str = \"$VERSION\"/" apps/redwell/main.blood
+          grep -q "\"$VERSION\"" apps/redwell/package.blood && grep -q "^const VERSION: str = \"$VERSION\"" apps/redwell/main.blood
+          git diff --stat
+      - name: Tag it
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -qam "Red Well $VERSION"
+          git tag "v$VERSION"
+          git push --atomic origin HEAD:main "v$VERSION"
+      # What this token pushes starts no workflow by itself.
+      - run: gh workflow run packages.yml --ref "v$VERSION" -f publish=true

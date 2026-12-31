@@ -18,21 +18,20 @@ also works where install scripts are blocked. Arguments, signals and exit codes 
     bun npm/pack.ts main
     SMOKE=/tmp/pictures bun npm/try.ts   # installs them with every package manager, in a temporary folder
 
-`.github/workflows/packages.yml` does this on every system, for tags and when started by hand. The packages
+`.github/workflows/packages.yml` does this on every system, for a release and when started by hand. The packages
 are its artifacts.
 
-## Publishing
-The version is the one in `apps/redwell/package.blood`; `VERSION` in `apps/redwell/main.blood` follows it.
+## Making a release
+On GitHub: Actions, Release, Run workflow, and the new version. Or `gh workflow run release.yml -f version=0.2.0`.
 
-The first time, by hand, because npm only trusts a workflow for a package that exists:
+It writes the version into the sources, tags that commit as `v0.2.0` and starts Packages on the tag. When every
+system has been built and tried, GitHub asks for your review; then the packages go to npm, which shows where
+each was built, and the programs to the Releases page. When a runner was missing, "Re-run failed jobs" in
+that run goes on from there; what npm already has is skipped.
 
-1. Make an npm account with two-factor login, and `npm login`.
-2. Start the workflow and get its packages into an empty `npm/dist`: `gh run download RUN -p 'package-*' -D npm/dist`, then
-   `mv npm/dist/package-*/*.tgz npm/dist/` and `bun npm/pack.ts main`.
-3. `bun npm/publish.ts` says what it would do; `bun npm/publish.ts --really` does it.
-4. For each of the six packages: `npm trust github PACKAGE --file packages.yml --repo UpToNathan/red-well --env npm
-   --allow-publish` (npm 11.15 or newer).
-5. On GitHub, make an environment `npm` that asks for your review, and a repository variable `NPM_PUBLISH` = `on`.
-
-From then on: change the version, start the workflow by hand with "publish" ticked. npm shows where each
-package was built. A trust that is not used within two days ends, so do step 4 right before the second release.
+### How it was set up
+npm only trusts a workflow for a package that exists, so a new package is first sent by hand: `npm login`, its
+`.tgz` in `npm/dist` (`gh run download RUN -p 'package-*' -D npm/dist`, then `mv npm/dist/package-*/*.tgz npm/dist/`),
+`bun npm/pack.ts main`, and `bun npm/publish.ts --really`. Then, for each package, `npm trust github PACKAGE
+--file packages.yml --repo UpToNathan/red-well --env npm --allow-publish`. A trust that is not used within two
+days ends. On GitHub, the environment `npm` asks for the review, and the repository variable `NPM_PUBLISH` is `on`.
