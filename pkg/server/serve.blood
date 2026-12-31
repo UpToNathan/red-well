@@ -1,7 +1,7 @@
 /// `redwell serve`, `redwell pair`, `redwell devices` and `redwell forget`.
 namespace redwell.server
 
-priv const HELP: str = "redwell serve [--tailscale | --local] [--port N] [folder ...]"
+priv const HELP: str = "redwell serve [--tailscale | --local] [--anywhere | --relay URL] [--port N] [folder ...]"
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
 
@@ -10,16 +10,24 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line
 @derive(Copy, Eq)
 enum Reach { Home, Tailscale, Local }
 
-priv struct Wish { reach: Reach, port: u16, folders: Vec<str>, bad: bool }
+/// `relay` is the meeting point for computers on other networks, and empty without one. `apart` says
+/// that someone else runs `redwell --far door`.
+priv struct Wish { reach: Reach, port: u16, folders: Vec<str>, relay: str, apart: bool, bad: bool }
 
 priv fn read_wish(args: Vec<str>) -> Wish needs { std.sys.Fs } {
-    let w = Wish { reach: .Home, port: redwell.wire.PORT, folders: Vec.new<str>(), bad: false }
+    let w = Wish { reach: .Home, port: redwell.wire.PORT, folders: Vec.new<str>(), relay: "", apart: false, bad: false }
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         i = i + 1u64
         if a == "--tailscale" { w.reach = .Tailscale }
         else if a == "--local" { w.reach = .Local }
+        else if a == "--anywhere" { w.relay = redwell.wire.RELAY.clone() }
+        else if a == "--relay" {
+            if i < args.len() && redwell.wire.good_relay(args[i]) { w.relay = args[i].clone() } else { w.bad = true }
+            i = i + 1u64
+        }
+        else if a == "--far-apart" { w.apart = true }
         else if a == "--port" {
             let n: Option<u64> = if i < args.len() { try { std.num.parse_u64(args[i])? } } else { .None }
             i = i + 1u64
@@ -103,12 +111,14 @@ pub fn serve(args: Vec<str>) -> u8 needs { redwell.secure.Certs, tls.Tls, std.sy
     say(if addr == http.ANY_ADDR { "Red Well serves your library on port ${w.port} to your home network${if tailscale_addr() is .Some(_) { " and over Tailscale" } else { "" }}." }
         else if addr == http.LOOPBACK { "Red Well serves your library on port ${w.port} to this computer only." }
         else { "Red Well serves your library on port ${w.port} of ${dotted(addr)} only." })
+    if !set_far(w.relay) { std.sys.Stdio.eprintln("redwell: could not write to ${server_dir()}"); return 1u8 }
+    if !w.relay.is_empty() { say("Paired devices reach it from anywhere: they meet at ${w.relay}, which sees nothing of what they say.") }
     say("Only paired devices get in: `redwell pair` lets one in.")
     save_listening(Listening { addr, port: w.port })
     let list = ""
     for f in w.folders { list = "${list}${f}\n" }
     redwell.library.write_private("${server_dir()}/folders.txt", std.bytes.of_str(list)) ?? ()
-    let ran = try { run_library(limits(addr, w.port), w.folders)? }
+    let ran = try { run_library(limits(addr, w.port), w.folders, !w.relay.is_empty() && !w.apart)? }
     match ran {
         .Ok(_) => 0u8
         .Err(e) => { std.sys.Stdio.eprintln(why(e, w.port)); 1u8 }
@@ -146,7 +156,7 @@ pub fn way_here(name: str) -> Option<redwell.wire.Peer> needs { std.sys.Fs, std.
     let routes = own_routes()
     let made: Option<str> = try { add_device(name)? }
     let .Some(token) = made else { return .None }
-    .Some(redwell.wire.Peer { server: own_name(), port: at.port, ca: authority, token, routes })
+    .Some(redwell.wire.Peer { server: own_name(), port: at.port, ca: authority, token, routes, far: redwell.library.own_far() })
 }
 
 priv enum ServeError { Keys, Bind, Run }
@@ -159,10 +169,10 @@ priv fn why(e: ServeError, port: u16) -> str {
     }
 }
 
-priv fn run_library(move limits: http.ServerConfig, folders: Vec<str>) needs { tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process } fails { ServeError } {
+priv fn run_library(move limits: http.ServerConfig, folders: Vec<str>, door: bool) needs { tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process } fails { ServeError } {
     limits.tick_ms = .Some(3000u64)
     let id = try { own_identity()? } catch { _ => fail .Keys }
-    provide { Shelves(folders.clone()), http.Exchange.FromAppGated, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { Shelves(folders.clone(), door), http.Exchange.FromAppGated, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         run_tls(move limits, move id)?
     }
 }
@@ -222,7 +232,7 @@ priv fn PairDoor.ask(mut d: PairDoor, ask: redwell.wire.PairAsk) -> Option<redwe
     // The code is spent now, even if the answer gets lost on its way.
     d.end = .Paired
     d.device = plain_name(ask.device)
-    .Some(redwell.wire.PairAnswer { server: own_name(), port: d.port, ca: authority, token, routes: own_routes() })
+    .Some(redwell.wire.PairAnswer { server: own_name(), port: d.port, ca: authority, token, routes: own_routes(), far: redwell.library.own_far() })
 }
 
 /// What this computer calls itself.
@@ -252,7 +262,7 @@ layer Door(state: std.sync.Shared<std.sync.Mutex<PairDoor>>): http.App, http.Tic
 }
 
 /// Lets one device in: shows a code, and waits on the next port up for the device that knows it.
-pub fn pair() -> u8 needs { redwell.secure.Certs, tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+pub fn pair() -> u8 needs { redwell.secure.Certs, tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Process } {
     let .Some(at) = load_listening() else { std.sys.Stdio.eprintln("redwell: start `redwell serve` first"); return 1u8 }
     let made: Option<str> = try { redwell.pairing.new_code()? }
     let .Some(code) = made else { std.sys.Stdio.eprintln("redwell: no random numbers here"); return 1u8 }
@@ -260,12 +270,20 @@ pub fn pair() -> u8 needs { redwell.secure.Certs, tls.Tls, std.sys.Fs, std.sys.E
     defer std.sync.Shared.release_mutex<PairDoor>(move state)
     let port = if at.port == redwell.wire.PORT { "" } else { ":${at.port}" }
     let host = if at.addr == http.LOOPBACK { "localhost" } else if at.addr == http.ANY_ADDR { own_name() } else { dotted(at.addr) }
-    say("On the other computer, within ten minutes:\n\n    redwell connect ${host}${port} ${code}\n")
+    let far = redwell.library.own_far()
+    if far.good() {
+        let other = if far.relay == redwell.wire.RELAY { "" } else { " --relay ${far.relay}" }
+        say("On the other computer, wherever it is, within ten minutes:\n\n    redwell connect ${code}${other}\n\nOn the same network this works too:\n\n    redwell connect ${host}${port} ${code}\n")
+        let note = redwell.library.Pairing { code: code.clone(), relay: far.relay.clone(), addr: at.addr, port: at.port + 1u16, until_ns: std.sys.Clock.wall().ns + PAIR_NS.to_i64() }
+        let noted = try { redwell.library.write_private(redwell.library.pairing_file(), std.json.encode(note))?; true } catch { _ => false }
+        if noted { redwell.syncjob.start_far("pair") }
+    } else { say("On the other computer, within ten minutes:\n\n    redwell connect ${host}${port} ${code}\n") }
     if at.addr == http.ANY_ADDR {
         if home_addr() is .Some(a) { say("If it does not know that name: ${dotted(a)} on your home network.") }
         if tailscale_addr() is .Some(a) { say("From anywhere, over Tailscale: ${dotted(a)}.") }
     }
     let ran = try { run_door(at, code, state)? }
+    std.sys.Fs.remove(redwell.library.pairing_file()) ?? ()
     let end = std.sync.Shared.with_mutex<PairDoor, (PairEnd, str)>(state, { mut d => (d.end, d.device.clone()) })
     if ran is .Err(e) && end.0 != PairEnd.Paired { std.sys.Stdio.eprintln(why(e, at.port + 1u16)); return 1u8 }
     match end.0 {

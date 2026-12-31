@@ -19,10 +19,12 @@ pub enum Trouble {
 }
 
 /// Whatever name is asked for is at one of these `routes`: the client tries one address after the
-/// other. The certificate it trusts lets it reach one server and no other. A file in the cache says where to begin.
+/// other. The certificate it trusts lets it reach one server and no other. A file in the cache says where
+/// to begin, or that the way there begins on this computer (`redwell --far`).
 pub layer At(routes: Vec<str>, first: str): http.HostLookup needs { http.HostLookup, std.sys.Fs } {
     fn resolve(_name: str) -> Vec<str> fails { http.FetchError } {
         let out = Vec.new<str>()
+        if goes_far(first) { out.push("127.0.0.1"); return out }
         let n = routes.len()
         let from = first_route(first)
         for k in 1u64..n {
@@ -33,6 +35,9 @@ pub layer At(routes: Vec<str>, first: str): http.HostLookup needs { http.HostLoo
         if out.len() > 0u64 { out } else { http.HostLookup.resolve(routes[from % n])? }
     }
 }
+
+priv const FAR: str = "far"
+fn goes_far(path: str) -> bool needs { std.sys.Fs } { !path.is_empty() && (std.sys.Fs.read_text(path) ?? "").trim() == FAR }
 
 priv fn first_route(path: str) -> u64 needs { std.sys.Fs } {
     if path.is_empty() { 0u64 } else { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64 }
@@ -119,28 +124,60 @@ fn read_address(text: str) -> Option<(str, u16)> {
     .Some((parts[0].clone(), p.to_u16()))
 }
 
-/// What `redwell connect HOST CODE` was asked to do.
-pub struct Meeting { pub host: str, pub port: u16, pub code: str, pub ca: str }
+/// What `redwell connect` was asked to do. With no host, the two meet at the meeting point `relay`.
+pub struct Meeting { pub host: str, pub port: u16, pub code: str, pub ca: str, pub relay: str = "" }
 
 pub fn read_connect(args: Vec<str>) -> Option<Meeting> needs { redwell.secure.Certs, std.sys.Stdio } {
-    let at = if args.len() == 2u64 { read_address(args[0]) } else { Option<(str, u16)>.None }
-    let .Some((host, port)) = at else { std.sys.Stdio.eprintln("usage: redwell connect HOST CODE\nThe server shows the code: run `redwell pair` there."); return .None }
-    let .Some(code) = redwell.pairing.clean_code(args[1]) else { std.sys.Stdio.eprintln("redwell: that is not a pairing code"); return .None }
+    let plain = args.clone()
+    let relay = ""
+    if args.len() == 3u64 && args[1] == "--relay" && redwell.wire.good_relay(args[2]) { relay = args[2].clone(); plain = args.slice(0u64, 1u64) }
+    else if args.len() == 1u64 { relay = redwell.wire.RELAY.clone() }
+    let at = if plain.len() == 2u64 { read_address(plain[0]) } else if plain.len() == 1u64 { Option<(str, u16)>.Some(("127.0.0.1", 0u16)) } else { Option<(str, u16)>.None }
+    let .Some((host, port)) = at else { std.sys.Stdio.eprintln("usage: redwell connect CODE [--relay URL]\n       redwell connect HOST CODE\nThe server shows the code: run `redwell pair` there."); return .None }
+    let .Some(code) = redwell.pairing.clean_code(plain[plain.len() - 1u64]) else { std.sys.Stdio.eprintln("redwell: that is not a pairing code"); return .None }
     let ca: Option<str> = try { std.bytes.to_str(tls.cert_pem(redwell.pairing.pair_authority(code)?))? }
     let .Some(authority) = ca else { return .None }
-    .Some(Meeting { host, port, code, ca: authority })
+    .Some(Meeting { host, port, code, ca: authority, relay })
 }
+
+/// Finds the server that shows this code wherever it is, and says where the way there begins on this
+/// computer. A server on this network needs nothing of that.
+pub fn seek(m: Meeting) -> Option<Meeting> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if m.relay.is_empty() { return .Some(m.clone()) }
+    say("Looking for the server that shows this code ...")
+    let until = std.sys.Clock.wall().ns + 60_000_000_000i64
+    let note = redwell.library.Pairing { code: m.code.clone(), relay: m.relay.clone(), addr: 0u32, port: 0u16, until_ns: until }
+    std.sys.Fs.remove(redwell.library.meeting_port()) ?? ()
+    let noted = try { redwell.library.write_private(redwell.library.meeting_file(), std.json.encode(note))?; true } catch { _ => false }
+    if noted { redwell.syncjob.start_far("meet") }
+    while noted && std.sys.Clock.wall().ns < until {
+        if redwell.library.far_port(redwell.library.meeting_port()) is .Some(f) {
+            let at = m.clone()
+            // Pairing is always on the port after a server's own.
+            at.port = f.port - 1u16
+            return .Some(at)
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    end_seek()
+    std.sys.Stdio.eprintln("redwell: no server shows this code. Is `redwell pair` still waiting there, and are both computers on the internet?")
+    .None
+}
+
+pub fn end_seek() needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.remove(redwell.library.meeting_file()) ?? () }
 
 /// Meets the server that shows this code, trusting nothing that does not know it, and keeps what
 /// it takes to recognize that server from now on. Runs `At` the host, trusting only the code's authority.
 pub fn meet(m: Meeting) -> Option<redwell.library.Link> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let met = try { introduce(m)? }
+    end_seek()
+    let host = if m.relay.is_empty() { m.host.clone() } else { "The server" }
     match met {
         .Err(t) => {
             std.sys.Stdio.eprintln(match t {
-                .Away => "redwell: ${m.host} does not answer. Is `redwell pair` still waiting there, and can this computer reach it?"
-                .Stranger | .Refused => "redwell: this is not the code ${m.host} shows, or ${m.host} runs an older version of Red Well"
-                .Gone | .Known | .Odd => "redwell: ${m.host} runs another version of Red Well"
+                .Away => "redwell: ${host} does not answer. Is `redwell pair` still waiting there, and can this computer reach it?"
+                .Stranger | .Refused => "redwell: this is not the code ${host} shows, or ${host} runs an older version of Red Well"
+                .Gone | .Known | .Odd => "redwell: ${host} runs another version of Red Well"
             })
             .None
         }
@@ -158,8 +195,13 @@ priv fn introduce(m: Meeting) -> redwell.library.Link needs { http.Client, std.s
     let ask = redwell.wire.PairAsk { code: m.code.clone(), device: name }
     let r = answer(http.ClientRequest.post(url(m.port + 1u16, "/v1/pair")).with_json<redwell.wire.PairAsk>(ask))?
     let a = r.json<redwell.wire.PairAnswer>() catch { _ => fail .Odd }
-    redwell.library.Link { host: m.host.clone(), port: a.port, server: a.server.clone(), ca: a.ca.clone(), token: a.token.clone(), routes: a.routes.clone() }
+    // Found from afar, it is known by the first of the addresses it has at home.
+    let host = if m.relay.is_empty() { m.host.clone() } else if a.routes.len() > 0u64 && redwell.wire.good_route(a.routes[0]) { a.routes[0].clone() } else { fail .Odd }
+    redwell.library.Link { host, port: a.port, server: a.server.clone(), ca: a.ca.clone(), token: a.token.clone(), routes: a.routes.clone(), far: if a.far.good() { a.far.clone() } else { redwell.wire.Far {} } }
 }
+
+/// What to say after pairing with a server that is somewhere else.
+pub fn greet_far(l: redwell.library.Link) -> u8 needs { std.sys.Stdio } { say("Paired with ${l.server}. Its books appear in Red Well in a moment."); 0u8 }
 
 /// The first look at the library, right after pairing.
 pub fn greet(l: redwell.library.Link) -> u8 needs { http.Client, std.sys.Stdio } {

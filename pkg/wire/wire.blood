@@ -52,6 +52,35 @@ pub struct Linked {
     pub own: bool
 }
 
+/// The way to a server from anywhere: the meeting point it waits at, and the key it is known by
+/// there. Empty when it can only be reached on its own networks.
+@derive(std.Json, Eq, Show)
+pub struct Far { pub relay: str = "", pub key: str = "" }
+
+/// The meeting point of those who name no other: that of blood-p2p's makers.
+pub const RELAY: str = "wss://p2p.anoma.ly/ws"
+
+/// Whether `text` is the address of a meeting point: always encrypted, except on this computer.
+pub fn good_relay(text: str) -> bool {
+    if text.len() > 200u64 { return false }
+    let safe = text.starts_with("wss://") && text.len() > 6u64
+    if !safe && !text.starts_with("ws://127.0.0.1:") { return false }
+    for i in 0u64..text.len() { let c = text.byte(i); if c <= 32u8 || c >= 127u8 || c == '"' || c == '@' || c == '#' { return false } }
+    true
+}
+
+pub fn Far.good(f: Far) -> bool {
+    if !good_relay(f.relay) || f.key.len() != 64u64 { return false }
+    for i in 0u64..64u64 { let c = f.key.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+test "meeting points" {
+    assert good_relay("wss://meet.example/ws") && good_relay("ws://127.0.0.1:9000/ws")
+    assert !good_relay("ws://meet.example/ws") && !good_relay("wss://") && !good_relay("https://meet.example") && !good_relay("wss://a b") && !good_relay("ws://127.0.0.1.example/ws")
+    assert Far { relay: "wss://meet.example/ws", key: std.enc.hex_32([7u8; 32]) }.good() && !Far {}.good()
+}
+
 /// What else a server tells the ones it is paired with.
 @derive(std.Json, Eq, Show)
 pub struct News {
@@ -66,18 +95,19 @@ pub struct News {
     pub maps: Vec<Linked>
     /// When a place in any book last changed, in nanoseconds since 1970.
     pub placed_ns: i64
+    pub far: Far = Far {}
 }
 
 /// Sent once to `redwell pair`, and its answer.
 @derive(std.Json)
 pub struct PairAsk { pub code: str, pub device: str }
 @derive(std.Json)
-pub struct PairAnswer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str> }
+pub struct PairAnswer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str>, pub far: Far = Far {} }
 
 /// A paired computer that runs a server as well says so with this, so that the two are equals:
 /// the token lets the other one in.
 @derive(std.Json, Eq)
-pub struct Peer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str> }
+pub struct Peer { pub server: str, pub port: u16, pub ca: str, pub token: str, pub routes: Vec<str>, pub far: Far = Far {} }
 
 /// Whether `text` is a name or an IPv4 address that can be dialled.
 pub fn good_route(text: str) -> bool {

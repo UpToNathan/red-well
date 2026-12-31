@@ -12,5 +12,6 @@ Package {
         Dep { name: "redwell.pairing", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "redwell.server", caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env, .Net, .Clock, .Stdio], allow_ffi: true }
     ]
 }

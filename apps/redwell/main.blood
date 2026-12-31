@@ -14,7 +14,8 @@ const HELP: str = """
     redwell --tui [...]            the terminal app
     redwell serve [FOLDER ...]     share this computer's library with your other computers
     redwell pair                   on the server: show a code for one more computer
-    redwell connect HOST CODE      on the other computer: use that library
+    redwell connect CODE           on the other computer: use that library, from anywhere
+    redwell connect HOST CODE      the same, when both are on one network
     redwell disconnect NAME        stop using it
     redwell devices                who may use this library
     redwell forget NAME            no longer let that one in
@@ -43,7 +44,7 @@ priv fn one(s: str) -> Vec<str> { let v = Vec.new<str>(); v.push(s.clone()); v }
 /// with a command's name can still be opened as `./serve`.
 priv fn command(args: Vec<str>) -> Option<(str, Vec<str>)> {
     let known = Vec.new<str>()
-    for k in ["serve", "pair", "devices", "forget", "connect", "disconnect", "map", "--helper"] { known.push(k.clone()) }
+    for k in ["serve", "pair", "devices", "forget", "connect", "disconnect", "map", "--helper", "--far"] { known.push(k.clone()) }
     if args.len() == 0u64 || !known.contains(args[0]) { return .None }
     .Some((args[0].clone(), args.slice(1u64, args.len())))
 }
@@ -67,13 +68,26 @@ pub fn main() -> u8 {
                 "map" => { return redwell.linker.command(c.1) }
                 "connect" => {
                     let .Some(m) = provide { redwell.secure.Sys, redwell.secure.MlDsa } { redwell.link.read_connect(c.1) } else { return 2u8 }
+                    let .Some(m) = redwell.link.seek(m) else { return 1u8 }
                     let met = provide { redwell.secure.Sys, redwell.secure.Live(m.ca.clone()), http.DnsLookup, std.sys.TlsRoots.Empty } { provide { redwell.link.At(one(m.host), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
                         redwell.link.meet(m)
                     } } }
                     let .Some(l) = met else { return 1u8 }
+                    if !m.relay.is_empty() { return redwell.link.greet_far(l) }
                     return provide { redwell.secure.Sys, redwell.secure.Live(l.ca.clone()), http.DnsLookup, std.sys.TlsRoots.Empty } { provide { redwell.link.At(l.all_routes(), "") } { provide { http.ClientFetch(redwell.link.dialing()) } {
                         redwell.link.greet(l)
                     } } }
+                }
+                "--far" => {
+                    let what = if c.1.len() > 0u64 { c.1[0].clone() } else { "door" }
+                    return provide { crypto.awslc.Sys, crypto.awslc.Live, redwell.secure.Sys, redwell.secure.Web, http.DnsLookup } {
+                        match what {
+                            "door" => redwell.far.run_door()
+                            "pair" => redwell.far.run_pairing()
+                            "meet" => redwell.far.run_meeting()
+                            _ => redwell.far.run_call(what)
+                        }
+                    }
                 }
                 _ => {
                     let .Some(l) = redwell.library.load_link(if c.1.len() > 0u64 { c.1[0].clone() } else { "" }) else { return 1u8 }

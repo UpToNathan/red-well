@@ -47,6 +47,7 @@ Package {
             "blood_tls_server_accept",
             "blood_tls_server_free",
             "redwell_make_cert",
+            "redwell_conn_web",
         ]
         archives: [
             Archive {

@@ -1,0 +1,362 @@
+/// The line to the meeting point: a WebSocket, over TLS with a post-quantum key exchange. It carries
+/// introductions, and the tunnel's own packets for as long as two computers cannot talk directly.
+namespace redwell.far
+
+priv const SECOND: u64 = 1_000_000_000u64
+/// The meeting point throws away what comes faster than 60 messages a second.
+priv const GAP: u64 = 19_000_000u64
+/// How many may go at once after a pause.
+priv const BURST: u64 = 40u64
+/// Packets waiting for their turn. The tunnel sends lost ones again.
+priv const MOST_WAITING: u64 = 256u64
+
+enum LineEvent {
+    Up
+    Down
+    Offer { from: [u8; 32], text: str }
+    Answer { from: [u8; 32], text: str }
+    Packet { from: [u8; 32], bytes: Vec<u8> }
+    /// The meeting point does not know the one something was sent to.
+    Nobody
+}
+
+enum Cable {
+    None
+    Dial { fd: std.os.Fd }
+    Shake { hs: tls.io.Handshake }
+    Plain { wire: tls.io.Wire }
+    Safe { stream: tls.io.Stream }
+}
+
+@derive(Copy, Eq)
+enum Phase { Off, Dialing, Greeting, Proving, Up }
+
+struct Line {
+    url: str
+    seed: [u8; 32]
+    me: [u8; 32]
+    cable: Cable
+    phase: Phase
+    ws: http.WsClient
+    since: u64
+    heard: u64
+    pinged: u64
+    next_try: u64
+    fails: u64
+    /// Where the meeting point is, and its address for finding out one's own.
+    at: Option<std.sys.SocketAddr>
+    /// Read and not yet looked at.
+    incoming: std.bytes.Bytes
+    packets: std.VecDeque<Vec<u8>>
+    /// When the next packet may go.
+    turn: u64
+    /// What the poller was told of the socket.
+    watched: Option<i32>
+    wants_write: bool
+}
+
+fn Line.new(url: str, seed: [u8; 32]) -> Line {
+    Line {
+        url: url.clone(), seed, me: std.crypto.ed25519_public(seed), cable: .None, phase: .Off, ws: http.WsClient.closed()
+        since: 0u64, heard: 0u64, pinged: 0u64, next_try: 0u64, fails: 0u64, at: .None, incoming: std.bytes.Bytes.new(), packets: std.VecDeque.new(), turn: 0u64, watched: .None, wants_write: false
+    }
+}
+
+fn Line.up(l: Line) -> bool { l.phase == Phase.Up }
+
+/// Where to ask how this computer looks from outside.
+fn Line.mirror(l: Line) -> Option<std.sys.SocketAddr> { if l.at is .Some(a) { .Some(a.with_port(3478u16)) } else { .None } }
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } {
+    let out: [u8; 4] = [0u8; 4]
+    let raw = std.sys.Random.bytes(4u64) catch { _ => return out }
+    for i in 0u64..std.num.min(4u64, raw.len()) { out[i] = raw[i] }
+    out
+}
+
+/// Tries until it has them: without random numbers nothing here would be safe.
+fn random32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0u8; 32]
+    loop {
+        let raw: Option<Vec<u8>> = try { std.sys.Random.bytes(32u64)? }
+        if raw is .Some(v) && v.len() == 32u64 {
+            for i in 0u64..32u64 { out[i] = v[i] }
+            return out
+        }
+    }
+}
+
+fn drop_cable(move c: Cable) needs { std.sys.Net, tls.Tls } {
+    match move c {
+        .None => {}
+        .Dial { fd } => std.sys.Net.close_quiet(move fd)
+        .Shake { hs } => tls.io.Handshake.close(move hs)
+        .Plain { wire } => tls.io.Wire.close(move wire)
+        .Safe { stream } => tls.io.Stream.close(move stream)
+    }
+}
+
+priv fn Line.lay(mut l: Line, move c: Cable) needs { std.sys.Net, tls.Tls } { drop_cable(std.mem.replace(mut l.cable, move c)) }
+
+fn Line.hang_up(mut l: Line, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if l.watched is .Some(fd) { std.sys.Poll.deregister(mut poller, fd) ?? () }
+    l.watched = .None
+    drop_cable(std.mem.replace(mut l.cable, .None))
+    l.phase = .Off
+    l.packets.clear()
+    l.fails = l.fails + 1u64
+    if l.fails >= 3u64 { l.at = .None }
+    // 1, 2, 4 ... 32 seconds.
+    l.next_try = now + (SECOND << std.num.min(5u64, l.fails - 1u64))
+}
+
+priv fn Line.dial(mut l: Line, now: u64) -> bool needs { std.sys.Net, tls.Tls, http.HostLookup } {
+    let url: Option<http.Url> = try { http.ws_parse_url(l.url)? }
+    let .Some(u) = url else { return false }
+    if l.at is .None {
+        let all: Vec<str> = http.HostLookup.resolve(u.host) ?? Vec.new<str>()
+        for a in all {
+            let one: Option<std.sys.SocketAddr> = try { std.sys.SocketAddr.parse_ip(a, u.port)? }
+            if one is .Some(s) && s.is_v4() { l.at = .Some(s); break }
+        }
+    }
+    let .Some(at) = l.at else { return false }
+    let started: Option<std.os.TcpConnectStart> = try { std.sys.Net.connect_start(at)? }
+    match move started {
+        .None => { return false }
+        .Some(s) => match move s {
+            .Connected { fd } | .InProgress { fd } => { l.lay(.Dial { fd: move fd }) }
+        }
+    }
+    l.phase = .Dialing
+    l.since = now
+    true
+}
+
+/// The first bytes once the socket is there: TLS, or the WebSocket's own greeting.
+priv fn Line.greet(mut l: Line) -> bool needs { std.sys.Random } {
+    let url: Option<http.Url> = try { http.ws_parse_url(l.url)? }
+    let .Some(u) = url else { return false }
+    let nonce: [u8; 16] = [0u8; 16]
+    let r = random32()
+    for i in 0u64..16u64 { nonce[i] = r[i] }
+    let usual = if u.scheme == http.Scheme.Https { 443u16 } else { 80u16 }
+    let host = if u.port == usual { u.host.clone() } else { "${u.host}:${u.port}" }
+    let made: Option<http.WsClient> = try { http.WsClient.connect(host, u.target, nonce, [], .None, http.WsClientConfig { max_frame_bytes: 262144u64, max_message_bytes: 262144u64 })? }
+    let .Some(ws) = move made else { return false }
+    l.ws = move ws
+    l.phase = .Greeting
+    true
+}
+
+/// Moves the connection on as far as it goes now. False when it is broken.
+priv fn Line.advance(mut l: Line) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    match move std.mem.replace(mut l.cable, .None) {
+        .None => false
+        .Dial { fd } => {
+            let open = try { std.sys.Net.connect_finish(fd)?; true } catch { _ => false }
+            if !open { std.sys.Net.close_quiet(move fd); return false }
+            if l.url.starts_with("ws://") {
+                l.lay(.Plain { wire: tls.io.Wire.new(move fd) })
+                return l.greet()
+            }
+            let url: Option<http.Url> = try { http.ws_parse_url(l.url)? }
+            let name: Option<tls.ServerName> = if url is .Some(u) { try { tls.ServerName.parse(u.host)? } } else { .None }
+            let roots: Option<tls.TrustStore> = try { tls.TrustStore.system()? }
+            let .Some(n) = name else { std.sys.Net.close_quiet(move fd); return false }
+            let .Some(r) = move roots else { std.sys.Net.close_quiet(move fd); return false }
+            let begun: Option<tls.io.Handshake> = try { tls.io.Handshake.client_manual(tls.ClientConfig { server_name: n, roots: move r, alpn: ["http/1.1"] }, move fd, random32(), std.sys.Clock.wall())? }
+            let .Some(hs) = move begun else { return false }
+            l.lay(.Shake { hs: move hs })
+            // It says nothing by itself: the first word is this one's.
+            l.advance()
+        }
+        .Shake { hs } => {
+            let got: Option<tls.io.Drive> = try { tls.io.Handshake.advance(move hs)? }
+            match move got {
+                .None => false
+                .Some(d) => match move d {
+                    .Waiting { hs } => { l.lay(.Shake { hs: move hs }); true }
+                    .Open { stream } => { l.lay(.Safe { stream: move stream }); l.greet() }
+                }
+            }
+        }
+        .Plain { wire } => {
+            let fine = true
+            let got = std.bytes.Bytes.new()
+            for _ in 0u32..8u32 {
+                match tls.io.Wire.receive(mut wire) {
+                    .Moved { .. } => {}
+                    .Blocked => { break }
+                    .Ended | .Failed { .. } => { fine = false; break }
+                }
+            }
+            tls.io.Wire.take_read(mut wire, mut got)
+            l.lay(.Plain { wire: move wire })
+            l.incoming.push_bytes(got.view_of())
+            fine
+        }
+        .Safe { stream } => {
+            let fine = true
+            // To the end: the poller knows nothing of what TLS has read already.
+            loop {
+                let (s, flow) = tls.io.Stream.read(move stream, mut l.incoming)
+                stream = move s
+                match flow {
+                    .Moved { .. } => {}
+                    .Blocked => { break }
+                    .Ended | .Failed { .. } => { fine = false; break }
+                }
+            }
+            l.lay(.Safe { stream: move stream })
+            fine
+        }
+    }
+}
+
+/// Sends what is waiting to be sent. False when the connection is broken.
+priv fn Line.flush(mut l: Line) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
+    while l.ws.has_pending_reply() { let _ = l.ws.encode_next_reply(mask()) }
+    l.wants_write = false
+    match move std.mem.replace(mut l.cable, .None) {
+        .None => true
+        .Dial { fd } => { l.lay(.Dial { fd: move fd }); l.wants_write = true; true }
+        .Shake { hs } => { l.wants_write = tls.io.Handshake.wants_write(hs); l.lay(.Shake { hs: move hs }); true }
+        .Plain { wire } => {
+            let n = l.ws.tx_view().len
+            if n > 0u64 { tls.io.Wire.queue_write(mut wire, l.ws.tx_view()); l.ws.consume_tx(n) }
+            let f = tls.io.Wire.flush(mut wire)
+            l.wants_write = tls.io.Wire.wants_write(wire)
+            l.lay(.Plain { wire: move wire })
+            !(f is .Failed { .. })
+        }
+        .Safe { stream } => {
+            let fine = true
+            while l.ws.tx_view().len > 0u64 {
+                let (s, flow) = tls.io.Stream.write(move stream, l.ws.tx_view())
+                stream = move s
+                match flow {
+                    .Moved { n } => { l.ws.consume_tx(n); if n == 0u64 { break } }
+                    .Blocked => { break }
+                    .Ended | .Failed { .. } => { fine = false; break }
+                }
+            }
+            if fine && tls.io.Stream.flush(mut stream) is .Failed { .. } { fine = false }
+            l.wants_write = tls.io.Stream.wants_write(stream) || l.ws.tx_view().len > 0u64
+            l.lay(.Safe { stream: move stream })
+            fine
+        }
+    }
+}
+
+priv fn Line.watch(mut l: Line, mut poller: std.sys.Poller, token: u64) needs { std.sys.Poll } {
+    let fd: Option<i32> = match l.cable {
+        .None => .None
+        .Dial { fd } => .Some(fd.borrow().raw_fd())
+        .Shake { hs } => .Some(tls.io.Handshake.borrow_fd(hs).raw_fd())
+        .Plain { wire } => .Some(tls.io.Wire.borrow(wire).raw_fd())
+        .Safe { stream } => .Some(tls.io.Stream.borrow_fd(stream).raw_fd())
+    }
+    let .Some(n) = fd else { return }
+    let want = if l.wants_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if l.watched == fd { std.sys.Poll.modify(mut poller, n, std.sys.Token { raw: token }, want) ?? () }
+    else { std.sys.Poll.register(mut poller, n, std.sys.Token { raw: token }, want) ?? (); l.watched = fd }
+}
+
+priv fn Line.say(mut l: Line, m: p2p_relay.SigMsg) needs { std.sys.Random } { l.ws.send_text(std.json.encode(m), mask()) ?? () }
+
+/// Hands an introduction to the meeting point for someone else.
+fn Line.introduce(mut l: Line, kind: str, to: [u8; 32], text: str) needs { std.sys.Random } {
+    if l.phase != Phase.Up { return }
+    let m = p2p_relay.mr_sig_msg(kind)
+    m.to = .Some(std.enc.hex_32(to))
+    m.sdp = .Some(text.clone())
+    l.say(m)
+}
+
+/// A packet for the other computer, when its turn comes.
+fn Line.post(mut l: Line, to: [u8; 32], bytes: [u8]) {
+    if l.phase != Phase.Up || l.packets.len() >= MOST_WAITING { return }
+    l.packets.push_back(p2p_relay.mr_sig_encode_relay_bin(to, bytes))
+}
+
+priv fn Line.heard_text(mut l: Line, text: str, mut out: Vec<LineEvent>) needs { std.sys.Random, crypto.Crypto } {
+    let got: Option<p2p_relay.SigMsg> = try { std.json.decode<p2p_relay.SigMsg>(text)? }
+    let .Some(m) = got else { return }
+    match m.kind {
+        "challenge" => {
+            let .Some(nonce) = hex32(m.nonce_hex ?? "") else { return }
+            let a = p2p_relay.mr_sig_msg("auth")
+            a.peer_key_hex = .Some(std.enc.hex_32(l.me))
+            a.sig_hex = .Some(std.enc.hex_str(p2p_relay.mr_sig_sign_challenge(l.seed, nonce)))
+            l.say(a)
+        }
+        "authed" => { l.phase = .Up; l.fails = 0u64; out.push(.Up) }
+        "offer" | "answer" => {
+            let .Some(from) = hex32(m.from_peer ?? "") else { return }
+            if l.phase != Phase.Up { return }
+            if m.kind == "offer" { out.push(.Offer { from, text: m.sdp ?? "" }) } else { out.push(.Answer { from, text: m.sdp ?? "" }) }
+        }
+        "error" => { if m.code == .Some("peer_not_found") { out.push(.Nobody) } }
+        _ => {}
+    }
+}
+
+/// Does all there is to do now. `ready` says that the poller has news of the socket.
+fn Line.step(mut l: Line, mut poller: std.sys.Poller, token: u64, ready: bool, now: u64, mut out: Vec<LineEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    if l.phase == Phase.Off {
+        if now < l.next_try { return }
+        if !l.dial(now) { l.hang_up(mut poller, now); return }
+        l.watch_new(mut poller, token)
+        return
+    }
+    let fine = true
+    if ready {
+        fine = l.advance()
+        if l.incoming.len() > 0u64 {
+            l.heard = now
+            let events: Vec<http.WsEvent> = []
+            let read = try { l.ws.receive(l.incoming.view_of(), mut events)?; true } catch { _ => false }
+            l.incoming.clear()
+            if !read { fine = false }
+            for e in events {
+                match e {
+                    .Opened { .. } => { l.phase = .Proving }
+                    .Message(m) => match m {
+                        .Text(t) => { l.heard_text(t, mut out) }
+                        .Binary(b) => { if p2p_relay.mr_sig_decode_relay_bin(b) is .Ok(d) { out.push(.Packet { from: d.0, bytes: d.1.clone() }) } }
+                    }
+                    .Closed(_) => { fine = false }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if l.phase == Phase.Up {
+        if now - l.pinged >= 30u64 * SECOND { l.pinged = now; l.say(p2p_relay.mr_sig_msg("ping")) }
+        // The answers to that say that the line is there.
+        if now.saturating_sub(l.heard) > 75u64 * SECOND { fine = false }
+        let earliest = now.saturating_sub(BURST * GAP)
+        if l.turn < earliest { l.turn = earliest }
+        while l.turn <= now && l.packets.pop_front() is .Some(p) {
+            l.turn = l.turn + GAP
+            l.ws.send_binary(p, mask()) ?? ()
+        }
+    } else if now - l.since > 15u64 * SECOND { fine = false }
+    if fine { fine = l.flush() }
+    if fine { l.watch(mut poller, token); return }
+    let was = l.phase == Phase.Up
+    l.hang_up(mut poller, now)
+    if was { out.push(.Down) }
+}
+
+priv fn Line.watch_new(mut l: Line, mut poller: std.sys.Poller, token: u64) needs { std.sys.Poll } { l.wants_write = true; l.watch(mut poller, token) }
+
+/// When there is something to do again without news from outside.
+fn Line.next(l: Line, now: u64) -> u64 {
+    if l.phase == Phase.Off { return l.next_try }
+    if l.phase != Phase.Up { return l.since + 15u64 * SECOND }
+    if l.packets.len() > 0u64 { return std.num.max(now, l.turn) }
+    l.pinged + 30u64 * SECOND
+}

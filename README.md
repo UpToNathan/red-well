@@ -22,9 +22,13 @@ The computer with the books runs `redwell serve`. Then, once for each other comp
     redwell pair                    # on the server: shows a code, good once and for ten minutes
     redwell connect HOST CODE       # on the other computer
 
+With `redwell serve --anywhere` the two need not be on one network: `redwell connect CODE` finds the server
+wherever it is, with no port open and no other program.
+
 From then on Red Well there shows the server's books beside its own. Sound plays where you are and is
 fetched as you listen; `D` keeps a whole book for when the server is out of reach. Your place in a
-book goes both ways. Any number of computers can be servers and readers at once. All of it is in [docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
+book goes both ways. Any number of computers can be servers and readers at once. All of it is in
+[docs/SERVER.md](docs/SERVER.md), with what keeps it safe.
 
 ## Status
 Early. Reading, listening, the shelf, themes and both apps work. Linking voice to text works but is

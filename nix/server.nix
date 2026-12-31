@@ -13,6 +13,35 @@ let
   ports = [ cfg.port (cfg.port + 1) ];
   state = "${account.home}/.local/state/redwell";
   cache = "${account.home}/.cache/redwell";
+  # For both services: they see no more of the computer than they need.
+  confined = {
+    Restart = "always";
+    User = cfg.user;
+    Group = account.group;
+    UMask = "0077";
+    ProtectSystem = "strict";
+    ProtectHome = "tmpfs";
+    BindPaths = [ state cache ];
+    PrivateTmp = true;
+    PrivateDevices = true;
+    NoNewPrivileges = true;
+    CapabilityBoundingSet = "";
+    ProtectClock = true;
+    ProtectControlGroups = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectProc = "invisible";
+    RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    SystemCallArchitectures = "native";
+    SystemCallFilter = [ "@system-service" "~@privileged" ];
+  };
 in
 {
   options.services.red-well = {
@@ -53,6 +82,12 @@ in
       default = false;
       description = "Whether to answer over Tailscale only, and not on the home network. Only paired devices get in either way.";
     };
+    meetingPoint = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "wss://p2p.anoma.ly/ws";
+      description = "The blood-p2p relay at which paired devices on other networks find this computer, with no port open to the internet. It sees the addresses of both and that they talk, but nothing of what they say. Null keeps to the own networks.";
+    };
   };
 
   config = mkIf cfg.enable {
@@ -76,46 +111,38 @@ in
       after = [ "network.target" ] ++ lib.optional tailscale "tailscaled.service";
       environment.HOME = account.home;
       path = [ pkgs.bash ] ++ lib.optional (cfg.hex != null) cfg.hex;
-      serviceConfig = {
+      serviceConfig = confined // {
         ExecStart = lib.escapeShellArgs ([
           "${cfg.package}/bin/redwell" "serve"
-        ] ++ lib.optional cfg.tailscaleOnly "--tailscale" ++ [ "--port" (toString cfg.port) ] ++ cfg.books);
+        ] ++ lib.optional cfg.tailscaleOnly "--tailscale"
+          ++ lib.optionals (cfg.meetingPoint != null) [ "--relay" cfg.meetingPoint "--far-apart" ] ++ [ "--port" (toString cfg.port) ] ++ cfg.books);
         # Private networks and Tailscale, whatever address this computer gets.
         IPAddressDeny = "any";
         IPAddressAllow = [ "localhost" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "100.64.0.0/10" ];
-        Restart = "always";
         RestartSec = 3;
-        User = cfg.user;
-        Group = account.group;
-        UMask = "0077";
-
-        # Its state and cache may be written, the books and Hex's models read, and nothing else of
-        # the home folder is there.
-        ProtectSystem = "strict";
-        ProtectHome = "tmpfs";
-        BindPaths = [ state cache ];
+        # The books and Hex's models may be read, its state and cache written, and nothing else of the
+        # home folder is there.
         BindReadOnlyPaths = cfg.books ++ lib.optional (cfg.hex != null) "-${cfg.hexModels}";
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        CapabilityBoundingSet = "";
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [ "@system-service" "~@privileged" ];
         MemoryMax = if cfg.hex != null then "6G" else "2G";
         TasksMax = 512;
+      };
+    };
+
+    # What brings computers on different networks together may use the internet, which the server may not,
+    # and sees no book. All it carries is encrypted from one Red Well to the other.
+    systemd.services.red-well-far = mkIf (cfg.meetingPoint != null) {
+      description = "Red Well, the way to and from other networks";
+      wantedBy = [ "multi-user.target" ];
+      bindsTo = [ "red-well.service" ];
+      after = [ "red-well.service" "network-online.target" ];
+      wants = [ "network-online.target" ];
+      environment.HOME = account.home;
+      path = [ pkgs.bash ];
+      serviceConfig = confined // {
+        ExecStart = lib.escapeShellArgs [ "${cfg.package}/bin/redwell" "--far" "door" ];
+        RestartSec = 5;
+        MemoryMax = "512M";
+        TasksMax = 64;
       };
     };
   };

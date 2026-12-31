@@ -35,15 +35,31 @@ struct Helper {
     trouble: str
     /// The book served last, so another one makes room first.
     current: str
+    road: Road
+    /// Where the way from anywhere begins on this computer.
+    far_port: u16
+    /// When it was asked for, when to look again whether the server is near, and since when neither
+    /// way is open.
+    called_at: Option<u64>
+    look_at: u64
+    lost_at: Option<u64>
 }
+
+/// How the server is reached now. One that can be reached from anywhere is looked for on its own
+/// networks first, and those stay the first choice.
+@derive(Copy, Eq)
+enum Road { Unknown, Near, Far }
+
+/// How often a server that is far is looked for nearby, while nobody reads.
+priv const LOOK_EVERY: u64 = 60u64 * SECOND
 
 fn Helper.new(l: redwell.library.Link) -> Helper {
     let news = redwell.wire.News { routes: Vec.new<str>(), working: "", links: false, order: Vec.new<str>(), maps: Vec.new<redwell.wire.Linked>(), placed_ns: 0i64 }
-    Helper { link: l.clone(), id: l.id(), books: Vec.new<redwell.wire.Book>(), news, here: Map.new<str, str>(), looked: .None, offered: false, listed: .None, news_at: 0u64, placed: (0i64, 0i64), places_at: 0u64, rest_until: 0u64, trouble: "?", current: "" }
+    Helper { link: l.clone(), id: l.id(), books: Vec.new<redwell.wire.Book>(), news, here: Map.new<str, str>(), looked: .None, offered: false, listed: .None, news_at: 0u64, placed: (0i64, 0i64), places_at: 0u64, rest_until: 0u64, trouble: "?", current: "", road: .Unknown, far_port: 0u16, called_at: .None, look_at: 0u64, lost_at: .None }
 }
 
 /// There is one helper for each server.
-pub fn run_helper(l: redwell.library.Link, server: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
+pub fn run_helper(l: redwell.library.Link, server: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Process } {
     let dir = redwell.library.away_dir()
     let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/${l.id()}.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }
@@ -63,10 +79,80 @@ priv fn wanted_here(l: redwell.library.Link) -> bool needs { std.sys.Fs, std.sys
     match redwell.library.load_link(l.id()) { .Some(now) => now.token == l.token, .None => false }
 }
 
+/// The server, by the way that is open now.
+priv fn Helper.way(h: Helper) -> redwell.library.Link {
+    let l = h.link.clone()
+    if h.road == Road.Far { l.port = h.far_port }
+    l
+}
+
+/// Whether something answers at one of the server's own addresses, in less than a second each. None
+/// when only names are known, which would have to be tried.
+priv fn Helper.near(h: Helper) -> Option<bool> needs { std.sys.Net } {
+    let known = false
+    for r in h.link.all_routes() {
+        let at: Option<std.sys.SocketAddr> = try { std.sys.SocketAddr.parse_ip(r, h.link.port)? }
+        let .Some(a) = at else { continue }
+        known = true
+        let open: Option<std.os.Fd> = try { std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 0i64, nsec: 800_000_000i64 }))? }
+        match move open { .Some(fd) => { std.sys.Net.close_quiet(move fd); return .Some(true) }, .None => {} }
+    }
+    if known { .Some(false) } else { .None }
+}
+
+/// Asks `redwell --far` for a way there, and again every so often for as long as it is used.
+priv fn Helper.call(mut h: Helper, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if h.called_at is .Some(t) && now < t + 20u64 * SECOND { return }
+    h.called_at = .Some(now)
+    redwell.library.call_far(h.id)
+    // Beside a server the one that keeps its door calls for it as well, if there is one.
+    if !redwell.library.held(redwell.library.call_lock(h.id)) && !redwell.library.held(redwell.library.door_lock()) { redwell.syncjob.start_far(h.id) }
+}
+
+priv fn Helper.take(mut h: Helper, road: Road) needs { std.sys.Fs, std.sys.Env } {
+    h.road = road
+    if road != Road.Unknown { h.lost_at = .None; let _ = redwell.library.write_file(redwell.library.away_file(h.id, "first"), if road == Road.Far { FAR } else { "0" }) }
+}
+
+/// Finds a way to the server. False when none is open now.
+priv fn Helper.find_way(mut h: Helper, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    if !h.link.far.good() {
+        if h.road != Road.Near { h.take(.Near) }
+        return true
+    }
+    if h.road == Road.Near { return true }
+    if h.road == Road.Far {
+        h.call(now)
+        if redwell.library.far_port(redwell.library.far_file(h.id)) is .Some(f) {
+            h.far_port = f.port
+            if now < h.look_at || !(wanted_now() is .None) { return true }
+            h.look_at = now + LOOK_EVERY
+            if h.near() == .Some(true) { h.take(.Near) }
+            return true
+        }
+        h.road = .Unknown
+    }
+    if now >= h.look_at {
+        h.look_at = now + 5u64 * SECOND
+        if h.near() != .Some(false) { h.take(.Near); return true }
+    }
+    h.call(now)
+    if redwell.library.far_port(redwell.library.far_file(h.id)) is .Some(f) {
+        h.far_port = f.port
+        h.look_at = now + LOOK_EVERY
+        h.take(.Far)
+        return true
+    }
+    if h.lost_at is .None { h.lost_at = .Some(now) }
+    if now - (h.lost_at ?? now) > 12u64 * SECOND { h.say_trouble(why(.Away, h.link.server)) }
+    h.rest_until = now + 300_000_000u64
+    false
+}
+
 /// Does the one most useful thing. False when there is nothing to do now.
-fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } {
+fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Process } {
     let now = std.sys.Clock.now()
-    if now < h.rest_until { return false }
+    if now < h.rest_until || !h.find_way(now) { return false }
     let did = try { h.next(now)? }
     match did {
         .Ok(d) => { if d { h.say_trouble("") }; d }
@@ -75,6 +161,15 @@ fn Helper.step(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.E
                 // It let itself in here, and now lets this computer in no longer: that ends both.
                 redwell.library.remove_link(h.id)
                 redwell.server.drop_device(h.link.device)
+                return false
+            }
+            if h.link.far.good() && (t == Trouble.Away || t == Trouble.Stranger) {
+                // The other way may be open, and a stranger at an address of the server's is no way at all.
+                let was_near = h.road == Road.Near
+                h.road = .Unknown
+                h.look_at = now + (if t == Trouble.Stranger && was_near { 600u64 } else { 3u64 }) * SECOND
+                h.called_at = .None
+                h.rest_until = now + SECOND
                 return false
             }
             h.say_trouble(why(t, h.link.server))
@@ -189,7 +284,7 @@ priv fn Helper.map_text(h: Helper, key: str) -> str needs { http.Client } fails 
     let all = std.bytes.Bytes.new()
     let long = 0u64
     loop {
-        let g = portion(h.link, "/v1/map/${key}", all.len())?
+        let g = portion(h.way(), "/v1/map/${key}", all.len())?
         if g.1 > MOST_MAP || (long > 0u64 && g.1 != long) { fail .Odd }
         long = g.1
         all.push_bytes(g.0)
@@ -204,7 +299,7 @@ priv fn Helper.pass_on_asked(h: Helper) -> bool needs { http.Client, std.sys.Fs,
     let told = (std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64).to_i64()
     for a in redwell.library.asked() {
         if a.at_ns <= told { continue }
-        let _ = answer(put(h.link, "/v1/ask/${a.key}")?)?
+        let _ = answer(put(h.way(), "/v1/ask/${a.key}")?)?
         let _ = redwell.library.write_file(path, "${a.at_ns}")
         return true
     }
@@ -218,7 +313,7 @@ priv fn Helper.offer(mut h: Helper) needs { http.Client, std.sys.Fs, std.sys.Env
     h.offered = true
     let .Some(p) = redwell.server.way_here(h.link.server) else { return }
     let device = redwell.pairing.token_name(p.token)
-    let told = try { answer(put(h.link, "/v1/peer")?.with_json<redwell.wire.Peer>(p))? }
+    let told = try { answer(put(h.way(), "/v1/peer")?.with_json<redwell.wire.Peer>(p))? }
     match told {
         .Ok(_) => { h.link.device = device }
         .Err(t) => {
@@ -246,9 +341,9 @@ priv fn Helper.find(h: Helper, key: str) -> Option<redwell.wire.Book> {
 
 /// Fetches the list and the news, and brings places in books up to date both ways.
 priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Trouble } {
-    let got = listing(h.link)?
+    let got = listing(h.way())?
     // An address that does not answer costs time before the next one is tried.
-    if std.sys.Clock.now() - now > 1200000000u64 { h.other_route() }
+    if h.road == Road.Near && std.sys.Clock.now() - now > 1200000000u64 { h.other_route() }
     h.listed = .Some(now)
     h.books = got.books.clone()
     for b in got.books { h.settle_place(b)? }
@@ -262,6 +357,8 @@ priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs,
     h.hear(now)?
     let routes = redwell.library.Link { host: h.link.host.clone(), port: h.link.port, server: "", ca: "", token: "", routes: h.news.routes.clone() }.all_routes()
     if h.news.routes.len() > 0u64 && routes != h.link.all_routes() { h.link.routes = h.news.routes.clone(); let _ = redwell.library.save_link(h.link) }
+    let far = if h.news.far.good() { h.news.far.clone() } else { redwell.wire.Far {} }
+    if far != h.link.far { h.link.far = far; let _ = redwell.library.save_link(h.link) }
     if h.looked is .None || now >= (h.looked ?? 0u64) + 2u64 * LIST_EVERY {
         h.looked = .Some(now)
         h.here = Map.new<str, str>()
@@ -273,7 +370,7 @@ priv fn Helper.refresh(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs,
 
 /// Asks what the server is at. When both link books this must not be old, or they do the same one.
 priv fn Helper.hear(mut h: Helper, now: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
-    h.news = news(h.link)?
+    h.news = news(h.way())?
     let busy = !(wanted_now() is .None) || !h.news.working.is_empty() || !redwell.library.linking().key.is_empty()
     h.news_at = now + (if busy { 5u64 } else { 15u64 }) * SECOND
     // A book was read on, here or there.
@@ -300,7 +397,7 @@ priv fn Helper.clear_gone(h: Helper) needs { std.sys.Fs, std.sys.Env } {
 priv fn Helper.whole(h: Helper, key: str, part: str, path: str) needs { http.Client, std.sys.Fs } fails { Trouble } {
     let all = std.bytes.Bytes.new()
     loop {
-        let got = try { portion(h.link, "/v1/book/${key}/${part}", all.len())? }
+        let got = try { portion(h.way(), "/v1/book/${key}/${part}", all.len())? }
         match got {
             .Ok(g) => { all.push_bytes(g.0); if all.len() >= g.1 { break } }
             .Err(t) => { if t == Trouble.Gone && all.len() == 0u64 { break }; fail t }
@@ -410,7 +507,7 @@ priv fn Helper.next_block(h: Helper, b: redwell.wire.Book, at: u64, len: u64) ->
     let i = at / redwell.wire.BLOCK
     while i <= last && i < have.len() && have[i] == 1u8 { i = i + 1u64 }
     if i > last || i >= have.len() { return false }
-    let got = portion(h.link, "/v1/book/${b.key}/audio", i * redwell.wire.BLOCK)?
+    let got = portion(h.way(), "/v1/book/${b.key}/audio", i * redwell.wire.BLOCK)?
     // The book was replaced on the server since the list was made.
     if got.1 != b.audio_len { fail .Odd }
     try {
@@ -527,7 +624,7 @@ priv fn Helper.send_place(h: Helper, key: str) -> bool needs { http.Client, std.
 }
 
 priv fn Helper.send(h: Helper, key: str, p: redwell.wire.Place) needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
-    let _ = answer(put(h.link, "/v1/place/${key}")?.with_json<redwell.wire.Place>(p))?
+    let _ = answer(put(h.way(), "/v1/place/${key}")?.with_json<redwell.wire.Place>(p))?
     h.agree(key, p)
 }
 

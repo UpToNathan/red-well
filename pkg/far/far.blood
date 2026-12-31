@@ -1,0 +1,332 @@
+/// `redwell --far`: the way between paired computers that are on different networks. Beside a server
+/// it waits at the meeting point for the devices that server lets in (`run_door`); beside an app it
+/// calls the server (`run_call`). While pairing, both sides know nothing but the code
+/// (`run_pairing`, `run_meeting`).
+namespace redwell.far
+
+priv const LINE: u64 = 1u64
+priv const LISTENER: u64 = 2u64
+/// Computers at once, and attempts remembered so that none can be played back.
+priv const MOST_PEERS: u64 = 16u64
+priv const MOST_VISITS: u64 = 256u64
+
+struct Hub {
+    poller: std.sys.Poller
+    line: Line
+    line_hot: bool
+    listener_hot: bool
+    peers: Vec<Peer>
+    tokens: u64
+    buffer: std.bytes.Bytes
+    polled: Vec<std.sys.PollEvent>
+    addresses: Vec<std.sys.Ipv4Addr>
+    looked: u64
+}
+
+fn Hub.new(relay: str, seed: [u8; 32]) -> Option<Hub> needs { std.sys.Poll, std.sys.Net } {
+    let made: Option<std.sys.Poller> = try { std.sys.Poll.open()? }
+    let .Some(poller) = move made else { return .None }
+    .Some(Hub { poller: move poller, line: Line.new(relay, seed), line_hot: false, listener_hot: false, peers: [], tokens: 16u64, buffer: std.bytes.Bytes.with_capacity(65536u64), polled: [], addresses: own_addresses(), looked: 0u64 })
+}
+
+fn Hub.end(move h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    for i in 0u64..h.peers.len() { h.peers[i].stage = .Gone }
+    h.sweep(std.sys.Clock.now())
+    let Hub { poller, line, peers, .. } = move h
+    for p in move peers { Peer.drop(move p, mut poller) }
+    line.hang_up(mut poller, 0u64)
+    let Line { cable, .. } = move line
+    drop_cable(move cable)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// The meeting point's news. What concerns a tunnel that is there already goes to it at once.
+fn Hub.turn(mut h: Hub, now: u64) -> Vec<LineEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    // Another network: the old addresses are worth nothing any more.
+    if now >= h.looked + 5u64 * SECOND {
+        h.looked = now
+        let have = own_addresses()
+        let lost = false
+        for a in h.addresses { if !have.contains(a) { lost = true } }
+        if lost || h.addresses.len() == 0u64 && have.len() > 0u64 {
+            h.line.hang_up(mut h.poller, now)
+            h.line.fails = 0u64
+            h.line.next_try = now
+            h.line.at = .None
+            for i in 0u64..h.peers.len() { h.peers[i].stage = .Gone }
+        }
+        h.addresses = have
+    }
+    let news: Vec<LineEvent> = []
+    let ready = h.line_hot
+    h.line_hot = false
+    h.line.step(mut h.poller, LINE, ready, now, mut news)
+    let rest: Vec<LineEvent> = []
+    for e in move news {
+        match move e {
+            .Up => { for i in 0u64..h.peers.len() { h.peers[i].set_relay(mut h.line, true, now) } }
+            .Down => { for i in 0u64..h.peers.len() { h.peers[i].set_relay(mut h.line, false, now) } }
+            .Packet { from, bytes } => { for i in 0u64..h.peers.len() { if h.peers[i].friend.key == from { h.peers[i].packet(mut h.line, bytes, now) } } }
+            .Offer { from, text } => { rest.push(.Offer { from, text }) }
+            .Answer { from, text } => { rest.push(.Answer { from, text }) }
+            .Nobody => { rest.push(.Nobody) }
+        }
+    }
+    rest
+}
+
+/// Lets every tunnel do its work, and gives up those that lead nowhere.
+fn Hub.work(mut h: Hub, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    for i in 0u64..h.peers.len() {
+        h.peers[i].step(mut h.line, mut h.poller, mut h.tokens, mut h.buffer, now)
+        let age = now - h.peers[i].since
+        if h.peers[i].stage == Stage.Asked && age > 10u64 * SECOND || !h.peers[i].live && age > 45u64 * SECOND { h.peers[i].stage = .Gone }
+    }
+    // What the tunnels had to say goes out now, not at the next news.
+    let none: Vec<LineEvent> = []
+    if h.line.up() { h.line.step(mut h.poller, LINE, false, now, mut none) }
+}
+
+fn Hub.sweep(mut h: Hub, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let i = 0u64
+    let left = false
+    while i < h.peers.len() {
+        if h.peers[i].stage != Stage.Gone { i = i + 1u64; continue }
+        h.peers[i].leave(mut h.line, now)
+        left = true
+        match move h.peers.try_remove(i) { .Some(p) => { Peer.drop(move p, mut h.poller) }, .None => {} }
+    }
+    let none: Vec<LineEvent> = []
+    if left && h.line.up() { h.line.step(mut h.poller, LINE, false, now, mut none) }
+}
+
+/// Waits for news, but not past `latest`.
+fn Hub.rest(mut h: Hub, now: u64, latest: u64) needs { std.sys.Poll } {
+    let at = std.num.min(latest, h.line.next(now))
+    for i in 0u64..h.peers.len() { at = std.num.min(at, h.peers[i].next(now)) }
+    // Never without a pause of a thousandth of a second, unless there is something to do now.
+    let wait = if at <= now { 0u64 } else { std.num.max(1_000_000u64, at - now) }
+    let _ = std.sys.Poll.wait(mut h.poller, mut h.polled, .Some(wait)) ?? 0u64
+    for e in h.polled {
+        if e.token.raw == LINE { h.line_hot = true }
+        else if e.token.raw == LISTENER { h.listener_hot = true }
+        else { for i in 0u64..h.peers.len() { if h.peers[i].wake(e.token.raw) { break } } }
+    }
+}
+
+priv fn text_root(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// The devices this computer's server lets in, each as it is known at the meeting point.
+priv fn guests() -> Vec<Friend> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Friend>()
+    for e in std.sys.Fs.list("${redwell.library.server_dir()}/devices") ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.len() == 69u64 && e.name.ends_with(".json") { let name = e.name[0..64].clone(); out.push(friend(name, text_root(name))) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Listening { addr: u32, port: u16 }
+
+/// Where the server on this computer listens.
+priv fn own_server() -> Option<std.sys.SocketAddr> needs { std.sys.Fs, std.sys.Env } {
+    let l: Option<Listening> = try { std.json.decode<Listening>(std.sys.Fs.read_text("${redwell.library.server_dir()}/listening.json")?)? }
+    if l is .Some(x) { .Some(address(x.addr, x.port)) } else { .None }
+}
+priv fn address(addr: u32, port: u16) -> std.sys.SocketAddr { if addr == 0u32 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port) } }
+
+/// Lets the ones among `friends` through to `target` who know how to introduce themselves.
+priv fn Hub.welcome(mut h: Hub, news: Vec<LineEvent>, friends: Vec<Friend>, target: Option<std.sys.SocketAddr>, mut visits: Vec<[u8; 16]>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    for e in news {
+        let .Offer { from, text } = e else { continue }
+        for f in friends {
+            if f.key != from { continue }
+            let .Some(said) = unseal(f.signal, "offer", from, h.line.me, text) else { break }
+            // One that was here before is someone else's copy.
+            if visits.contains(said.0) { break }
+            if visits.len() >= MOST_VISITS { let _ = visits.remove(0u64) ?? said.0 }
+            visits.push(said.0)
+            // It would not call again if the old tunnel were still any good.
+            for i in 0u64..h.peers.len() { if h.peers[i].friend.key == from { h.peers[i].stage = .Gone } }
+            h.sweep(now)
+            if h.peers.len() >= MOST_PEERS { break }
+            h.peers.push(Peer.new(f, h.line.seed, said.0, false, target, said.1, now, mut h.tokens, mut h.poller))
+            break
+        }
+    }
+}
+
+/// Beside this computer's server for as long as that one runs. Also starts what calls other servers,
+/// for a server that may not use the internet itself.
+pub fn run_door() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let far = redwell.library.own_far()
+    let .Some(seed) = hex32((std.sys.Fs.read_text(redwell.library.far_key_file()) ?? "").trim()) else { return 1u8 }
+    if !far.good() { return 1u8 }
+    let free = try { std.sys.Fs.try_lock_path(redwell.library.door_lock())? } catch { _ => return 1u8 }
+    let .Some(lock) = move free else { return 0u8 }
+    defer std.sys.Fs.Lock.release(move lock)
+    let made = Hub.new(far.relay, seed)
+    let .Some(h) = move made else { return 1u8 }
+    let visits: Vec<[u8; 16]> = []
+    let friends = guests()
+    let target = own_server()
+    let check = 0u64
+    let served = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= check {
+            check = now + 2u64 * SECOND
+            if redwell.library.serving() { served = now }
+            if now - served > 20u64 * SECOND || redwell.library.own_far() != far { break }
+            friends = guests()
+            target = own_server()
+            for i in 0u64..h.peers.len() {
+                let known = false
+                for f in friends { if f.key == h.peers[i].friend.key { known = true } }
+                if !known { h.peers[i].stage = .Gone }
+            }
+            start_calls()
+        }
+        let news = h.turn(now)
+        // Someone paired a moment ago calls before the next look at who may.
+        for e in news { if e is .Offer { from, .. } && !friends.any({ f => f.key == from }) { friends = guests(); break } }
+        h.welcome(news, friends, target, mut visits, now)
+        h.work(now)
+        h.sweep(now)
+        h.rest(std.sys.Clock.now(), check)
+    }
+    Hub.end(move h)
+    0u8
+}
+
+/// Whether the helper of this server still asks for the way.
+priv fn called(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } { std.sys.Clock.wall().ns - redwell.library.called_ns(id) < 120_000_000_000i64 }
+
+priv fn start_calls() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    for l in redwell.library.links() {
+        let id = l.id()
+        if l.far.good() && called(id) && !redwell.library.held(redwell.library.call_lock(id)) { redwell.syncjob.start_far(id) }
+    }
+}
+
+/// While `redwell pair` waits: lets in whoever knows the code, and nobody else.
+pub fn run_pairing() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let path = redwell.library.pairing_file()
+    let .Some(p) = redwell.library.load_pairing(path) else { return 1u8 }
+    if !redwell.wire.good_relay(p.relay) { return 1u8 }
+    let root = text_root(p.code)
+    let made = Hub.new(p.relay, host_seed(root))
+    let .Some(h) = move made else { return 1u8 }
+    let friends = Vec.new<Friend>()
+    friends.push(friend("pairing", root))
+    let visits: Vec<[u8; 16]> = []
+    let check = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= check {
+            check = now + SECOND
+            if std.sys.Clock.wall().ns > p.until_ns { break }
+            let still = if redwell.library.load_pairing(path) is .Some(x) { x.code == p.code } else { false }
+            if !still { break }
+        }
+        let news = h.turn(now)
+        h.welcome(news, friends, .Some(address(p.addr, p.port)), mut visits, now)
+        h.work(now)
+        h.sweep(now)
+        h.rest(std.sys.Clock.now(), check)
+    }
+    Hub.end(move h)
+    0u8
+}
+
+/// Calls the server with this id for as long as its helper asks for it.
+pub fn run_call(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let .Some(l) = redwell.library.load_link(id) else { return 1u8 }
+    let .Some(key) = hex32(l.far.key) else { return 1u8 }
+    if !l.far.good() { return 1u8 }
+    let free = try { std.sys.Fs.try_lock_path(redwell.library.call_lock(id))? } catch { _ => return 1u8 }
+    let .Some(lock) = move free else { return 0u8 }
+    defer std.sys.Fs.Lock.release(move lock)
+    let root = text_root(std.enc.hex_32(std.crypto.sha256(l.token)))
+    call(l.far.relay, guest_seed(root), Friend { name: id.clone(), key, signal: signal_key(root) }, redwell.library.far_file(id), || -> bool {
+        called(id) && (if redwell.library.load_link(id) is .Some(n) { n.token == l.token && n.far == l.far } else { false })
+    })
+}
+
+/// Calls the server that shows the code `redwell connect` was given.
+pub fn run_meeting() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let path = redwell.library.meeting_file()
+    let .Some(p) = redwell.library.load_pairing(path) else { return 1u8 }
+    if !redwell.wire.good_relay(p.relay) { return 1u8 }
+    let root = text_root(p.code)
+    call(p.relay, guest_seed(root), Friend { name: "server", key: std.crypto.ed25519_public(host_seed(root)), signal: signal_key(root) }, redwell.library.meeting_port(), || -> bool {
+        std.sys.Clock.wall().ns < p.until_ns && (if redwell.library.load_pairing(path) is .Some(x) { x.code == p.code } else { false })
+    })
+}
+
+/// Keeps a way to `server` open and says in the file `told` where it begins on this computer.
+priv fn call(relay: str, seed: [u8; 32], server: Friend, told: str, goes_on: || -> bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    std.sys.Fs.remove(told) ?? ()
+    let opened: Option<std.os.Fd> = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? }
+    let .Some(door) = move opened else { return 1u8 }
+    defer std.sys.Net.close_quiet(move door)
+    let port = std.sys.Net.local_port(door) ?? 0u16
+    let made = Hub.new(relay, seed)
+    let .Some(h) = move made else { return 1u8 }
+    let watched = try { std.sys.Net.set_nonblocking(door, true)?; std.sys.Poll.register(mut h.poller, door.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    let check = 0u64
+    let again = 0u64
+    let tries = 0u64
+    let said = ""
+    while watched {
+        let now = std.sys.Clock.now()
+        if now >= check { check = now + SECOND; if !goes_on() { break } }
+        for e in h.turn(now) {
+            match e {
+                .Answer { from, text } => {
+                    if from != server.key || h.peers.len() == 0u64 { continue }
+                    if unseal(server.signal, "answer", from, h.line.me, text) is .Some(a) && a.0 == h.peers[0u64].visit { h.peers[0u64].answered(mut h.line, a.1, now) }
+                }
+                .Nobody => { if h.peers.len() > 0u64 && h.peers[0u64].stage == Stage.Asked { h.peers[0u64].stage = .Gone } }
+                _ => {}
+            }
+        }
+        if h.peers.len() == 0u64 && h.line.up() && now >= again {
+            let visit: [u8; 16] = [0u8; 16]
+            let r = random32()
+            for i in 0u64..16u64 { visit[i] = r[i] }
+            h.peers.push(Peer.new(server, seed, visit, true, .None, "", now, mut h.tokens, mut h.poller))
+        }
+        let live = h.peers.len() > 0u64 && h.peers[0u64].live
+        if h.listener_hot {
+            h.listener_hot = false
+            for _ in 0u32..32u32 {
+                let came: Option<std.os.Fd> = try { std.sys.Net.accept_nonblocking(door)? }
+                match move came {
+                    .None => { break }
+                    .Some(fd) => {
+                        if live { h.tokens = h.tokens + 1u64; h.peers[0u64].enter(move fd, h.tokens) }
+                        else { std.sys.Net.close_quiet(move fd) }
+                    }
+                }
+            }
+        }
+        h.work(now)
+        let gone = h.peers.len() > 0u64 && h.peers[0u64].stage == Stage.Gone
+        let say = if !gone && h.peers.len() > 0u64 && h.peers[0u64].live { "${port} ${if h.peers[0u64].path == .Relay || h.peers[0u64].path == .None { "relayed" } else { "direct" }}" } else { "" }
+        if say != said {
+            said = say.clone()
+            if say.is_empty() { std.sys.Fs.remove(told) ?? () } else { tries = 0u64; redwell.library.write_private(told, std.bytes.of_str(say)) ?? () }
+        }
+        if gone {
+            // 1, 2, 4 ... 32 seconds.
+            again = now + (SECOND << std.num.min(5u64, tries))
+            tries = tries + 1u64
+            h.sweep(now)
+        }
+        h.rest(std.sys.Clock.now(), if h.peers.len() == 0u64 && h.line.up() { std.num.min(check, std.num.max(again, now)) } else { check })
+    }
+    std.sys.Fs.remove(told) ?? ()
+    Hub.end(move h)
+    if watched { 0u8 } else { 1u8 }
+}

@@ -10,6 +10,9 @@ Package {
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "redwell.far", caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "redwell.secure", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "redwell.audio", allow_ffi: true }
         Dep { name: "redwell.system", allow_ffi: true }

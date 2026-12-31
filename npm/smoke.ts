@@ -140,6 +140,20 @@ if (code) {
 } else report("another computer pairs with it", false, "no code was shown")
 await Promise.race([pair.exited, Bun.sleep(5000)])
 pair.kill()
+
+if (process.env.SMOKE_FAR === "1") {
+  // One that is told no address has to find it over the public meeting point.
+  const open = Bun.spawn([...program, "serve", "--local", "--anywhere", "--port", "17490", books], { env: await computer("open", [books]), stdin: "ignore", stdout: "pipe", stderr: "inherit" })
+  await hear(open, /Only paired devices/)
+  await Bun.sleep(2000)
+  const asked = Bun.spawn([...program, "pair"], { env: await computer("open", [books]), stdin: "ignore", stdout: "pipe", stderr: "inherit" })
+  const far = (await hear(asked, /connect ([0-9A-Z-]{19})\s/))?.[1]
+  const met = far ? await run(await computer("away", []), ["connect", far], 90000) : null
+  report("another computer pairs with it from anywhere", met?.code === 0, met ? met.stdout + met.stderr : "no code was shown")
+  asked.kill()
+  open.kill("SIGTERM")
+  await Promise.race([open.exited, Bun.sleep(5000)])
+}
 server.kill("SIGTERM")
 const ended = await Promise.race([server.exited, Bun.sleep(10000).then(() => "still running")])
 report("the server stops when asked", windows ? ended !== "still running" : ended === 0, String(ended))

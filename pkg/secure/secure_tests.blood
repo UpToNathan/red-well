@@ -92,3 +92,27 @@ test "only the hybrid key exchange and ML-DSA are offered" {
         assert holds(hello.view_of(), signs)
     } }
 }
+
+test "a meeting point has to know the hybrid key exchange too, whatever its certificate" {
+    let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "Web", key: seed(1u8), serial: [1u8; 16], validity: dates() })?
+    let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.from_pem(tls.cert_pem(root))?)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let none = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+    defer std.sync.Shared.release<tls.TrustStore>(move none)
+    provide { Sys } { provide { Web } {
+        let now = std.time.Timestamp { ns: 0i64 }
+        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [0u8; 32], now)?
+        defer tls.Tls.close(move conn)
+        let rx: Vec<u8> = []
+        let hello: Vec<u8> = []
+        assert tls.Tls.step(conn, mut rx, mut hello)? is .NeedMore
+        let groups: [u8; 8] = [0u8, 10u8, 0u8, 4u8, 0u8, 2u8, 0x11u8, 0xecu8]
+        assert holds(hello.view_of(), groups)
+        // The certificates of the web: ECDSA with P-256 first.
+        let signs: [u8; 8] = [0u8, 13u8, 0u8, 14u8, 0u8, 12u8, 0x04u8, 0x03u8]
+        assert holds(hello.view_of(), signs)
+        // Without authorities to trust there is nobody to talk to.
+        let alone: Option<()> = try { let c = tls.Tls.open_client(.Dns { name: "example.test" }, none, [], [], [0u8; 32], now)?; tls.Tls.close(move c) }
+        assert alone is .None
+    } }
+}

@@ -1,0 +1,98 @@
+/// The keys two paired computers find each other with, and what keeps their introductions from the
+/// meeting point. Both make them from the token the one gave the other while pairing, or from the
+/// pairing code. All of it is symmetric, so a quantum computer is of no help against it.
+namespace redwell.far
+
+/// One computer that may come in, or the one this computer goes to.
+struct Friend {
+    /// Whose this is: the file name of a device.
+    name: str
+    /// What it is called at the meeting point.
+    key: [u8; 32]
+    /// Seals what the two tell each other there.
+    signal: [u8; 32]
+}
+
+priv fn expand(root: [u8], label: str) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract("red well far 1", root)
+    let key: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_expand_into(prk, label, mut key) ?? ()
+    key
+}
+
+/// The seed of the key a device is known by, from what both sides know.
+fn guest_seed(root: [u8]) -> [u8; 32] { expand(root, "guest") }
+fn signal_key(root: [u8]) -> [u8; 32] { expand(root, "signal") }
+/// While pairing, the server goes by a key only the code gives.
+fn host_seed(root: [u8]) -> [u8; 32] { expand(root, "host") }
+
+fn friend(name: str, root: [u8]) -> Friend { Friend { name: name.clone(), key: std.crypto.ed25519_public(guest_seed(root)), signal: signal_key(root) } }
+
+fn hex32(text: str) -> Option<[u8; 32]> {
+    let raw: Option<Vec<u8>> = try { std.enc.hex_decode_vec(text)? }
+    let .Some(v) = raw else { return .None }
+    if v.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = v[i] }
+    .Some(out)
+}
+
+/// Everything an introduction is bound to, so that it is worth nothing anywhere else.
+priv fn bound(kind: str, from: [u8; 32], to: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kind)
+    b.push_byte(0u8)
+    b.push_bytes(from)
+    b.push_bytes(to)
+    b.into_vec()
+}
+
+/// `visit` is the number of the attempt: an answer has the one it answers.
+fn seal(signal: [u8; 32], kind: str, from: [u8; 32], to: [u8; 32], visit: [u8; 16], text: str) -> Option<str> needs { std.sys.Random } {
+    let nonce: [u8; 12] = [0u8; 12]
+    let raw = std.sys.Random.bytes(12u64) catch { _ => return .None }
+    if raw.len() < 12u64 { return .None }
+    for i in 0u64..12u64 { nonce[i] = raw[i] }
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(visit)
+    plain.push_str(text)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    let done = try { std.crypto.chacha20_poly1305_seal(signal, nonce, bound(kind, from, to), plain.view_of(), mut out)?; true } catch { _ => false }
+    if done { .Some(std.enc.hex_str(out.view_of())) } else { .None }
+}
+
+fn unseal(signal: [u8; 32], kind: str, from: [u8; 32], to: [u8; 32], text: str) -> Option<([u8; 16], str)> {
+    if text.len() > 65536u64 { return .None }
+    let raw: Option<Vec<u8>> = try { std.enc.hex_decode_vec(text)? }
+    let .Some(v) = raw else { return .None }
+    if v.len() < 44u64 { return .None }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { nonce[i] = v[i] }
+    let plain = std.bytes.Bytes.new()
+    let good = try { std.crypto.chacha20_poly1305_open(signal, nonce, bound(kind, from, to), v[12u64..v.len()], mut plain)?; true } catch { _ => false }
+    if !good || plain.len() < 16u64 { return .None }
+    let visit: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { visit[i] = plain.byte(i) }
+    let said: Option<str> = try { plain.to_str_range(16u64, plain.len())? }
+    let .Some(s) = said else { return .None }
+    .Some((visit, s.clone()))
+}
+
+test "introductions" {
+    provide { std.sys.Random.Live } {
+        let a = friend("a", b"root a")
+        let b = friend("b", b"root b")
+        assert a.key != b.key && a.signal != b.signal && host_seed(b"root a") != guest_seed(b"root a")
+        let visit: [u8; 16] = [9u8; 16]
+        let .Some(s) = seal(a.signal, "offer", a.key, b.key, visit, "hello") else { assert false; return }
+        assert !s.contains(std.enc.hex_str("hello"))
+        assert unseal(a.signal, "offer", a.key, b.key, s) == .Some((visit, "hello"))
+        // Another key, kind or direction, or a changed one.
+        assert unseal(b.signal, "offer", a.key, b.key, s) is .None
+        assert unseal(a.signal, "answer", a.key, b.key, s) is .None
+        assert unseal(a.signal, "offer", b.key, a.key, s) is .None
+        assert unseal(a.signal, "offer", a.key, b.key, "${s[0..s.len() - 2u64]}00") is .None || s.ends_with("00")
+        assert unseal(a.signal, "offer", a.key, b.key, "") is .None
+    }
+}

@@ -15,6 +15,7 @@ on Linux, plus libpulse. macOS and Windows need nothing but the system; wgpu is 
 | `library` | finds books and pairs audio with text: a folder with one of each, else titles and authors that agree. A book is known by its contents, so it keeps its place and links when files are renamed, moved or tagged anew. Progress, command-line arguments |
 | `settings`, `theme` | shared reading settings and colors |
 | `sync`, `syncjob` | aligner and map; the background job that builds it for one book |
+| `far` | `redwell --far`: the way between paired computers on different networks |
 | `linker` | which book is linked next, shared with the other servers; `redwell map` |
 | `bus` | a small D-Bus client: calls, answers, signals and names |
 | `scene` | the bookcase and its books as solid things: how a book looks from its cover and names, and the drawing, on the graphics card |
@@ -79,6 +80,6 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - `blood lint` reports style warnings (mostly caught errors that are dropped on purpose).
 
 ## Checking
-- Tests: `blood test pkg/{bus,epub,layout,library,link,linker,pairing,remote,server,settings,sync,theme,wire}`
+- Tests: `blood test pkg/{bus,epub,far,layout,library,link,linker,pairing,remote,secure,server,settings,sync,theme,wire}`
 - `redwell --shot out.png 1180x820 "open=TITLE" next half` draws off-screen; it saves nothing and
   starts no jobs. `REDWELL_SETTINGS` and `REDWELL_THEME` point it at other files.

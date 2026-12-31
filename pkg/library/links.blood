@@ -21,6 +21,8 @@ pub struct Link {
     pub device: str = ""
     /// That server paired itself with this one, and not the reader.
     pub given: bool = false
+    /// How to reach it from anywhere, if it can be.
+    pub far: redwell.wire.Far = redwell.wire.Far {}
 }
 
 pub const MOST_ROUTES: u64 = 8u64

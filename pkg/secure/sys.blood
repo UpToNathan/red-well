@@ -163,7 +163,7 @@ priv fn empty_open_out() -> RawOpenOut {
     RawOpenOut { consumed: 0, plain_len: 0, tx_pending: 0, has_pending: 0, peer_closed: 0 }
 }
 
-/// Narrow `extern service` binding the exact 18 `blood_tls_*` symbols exported by `tls_shim.c`.
+/// Narrow `extern service` binding the exact 19 `blood_tls_*` symbols exported by `tls_shim.c`.
 ///
 /// All operations are package-private; wire `provide { redwell.secure.Sys, redwell.secure.Live }` at an
 /// authorized root to expose `tls.Tls`.
@@ -181,6 +181,8 @@ pub shareable extern service Sys {
         now_secs: i64,
         mut err: RawError,
     ) -> Option<ConnHandle> = "blood_tls_conn_new"
+
+    priv fn conn_web(conn: ConnHandle) -> i32 = "redwell_conn_web"
 
     priv fn conn_add_anchor(
         conn: ConnHandle,

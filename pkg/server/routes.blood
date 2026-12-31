@@ -146,7 +146,7 @@ priv fn take_place(key: str, body: [u8]) -> http.Response needs { std.sys.Fs, st
 
 priv fn news() -> redwell.wire.News needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
     let now = redwell.library.linking()
-    redwell.wire.News { routes: own_routes(), working: now.key.clone(), links: now.why.is_empty(), order: redwell.library.sync_order(), maps: redwell.library.all_linked(), placed_ns: redwell.library.last_read_any() }
+    redwell.wire.News { routes: own_routes(), working: now.key.clone(), links: now.why.is_empty(), order: redwell.library.sync_order(), maps: redwell.library.all_linked(), placed_ns: redwell.library.last_read_any(), far: redwell.library.own_far() }
 }
 
 /// Puts a book first in line to have its voice linked to its text.
@@ -170,7 +170,7 @@ priv fn take_peer(token: str, body: [u8]) -> http.Response needs { std.sys.Fs, s
     let .Some(p) = sent else { return http.Response.status(400u16) }
     if !peer_ok(p) { return http.Response.status(400u16) }
     let device = redwell.pairing.token_name(token)
-    let l = redwell.library.Link { host: p.routes[0].clone(), port: p.port, server: plain_name(p.server), ca: p.ca.clone(), token: p.token.clone(), routes: p.routes.clone(), device: device.clone(), given: true }
+    let l = redwell.library.Link { host: p.routes[0].clone(), port: p.port, server: plain_name(p.server), ca: p.ca.clone(), token: p.token.clone(), routes: p.routes.clone(), device: device.clone(), given: true, far: if p.far.good() { p.far.clone() } else { redwell.wire.Far {} } }
     if l.id() == redwell.library.own_id() { return http.Response.status(409u16) }
     if redwell.library.load_link(l.id()) is .Some(old) && !old.given { return http.Response.status(409u16) }
     // One server for each device.
@@ -184,7 +184,8 @@ priv fn empty_shelf(folders: Vec<str>) -> std.sync.Mutex<Shelf> {
 
 /// The library in `folders`, or in library.txt when there are none. Beside answering, it keeps those
 /// processes running that deal with other servers and that link voices to texts.
-pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
+/// `door` says that the way from anywhere is this one's to keep open too.
+pub layer Shelves(folders: Vec<str>, door: bool): http.App, http.HeadGate, http.Ticker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process } {
     let shelf: std.sync.Mutex<Shelf> = empty_shelf(folders)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -225,6 +226,7 @@ pub layer Shelves(folders: Vec<str>): http.App, http.HeadGate, http.Ticker needs
         redwell.library.say_alive()
         redwell.syncjob.start_helpers(true)
         redwell.syncjob.start_linker()
+        if door && !redwell.library.held(redwell.library.door_lock()) { redwell.syncjob.start_far("door") }
         .Continue
     }
 }

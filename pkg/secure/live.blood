@@ -522,6 +522,18 @@ priv fn load_anchor(handle: ConnHandle, ca: [u8]) needs { Sys } fails { tls.Erro
     if Sys.conn_add_anchor(handle, ca, mut err) != STATUS_OK { fail decode_error(err, .ClientHello) }
 }
 
+/// Trusts the web's authorities, those in `roots`, for a connection to a meeting point.
+priv fn load_web(handle: ConnHandle, roots: std.sync.Shared<tls.TrustStore>) needs { Sys } fails { tls.Error } {
+    if Sys.conn_web(handle) != STATUS_OK { fail internal_error(.ClientHello) }
+    let count = std.sync.Shared.with<tls.TrustStore, u64>(roots, { store => store.anchors().len() })
+    if count == 0u64 { fail .Cert { fault: .UnknownIssuer, depth: 0 } }
+    for i in 0u64..count {
+        let der = std.sync.Shared.with<tls.TrustStore, Vec<u8>>(roots, { store => store.anchors()[i].der.clone() })
+        let err = empty_error()
+        if Sys.conn_add_anchor(handle, der, mut err) != STATUS_OK { fail decode_error(err, .ClientHello) }
+    }
+}
+
 /// Checks every certificate in OpenSSL's verified chain (leaf 0 through anchor) against `roots`'s
 /// deny set before any client `Finished` bytes are drained into `tx`.
 priv fn check_denied_chain(
@@ -602,7 +614,7 @@ priv fn start_client(
     issuer: tls.Conn.Issuer,
     server_name: tls.ServerName,
     roots: std.sync.Shared<tls.TrustStore>,
-    ca: [u8],
+    ca: Option<Vec<u8>>,
     alpn: [str],
     sig_schemes: [tls.SigScheme],
     now: std.time.Timestamp,
@@ -623,7 +635,7 @@ priv fn start_client(
         mut err,
     )
     let .Some(handle) = created else { fail decode_error(err, .ClientHello) }
-    try { load_anchor(handle, ca)? } catch {
+    try { match ca { .Some(own) => load_anchor(handle, own)?, .None => load_web(handle, roots)? } } catch {
         load_err => {
             Sys.conn_free(handle)
             fail load_err
@@ -1419,7 +1431,82 @@ pub layer Live(ca: str): tls.Tls needs { Sys } {
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
-        start_client(ctx, state, issuer, server_name, roots, trusted.view_of(), alpn, sig_schemes, now)?
+        start_client(ctx, state, issuer, server_name, roots, .Some(trusted.clone()), alpn, sig_schemes, now)?
+    }
+
+    fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
+        start_server(ctx, servers, issuer, move config)?
+    }
+
+    fn accept(server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
+        accept_server(servers, state, issuer, server)?
+    }
+
+    fn close_server(move server: tls.Server) {
+        close_server_now(servers, issuer, move server)
+    }
+
+    fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {
+        step_handshake(state, issuer, c, mut rx, mut tx)?
+    }
+
+    fn open_record(
+        c: tls.Conn,
+        mut rx: Vec<u8>,
+        mut plain: Vec<u8>,
+        mut tx: Vec<u8>,
+    ) -> tls.Opened fails { tls.Error } {
+        open_one_record(state, issuer, c, mut rx, mut plain, mut tx)?
+    }
+
+    fn seal_pair(c: tls.Conn, head: [u8], body: [u8], mut tx: Vec<u8>) fails { tls.Error } {
+        seal_chunks(state, issuer, c, head, body, mut tx)?
+    }
+
+    fn update_keys(
+        c: tls.Conn,
+        request: tls.UpdateRequest,
+        mut tx: Vec<u8>,
+    ) fails { tls.Error } {
+        rotate_keys(state, issuer, c, request, mut tx)?
+    }
+
+    fn is_alive(c: tls.Conn) -> bool {
+        query_flag(state, issuer, c, .Alive)
+    }
+
+    fn peer_closed(c: tls.Conn) -> bool {
+        query_flag(state, issuer, c, .PeerClosed)
+    }
+
+    fn close_notify(move c: tls.Conn, mut tx: Vec<u8>) -> bool {
+        close_with_notify(state, issuer, move c, mut tx)
+    }
+
+    fn close(move c: tls.Conn) {
+        close_now(state, issuer, move c)
+    }
+}
+
+/// For the way to a meeting point on the web, and only that: the client trusts the certificates in
+/// its trust store, as a browser does. The key exchange is X25519MLKEM768 here too, or there is no
+/// connection. Nothing a meeting point may not know goes over it unsealed.
+pub layer Web: tls.Tls needs { Sys } {
+    let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
+    let ctx: OwnedCtx = open_ctx()
+    let state: std.sync.Mutex<std.SlotMap<ConnSlot>> = new_state()
+    let servers: std.sync.Mutex<std.SlotMap<ServerSlot>> = new_servers()
+    defer shutdown_state(move ctx, move state, move servers)
+
+    fn open_client(
+        server_name: tls.ServerName,
+        roots: std.sync.Shared<tls.TrustStore>,
+        alpn: [str],
+        sig_schemes: [tls.SigScheme],
+        _seed: [u8; 32],
+        now: std.time.Timestamp,
+    ) -> tls.Conn fails { tls.Error } {
+        start_client(ctx, state, issuer, server_name, roots, .None, alpn, sig_schemes, now)?
     }
 
     fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {

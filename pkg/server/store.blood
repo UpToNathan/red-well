@@ -77,6 +77,24 @@ fn pair_identity(code: str) -> tls.ServerConfig needs { std.sys.Random, redwell.
     identity(made.0, made.1)
 }
 
+/// Makes this server one that can be reached from anywhere through the meeting point `relay`, or with
+/// none one that cannot. Its key there stays the same, so that the devices find it again.
+fn set_far(relay: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let path = "${server_dir()}/far.json"
+    if relay.is_empty() { std.sys.Fs.remove(path) ?? (); return true }
+    try {
+        let known: Option<Vec<u8>> = try { std.enc.hex_decode_vec(std.sys.Fs.read_text(redwell.library.far_key_file())?.trim())? }
+        let seed = if known is .Some(k) && k.len() == 32u64 { k } else {
+            let new = random_key()?
+            redwell.library.write_private(redwell.library.far_key_file(), std.bytes.of_str(std.enc.hex_32(new)))?
+            new.to_vec()
+        }
+        let far = redwell.wire.Far { relay: relay.clone(), key: std.enc.hex_32(std.crypto.ed25519_public_slice(seed)) }
+        redwell.library.write_private(path, std.json.encode(far))?
+        true
+    } catch { _ => false }
+}
+
 /// A paired device. Its file is named by the SHA-256 of its token.
 @derive(std.Json, Eq, Show)
 pub struct Device { pub name: str, pub paired_ns: i64 }

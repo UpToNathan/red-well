@@ -170,6 +170,12 @@ static const char TLS13_CIPHERSUITES[] =
 static const char TLS13_GROUPS[] = "X25519MLKEM768";
 /* Red Well: the one signature either side accepts, for certificates and for the connection. */
 static const uint16_t SIGALGS[1] = { SSL_SIGN_MLDSA65 };
+/* Red Well: what a meeting point on the web may sign with. No web certificate is post-quantum yet;
+ * the key exchange with it still is. */
+static const uint16_t WEB_SIGALGS[6] = {
+    SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA256,
+    SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA256,
+};
 
 typedef struct {
     uint32_t kind;
@@ -256,6 +262,7 @@ typedef struct blood_tls_conn {
     uint8_t saw_rx_record;
     uint8_t hs_phase;
     uint8_t is_server;
+    uint8_t web; /* Red Well: a client of a meeting point, not of another Red Well */
     uint8_t has_srv_err;
     uint8_t srv_err_rule;
     uint8_t rx_hs_msgs; /* saturated at MAX_IDLE_RECORDS + 1u */
@@ -889,8 +896,15 @@ static uint16_t map_group_id(uint16_t id) {
     return id == HYBRID_GROUP ? 0x001du : 0u;
 }
 
-static uint16_t map_peer_sig_scheme(const SSL *ssl) {
+static uint16_t map_peer_sig_scheme(const SSL *ssl, int web) {
     uint16_t alg = SSL_get_peer_signature_algorithm(ssl);
+    if (web) {
+        /* The last one is for certificates only. */
+        for (size_t i = 0u; i < 5u; i++) {
+            if (alg == WEB_SIGALGS[i]) return alg;
+        }
+        return 0u;
+    }
     /* `tls.SigScheme` has no name for ML-DSA yet; Ed25519 stands for it in the report. */
     return alg == SSL_SIGN_MLDSA65 ? SSL_SIGN_ED25519 : 0u;
 }
@@ -985,7 +999,7 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_SERVER_HELLO);
         return 0;
     }
-    uint16_t scheme = map_peer_sig_scheme(c->ssl);
+    uint16_t scheme = map_peer_sig_scheme(c->ssl, c->web);
     if (scheme == 0u) {
         set_proto_err(err, RULE_BAD_SIGNATURE_SCHEME, PHASE_CERTIFICATE_VERIFY);
         return 0;
@@ -1185,6 +1199,19 @@ fail:
     return NULL;
 }
 
+/* Makes a new client connection one to a meeting point on the web: ordinary certificates, but the
+ * same key exchange as everywhere, or none. */
+int32_t redwell_conn_web(blood_tls_conn *c) {
+    if (c == NULL || c->is_server || c->state != STATE_INIT) return STATUS_ERR_STATE;
+    if (SSL_set_verify_algorithm_prefs(c->ssl, WEB_SIGALGS, 6u) != 1) {
+        leave_ssl();
+        return STATUS_ERR_TLS;
+    }
+    c->web = 1u;
+    leave_ssl();
+    return STATUS_OK;
+}
+
 int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
                                   const uint8_t *der, size_t der_len, raw_error *err) {
     clear_err(err);
@@ -1223,8 +1250,9 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
     }
     /* An authority with an older key could be impersonated, whatever the server's own key is. */
     EVP_PKEY *anchor_key = X509_get0_pubkey(cert);
-    if (anchor_key == NULL || EVP_PKEY_id(anchor_key) != EVP_PKEY_PQDSA ||
-        EVP_PKEY_pqdsa_get_type(anchor_key) != NID_MLDSA65) {
+    if (anchor_key == NULL ||
+        (!c->web && (EVP_PKEY_id(anchor_key) != EVP_PKEY_PQDSA ||
+                     EVP_PKEY_pqdsa_get_type(anchor_key) != NID_MLDSA65))) {
         X509_free(cert);
         set_cert_err(err, CERT_UNSUPPORTED_KEY, 0u);
         rc = STATUS_ERR_TLS;

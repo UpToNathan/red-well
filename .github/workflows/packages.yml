@@ -80,7 +80,9 @@ jobs:
       - name: Build
         run: |
           mkdir -p target
-          x=; [ "$RUNNER_OS" = Windows ] && x=.exe
+          x=
+          # Blood unpacks a zip with tar, which Git's own tar cannot.
+          if [ "$RUNNER_OS" = Windows ]; then x=.exe; PATH="/c/Windows/System32:$PATH"; fi
           blood build apps/redwell ${{ matrix.flags }} -o target/redwell$x
           blood build apps/sync ${{ matrix.flags }} -o target/redwell-sync$x
           case "$RUNNER_OS" in
@@ -90,7 +92,9 @@ jobs:
 
       - name: Test
         if: matrix.flags == ''
-        run: blood test pkg/bus pkg/epub pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/server pkg/settings pkg/sync pkg/theme pkg/wire apps/desktop
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then PATH="/c/Windows/System32:$PATH"; fi
+          blood test pkg/bus pkg/epub pkg/far pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/secure pkg/server pkg/settings pkg/sync pkg/theme pkg/wire apps/desktop
 
       - name: Pack
         run: |
@@ -140,6 +144,8 @@ jobs:
         env:
           SMOKE: pictures
           SMOKE_WINDOW: ${{ runner.os != 'Linux' && '1' || '' }}
+          # Goes over the public meeting point, so a release does not wait on it.
+          SMOKE_FAR: ${{ !inputs.publish && '1' || '' }}
         run: bun npm/try.ts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

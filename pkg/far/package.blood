@@ -1,0 +1,26 @@
+/// Red Well far: the way to a paired computer that is somewhere else, without opening a port at home
+/// or a private network. The two find each other through a meeting point on the web and then talk
+/// directly, or through it where their routers allow no better, over anomalyco/blood-p2p.
+///
+/// It runs as a process of its own (`redwell --far`) and only carries bytes that are encrypted
+/// already: Red Well's own TLS runs through it from end to end. So neither it, nor blood-p2p, nor
+/// the meeting point has to be trusted with a book, a place or a token.
+Package {
+    name: "redwell.far"
+    src: "."
+    caps: [.Fs, .Env, .Net, .Clock, .Random, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p", rev: "4f714ecb37bad7f1d6de602ae438d078ddf4c2be", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_stun", source: .Git { url: "https://github.com/anomalyco/blood-p2p", rev: "4f714ecb37bad7f1d6de602ae438d078ddf4c2be", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Dep { name: "p2p_ice", source: .Git { url: "https://github.com/anomalyco/blood-p2p", rev: "4f714ecb37bad7f1d6de602ae438d078ddf4c2be", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p", rev: "4f714ecb37bad7f1d6de602ae438d078ddf4c2be", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p", rev: "4f714ecb37bad7f1d6de602ae438d078ddf4c2be", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "redwell.wire", caps: [] }
+        Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env, .Net, .Clock, .Stdio], allow_ffi: true }
+    ]
+}

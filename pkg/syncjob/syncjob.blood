@@ -46,6 +46,17 @@ pub fn start_helpers(server: bool) needs { std.sys.Fs, std.sys.Process, std.sys.
     }
 }
 
+/// Starts what brings computers on different networks together: `what` is `door`, `pair`, `meet` or
+/// the server to call.
+pub fn start_far(what: str) needs { std.sys.Process } {
+    let me: Option<str> = try { std.sys.Process.self_path()? }
+    let .Some(exe) = me else { return }
+    let cmd = std.sys.command(exe)
+    cmd.args.push("--far")
+    cmd.args.push(what.clone())
+    let _ = run_alone(cmd)
+}
+
 /// Starts what links voices to texts beside the server on this computer, unless it runs.
 pub fn start_linker() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if redwell.library.held("${redwell.library.maps_dir()}/linker.lock") { return }
