@@ -27,7 +27,7 @@ The version is the one in `apps/redwell/package.blood`; `VERSION` in `apps/redwe
 The first time, by hand, because npm only trusts a workflow for a package that exists:
 
 1. Make an npm account with two-factor login, and `npm login`.
-2. Start the workflow and get its packages: `gh run download RUN -p 'package-*' -D npm/dist`, then
+2. Start the workflow and get its packages into an empty `npm/dist`: `gh run download RUN -p 'package-*' -D npm/dist`, then
    `mv npm/dist/package-*/*.tgz npm/dist/` and `bun npm/pack.ts main`.
 3. `bun npm/publish.ts` says what it would do; `bun npm/publish.ts --really` does it.
 4. For each of the six packages: `npm trust github PACKAGE --file packages.yml --repo UpToNathan/red-well --env npm

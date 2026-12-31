@@ -116,6 +116,7 @@ fn catch_up(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redwe
         if !s.covers[i].due || cover_due(s.items[i]) { continue }
         s.covers[i].measured = false
         s.covers[i].due = false
+        s.covers[i].flat_tried = false
         let l = s.covers[i].skin.layer.to_u64()
         if l < s.case.held.len() && s.case.held[l].book == i + 1u64 { s.case.held[l].book = 0u64 }
         s.waiting = true

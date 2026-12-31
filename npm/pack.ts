@@ -59,7 +59,7 @@ async function pack(name: string, files: string[], about: object, programs: stri
   const dir = path.join(here, "dist", name.replace("/", "-"))
   await rm(dir, { recursive: true, force: true })
   await mkdir(dir, { recursive: true })
-  for (const f of [...files, "LICENSE"]) await copyFile(path.join(root, f), path.join(dir, path.basename(f)))
+  for (const f of [...files, "LICENSE", ...(programs.length ? ["npm/NOTICES.md"] : [])]) await copyFile(path.join(root, f), path.join(dir, path.basename(f)))
   if (programs.length) await mkdir(path.join(dir, "bin"))
   for (const p of programs) {
     const to = path.join(dir, "bin", path.basename(p))
