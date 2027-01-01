@@ -120,13 +120,13 @@ const ahead = async () => {
 }
 
 // --- Parts of audiobooks, which the app goes on without until they are here.
-const fetchPart = async ({ url, from, size, sab }) => {
+const fetchPart = async ({ url, size, sab }) => {
   const flag = new Int32Array(sab, 0, 1)
   let n = -1
   for (let t = 0; t < 4 && n < 0; t++) {
     try {
-      const r = await fetch(url, { headers: { Range: `bytes=${from}-${from + size - 1}` } })
-      if (r.status === 206) { const b = new Uint8Array(await r.arrayBuffer()); if (b.length === size) { new Uint8Array(sab, 8).set(b); n = 1 } }
+      const r = await fetch(url)
+      if (r.ok) { const b = new Uint8Array(await r.arrayBuffer()); if (b.length === size) { new Uint8Array(sab, 8).set(b); n = 1 } }
     } catch { /* asked for again */ }
     if (n < 0) await new Promise(ok => setTimeout(ok, 500 << t))
   }

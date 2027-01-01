@@ -59,7 +59,7 @@ export class Files {
       if (p && Atomics.load(p.flag, 0) >= 0) continue
       const size = Math.min(PART, f.size - i * PART), sab = new SharedArrayBuffer(size + 8)
       f.parts[i] = { flag: new Int32Array(sab, 0, 1), bytes: new Uint8Array(sab, 8, size) }
-      this.want({ url: f.url, from: i * PART, size, sab })
+      this.want({ url: `${f.url}/${i}`, size, sab })
     }
     // About a quarter of an hour of sound stays.
     for (let i = 0; i < f.parts.length; i++) if (f.parts[i] && (i < n - 2 || i > n + 12)) f.parts[i] = undefined

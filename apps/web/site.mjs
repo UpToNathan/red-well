@@ -4,11 +4,14 @@
 //   STATE  the app's state folder for those books, for the links between voice and text; or -
 //   KEPT   what `redwell.kept()` gave in a browser that showed this site with nothing kept: what the
 //          app found out about the books. With it, no book is fetched before it is opened.
-// Audiobooks are copied so that their index comes first, with their chapters beside them.
+// Audiobooks are copied so that their index comes first, with their chapters beside them. Their sound is
+// cut into pieces of the size the app asks for, each a small file of its own: any static host can serve
+// those, without ranges and below its limit for one file. The whole copies stay in OUT.sound.
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { execFileSync as run } from 'node:child_process'
+import { PART } from './js/files.js'
 
 const [out, wasm, books, fontDir, state, kept] = process.argv.slice(2), here = import.meta.dirname
 const copy = (from, to) => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to) }
@@ -50,21 +53,31 @@ for (const e of fs.readdirSync(books, { recursive: true, withFileTypes: true }))
   if (!e.isFile() || !/\.(epub|m4b)$/.test(e.name)) continue
   const from = path.join(e.parentPath, e.name), rel = path.relative(books, from)
   if (rel.startsWith('_')) continue
-  const to = path.join(out, 'books', rel), at = `/books/${rel}`, url = `books/${rel.split('/').map(encodeURIComponent).join('/')}`
+  const epub = rel.endsWith('.epub'), to = path.join(epub ? out : `${out}.sound`, 'books', rel), at = `/books/${rel}`, url = `books/${rel.split('/').map(encodeURIComponent).join('/')}`
   const ms = Math.floor(fs.statSync(from).mtimeMs)
-  if (!fs.existsSync(to) || fs.statSync(to).mtimeMs < ms) {
-    if (rel.endsWith('.epub')) copy(from, to)
+  const fresh = !fs.existsSync(to) || fs.statSync(to).mtimeMs < ms
+  if (fresh) {
+    if (epub) copy(from, to)
     else { fs.mkdirSync(path.dirname(to), { recursive: true }); run('ffmpeg', ['-v', 'error', '-y', '-i', from, '-map', '0:a:0', '-c', 'copy', '-map_chapters', '-1', '-movflags', '+faststart', '-f', 'mp4', `${to}.part`]); fs.renameSync(`${to}.part`, to) }
   }
   const size = fs.statSync(to).size
-  if (rel.endsWith('.epub')) { files.push({ path: at, url, size, ms }); continue }
+  if (epub) { files.push({ path: at, url, size, ms }); continue }
   const start = front(to)
   if (!start) throw new Error(`${rel}: the index is not at the start`)
   // The index is large and packs well: it goes beside the sound, gzipped.
   const head = Buffer.alloc(start), fd = fs.openSync(to)
-  fs.readSync(fd, head, 0, start, 0); fs.closeSync(fd)
-  fs.writeFileSync(`${to}.index`, zlib.gzipSync(head, { level: 9 }))
-  files.push({ path: at, url, size, ms, front: start, index: `${url}.index` })
+  const beside = path.join(out, 'books', rel), cut = `${beside}.parts`, last = Math.ceil(size / PART)
+  fs.readSync(fd, head, 0, start, 0)
+  if (fresh || !fs.existsSync(path.join(cut, `${last - 1}`))) {
+    fs.rmSync(cut, { recursive: true, force: true }); fs.mkdirSync(cut, { recursive: true })
+    fs.writeFileSync(`${beside}.index`, zlib.gzipSync(head, { level: 9 }))
+    for (let i = Math.floor(start / PART); i < last; i++) {
+      const b = Buffer.alloc(Math.min(PART, size - i * PART))
+      fs.readSync(fd, b, 0, b.length, i * PART); fs.writeFileSync(path.join(cut, `${i}`), b)
+    }
+  }
+  fs.closeSync(fd)
+  files.push({ path: at, url: `${url}.parts`, size, ms, front: start, index: `${url}.index` })
   const { chapters } = JSON.parse(run('ffprobe', ['-v', 'error', '-show_chapters', '-of', 'json', from]))
   const list = chapters.map((c, i) => ({ title: c.tags?.title || `Chapter ${i + 1}`, start_ms: Math.round(c.start_time * 1000), end_ms: Math.round(c.end_time * 1000) }))
   if (list.length) files.push({ path: `${at}.chapters`, text: JSON.stringify(list), ms })
