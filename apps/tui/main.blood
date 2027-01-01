@@ -393,7 +393,7 @@ priv fn draw(mut s: App, mut v: tui.View<Msg>) needs { redwell.system.Native, st
         s.theme = s.settings.colors(s.theme_path, s.mode.dark)
     }
     if s.mode.poll(std.sys.Clock.now()) { s.theme = s.settings.colors(s.theme_path, s.mode.dark); s.pics.clear() }
-    if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick() }
+    if s.book.len() > 0u64 { s.book[0].play_as(s.settings.speed, s.settings.volume); s.book[0].tick(); s.reader.rejoin(mut s.book[0]) }
     heed(mut s)
     watch_server(mut s)
     let cols = v.width()
