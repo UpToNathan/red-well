@@ -205,11 +205,11 @@ pub fn scan(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Env } {
     let items = Vec.new<Item>()
     let seen = Set.new<str>()
     for a in audio {
-        let print = memory.look(a).print
+        let tags = memory.look(a)
+        let print = tags.print.clone()
         // The same recording twice is one book.
         if !print.is_empty() && seen.contains(print) { continue }
         seen.insert(print.clone())
-        let tags = redwell.core.read_tags(a, false)
         let name = stem(a)
         let title = if tags.title.is_empty() { name.clone() } else { tags.title.clone() }
         // Stores add this to the title; it is noise on a shelf.

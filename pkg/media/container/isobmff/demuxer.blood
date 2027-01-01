@@ -94,7 +94,7 @@ pub struct Mp4Demuxer {
 /// Opens an `Mp4Demuxer` from an owned byte vector while enforcing `options.limits`.
 pub fn Mp4Demuxer.from_vec(move data: Vec<u8>, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
     media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
-    let d = mp4_demuxer_parse(data, options)?
+    let d = mp4_demuxer_parse(data, data.len(), options)?
     d.data = move data
     d
 }
@@ -102,7 +102,13 @@ pub fn Mp4Demuxer.from_vec(move data: Vec<u8>, options: DemuxOptions) -> Mp4Demu
 /// Indexes a (memory-mapped) file without keeping its bytes: use `next_sample` and read the
 /// payload yourself. Fragmented files are `.Unsupported` here.
 pub fn Mp4Demuxer.index_view(file: [u8], options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
-    let d = mp4_demuxer_parse(file, options)?
+    Mp4Demuxer.index_start(file, file.len(), options)?
+}
+
+/// The same from only the start of a file that is `whole` bytes long, up to where its samples begin:
+/// enough when its index comes before them.
+pub fn Mp4Demuxer.index_start(start: [u8], whole: u64, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+    let d = mp4_demuxer_parse(start, whole, options)?
     if d.fragment_count > 0 { fail .Unsupported }
     d
 }
@@ -482,22 +488,21 @@ priv fn mp4_next_track(d: Mp4Demuxer) -> Option<u64> {
     best_opt
 }
 
-priv fn mp4_demuxer_parse(data: [u8], options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+priv fn mp4_demuxer_parse(data: [u8], file_len: u64, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
     if data.is_empty() {
         fail .Truncated
     }
-    let file_len = data.len()
     let brands = mp4_brand_info_empty()
     let moov_span: Option<(u64, u64)> = .None
     let moof_spans: Vec<Mp4MoofSpan> = []
     let p: u64 = 0
     let top_boxes: u64 = 0
-    while p < file_len {
+    while p < data.len() {
         top_boxes += 1
         if top_boxes > options.limits.max_index_entries {
             fail .LimitExceeded
         }
-        let hdr = mp4_read_box_header(data, p, file_len)?
+        let hdr = mp4_read_box_header(data, p, data.len())?
         let bt = hdr.box_type
         if bt == MP4_FTYP && !brands.has_ftyp {
             brands = mp4_parse_ftyp(data[hdr.body_start()..hdr.end])?

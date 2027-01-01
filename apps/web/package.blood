@@ -1,0 +1,20 @@
+/// Red Well in a browser: the desktop app as WebAssembly. What the other systems do in C, the page
+/// does in `js/`, under the same names.
+Package {
+    name: "redwell.web"
+    version: "0.1.6"
+    src: "."
+    entry: "redwell.web.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["redwell_web_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    } }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "redwell.audio", allow_ffi: true }
+        Dep { name: "redwell.system", allow_ffi: true }
+        Dep { name: "redwell.scene", allow_ffi: true }
+        Dep { name: "redwell.touch", allow_ffi: true }
+        Dep { name: "redwell.desktop", caps: [.Fs, .Env, .Process, .Stdio, .Net, .Clock], allow_ffi: true }
+    ]
+}

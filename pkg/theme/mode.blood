@@ -25,7 +25,7 @@ pub fn Mode.new() -> Mode { Mode { dark: false, answered: false, bus: redwell.bu
 /// Asks the desktop, and gives it a moment to answer so the first frame has the right colors.
 pub fn Mode.open() -> Mode needs { std.os.Libc, redwell.system.Native, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let m = Mode.new()
-    if redwell.system.native() { m.answered = true; m.dark = redwell.system.dark(); return m }
+    if redwell.system.sees_dark() { m.answered = true; m.dark = redwell.system.dark(); return m }
     m.bus = redwell.bus.Bus.open()
     m.bus.listen("type='signal',interface='${PORTAL_SETTINGS}',member='SettingChanged',arg0='${APPEARANCE}',arg1='${SCHEME}'")
     let what = redwell.bus.Body.new("ss")
@@ -46,7 +46,7 @@ pub fn Mode.close(mut m: Mode) needs { std.os.Libc, std.sys.Net } { m.bus.close(
 /// Takes in what the desktop has said since the last call. True when the mode changed.
 pub fn Mode.poll(mut m: Mode, now_ns: u64) -> bool needs { std.os.Libc, redwell.system.Native, std.sys.Net } {
     let before = m.dark
-    if redwell.system.native() && now_ns >= m.looked_ns + 2_000_000_000u64 { m.looked_ns = now_ns; m.dark = redwell.system.dark() }
+    if redwell.system.sees_dark() && now_ns >= m.looked_ns + 2_000_000_000u64 { m.looked_ns = now_ns; m.dark = redwell.system.dark() }
     for said in m.bus.poll() { m.hear(said) }
     m.dark != before
 }

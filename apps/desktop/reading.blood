@@ -24,14 +24,18 @@ fn source_of(item: redwell.library.Item) -> Source needs { std.sys.Env } {
     Source { text: item.text.clone(), audio: item.audio.clone(), file: "" }
 }
 
+pub fn read_one(w: Wish) -> Read needs { std.sys.Fs } {
+    let cover: Option<redwell.scene.Picture> = match cover_from(w.from) {
+        .Some(t) => .Some(redwell.scene.whole_cover(redwell.scene.Picture { w: t.w.to_u64(), h: t.h.to_u64(), rgba: t.rgba }))
+        .None => .None
+    }
+    Read { key: w.key.clone(), cover }
+}
+
 /// Reads what is asked for until `asked` is closed.
 pub fn read_all(asked: std.sync.Channel<Wish>, made: std.sync.Channel<Read>) needs { std.sys.Fs } {
     while true {
         let w = try { asked.recv()? } catch { _ => return }
-        let cover: Option<redwell.scene.Picture> = match cover_from(w.from) {
-            .Some(t) => .Some(redwell.scene.whole_cover(redwell.scene.Picture { w: t.w.to_u64(), h: t.h.to_u64(), rgba: t.rgba }))
-            .None => .None
-        }
-        let _ = made.try_send(Read { key: w.key.clone(), cover })
+        let _ = made.try_send(read_one(w))
     }
 }

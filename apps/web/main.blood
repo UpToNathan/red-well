@@ -1,0 +1,21 @@
+/// Red Well in a browser: the desktop app, with what it needs from a system done by the page.
+namespace redwell.web
+
+/// Reads the covers of books when they are asked after: a page has no thread to spare for it.
+priv layer ReadNow(asked: std.sync.Channel<redwell.desktop.Wish>): redwell.desktop.Reader needs { std.sys.Fs } {
+    fn ask(wish: redwell.desktop.Wish) { let _ = asked.try_send(wish.clone()) }
+    fn take() -> Option<redwell.desktop.Read> { match asked.try_recv() { .Ok(w) => .Some(redwell.desktop.read_one(w)), .Err(_) => .None } }
+}
+
+pub fn main() -> u8 {
+    let env = try { std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/config"), ("XDG_STATE_HOME", "/home/state"), ("XDG_CACHE_HOME", "/home/cache")])? } catch { _ => return 1u8 }
+    let asked = std.sync.Channel.new<redwell.desktop.Wish>(8u64)
+    let code = 0u8
+    provide { Page } { provide { PageFs, PageClock, PageStdio, PageProcess, std.sys.Env.Fixed(move env), std.sys.Unix.Live, std.sys.Net.Live } {
+        provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), ui.WindowHost, redwell.touch.Screen, redwell.scene.EaselSys, redwell.scene.Easel.Card, ReadNow(asked), std.os.Libc } {
+            code = redwell.desktop.run(Vec.new<str>())
+        }
+    } }
+    std.sync.Channel.release(move asked)
+    code
+}

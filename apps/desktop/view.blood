@@ -376,6 +376,7 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
 
 /// Every key, for the `?` card.
 priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) -> Vec<(str, str)> {
+    let page = redwell.system.page()
     let k = Vec.new<(str, str)>()
     if reading {
         k.push(("Space", "Play or pause"))
@@ -392,7 +393,7 @@ priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) 
         k.push(("V", "Back to where the voice is"))
         k.push(("C", "Contents"))
         if away { k.push(("D", "Keep this book on this computer, or remove it")) }
-        k.push(("N", "Link this book's voice to its text next"))
+        if !page { k.push(("N", "Link this book's voice to its text next")) }
         k.push(("Tab", "Next link on the page; Enter follows it"))
         k.push(("Backspace", "Back from a link"))
         k.push(("Esc", "Close a panel, or back to the library"))
@@ -411,7 +412,7 @@ priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) 
         k.push(("S", "Sort another way"))
         k.push(("G", "Group another way"))
         if away { k.push(("D", "Keep a server's book on this computer, or remove it")) }
-        k.push(("N", "Link this book's voice to its text next"))
+        if !page { k.push(("N", "Link this book's voice to its text next")) }
     }
     k.push(("A", "Settings (arrows choose and change)"))
     k.push(("T", "Next theme"))
@@ -419,7 +420,7 @@ priv fn key_list(reading: bool, heard: bool, skip: i64, tray: bool, away: bool) 
     if reading { k.push(("- =", "Smaller or larger text")) }
     k.push((if reading { "Ctrl - =" } else { "- =" }, "Smaller or larger interface"))
     if tray { k.push(("W", "Put the window away in the tray")) }
-    k.push(("Ctrl Q", "Quit"))
+    if !page { k.push(("Ctrl Q", "Quit")) }
     k
 }
 
@@ -479,7 +480,7 @@ priv fn draw_skip(s: App, mut v: ui.View<Msg>) {
 priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     let shift = ui.Mods { shift: true }
-    v.key(.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
+    if !redwell.system.page() { v.key(.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit); v.key(.Char { ch: 'n' }, none, .LinkNext) }
     v.key(.Char { ch: 'w' }, none, .Hide)
     v.key(.Char { ch: 't' }, none, .Cycle(.Theme))
     v.key(.Char { ch: 'h' }, none, .Cycle(.Highlight))
@@ -520,7 +521,6 @@ priv fn bind_keys(s: App, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'v' }, none, .Cycle(.View))
     }
     v.key(.Char { ch: 'd' }, none, .Keep)
-    v.key(.Char { ch: 'n' }, none, .LinkNext)
     if s.book.len() > 0u64 {
         // The voice obeys on the shelf too.
         v.key(.Space, none, .PlayPause)

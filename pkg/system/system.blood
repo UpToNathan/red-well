@@ -14,9 +14,15 @@ extern service Native {
 /// Whether this system is asked here at all.
 pub fn native() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
 
+/// Whether this is the web version, in a browser's page.
+pub fn page() -> bool { std.os.target() is .Wasm }
+
+/// Whether `dark` is answered here: also on a page, where the browser knows.
+pub fn sees_dark() -> bool { native() || page() }
+
 /// Whether the system is in dark mode.
 pub fn dark() -> bool needs { Native } {
-    if std.os.target() is .MacOs || std.os.target() is .Windows { Native.dark() == 1u32 } else { false }
+    if std.os.target() is .MacOs || std.os.target() is .Windows || std.os.target() is .Wasm { Native.dark() == 1u32 } else { false }
 }
 
 /// Makes this program known. False when another Red Well is open; that one now comes up.

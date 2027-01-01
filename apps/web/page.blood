@@ -1,0 +1,65 @@
+/// What the page does for the app beside drawing and sound, in `js/app.js` and `js/files.js`, and the
+/// system as the app sees it there.
+namespace redwell.web
+
+shareable extern service Page {
+    /// Nanoseconds since the page was opened, and since 1970.
+    fn now() -> u64 = "redwell_web_now"
+    fn wall() -> i64 = "redwell_web_wall"
+    /// Seconds east of Greenwich at a time in seconds since 1970.
+    fn zone(at: i64) -> i64 = "redwell_web_zone"
+    fn sleep(ms: u64) = "redwell_web_sleep"
+    fn say(bytes: [u8]) = "redwell_web_say"
+    /// What a program would print; `line` is its name and its arguments, one to a line.
+    fn run(line: [u8], mut out: [u8]) -> u64 = "redwell_web_run"
+
+    /// Files. Below zero is an error: the number of it on Linux.
+    /// 1 a file, 2 a folder. Its size, when it changed, and how much of it can be mapped.
+    fn stat(path: [u8], mut out: [i64]) -> i32 = "redwell_web_stat"
+    fn open(path: [u8], how: u32) -> i32 = "redwell_web_open"
+    fn close(fd: u32) -> i32 = "redwell_web_close"
+    fn size(fd: u32) -> i64 = "redwell_web_size"
+    /// Reads at `at`, or where the last one ended when that is below zero.
+    fn read(fd: u32, at: i64, mut out: [u8]) -> i64 = "redwell_web_read"
+    fn write(fd: u32, at: i64, bytes: [u8]) -> i64 = "redwell_web_write"
+    fn cut(fd: u32, len: u64) -> i32 = "redwell_web_cut"
+    fn remove(path: [u8], tree: u32) -> i32 = "redwell_web_remove"
+    fn rename(from: [u8], to: [u8]) -> i32 = "redwell_web_rename"
+    fn folder(path: [u8]) -> i32 = "redwell_web_folder"
+    /// Names, one to a line, folders with a `/` behind. The size of it all, also when `out` is smaller.
+    fn list(path: [u8], mut out: [u8]) -> i64 = "redwell_web_list"
+    fn touch(path: [u8], at_ns: i64) -> i32 = "redwell_web_touch"
+}
+
+layer PageClock: std.sys.Clock needs { Page } {
+    fn now() -> u64 { Page.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Page.wall() } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { Page.zone(std.i64.div_floor(t.ns, 1000000000i64)) }
+    fn sleep(d: std.time.Duration) { if d.ns > 0i64 { Page.sleep((d.ns / 1000000i64).to_u64()) } }
+}
+
+layer PageStdio: std.sys.Stdio needs { Page } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { Page.say(bytes) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { Page.say(bytes) }
+    fn eprintln(s: str) { Page.say(s) }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+/// The few programs the app asks about the desktop it is on are answered by the page.
+layer PageProcess: std.sys.Process needs { Page } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = cmd.program.clone()
+        for a in cmd.args { line = "${line}\n${a}" }
+        let out = Vec.filled<u8>(65536u64, 0u8)
+        let n: u64 = Page.run(line, mut out)
+        if n == 0u64 || n > out.len() { fail std.sys.io(.NotFound, cmd.program) }
+        let said = str.from_utf8(out.slice(0u64, n)) catch { _ => fail std.sys.io(.Invalid, cmd.program) }
+        std.sys.Output { status: .Code { code: 0u8 }, stdout: said, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}

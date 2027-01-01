@@ -333,7 +333,7 @@ priv fn face_file(want: str) -> (Vec<u8>, u32) needs { std.sys.Fs, std.sys.Proce
     let line = try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
     let cut = line.find("|") ?? 0u64
     if cut == 0u64 { return (Vec.new<u8>(), 0u32) }
-    let bytes = std.sys.Fs.read(line[0..cut]) ?? Vec.new<u8>()
+    let bytes = std.sys.Fs.read(line[0..cut].clone()) ?? Vec.new<u8>()
     let ix = try { std.num.parse_u64(line[cut + 1u64..line.len()].trim())? } catch { _ => 0u64 }
     (bytes, (ix % 65536u64).to_u32())
 }

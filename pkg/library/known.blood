@@ -9,9 +9,13 @@ priv struct Known {
     len: u64
     changed_ns: i64
     print: str
-    /// What an EPUB says it is; empty for audio.
+    /// What it says it is.
     title: str = ""
     author: str = ""
+    /// Of audio, once its tags have been read.
+    tagged: bool = false
+    series: str = ""
+    part: u32 = 0u32
 }
 
 @derive(std.Json)
@@ -37,11 +41,19 @@ fn Memory.save(m: Memory) needs { std.sys.Fs, std.sys.Env } {
 
 fn Memory.look(mut m: Memory, path: str) -> Known needs { std.sys.Fs } {
     let size = try { let s = std.sys.Fs.stat(path)?; (s.len, s.modified.ns) } catch { _ => (0u64, 0i64) }
-    if m.at.lookup(path) is .Some(k) && k.len == size.0 && k.changed_ns == size.1 { m.now.push(k.clone()); return k.clone() }
+    if m.at.lookup(path) is .Some(k) && k.len == size.0 && k.changed_ns == size.1 && (k.tagged || path.ends_with(".epub")) { m.now.push(k.clone()); return k.clone() }
     let k = Known { path: path.clone(), len: size.0, changed_ns: size.1, print: "" }
     if path.ends_with(".epub") {
         if redwell.epub.about(path) is .Some(a) { k.print = a.print.clone(); k.title = a.title.clone(); k.author = a.author.clone() }
-    } else { k.print = redwell.core.sound_print(path) ?? "" }
+    } else {
+        k.print = redwell.core.sound_print(path) ?? ""
+        let tags = redwell.core.read_tags(path, false)
+        k.title = tags.title.clone()
+        k.author = tags.author.clone()
+        k.series = tags.series.clone()
+        k.part = tags.part
+        k.tagged = true
+    }
     // A file that cannot be read yet, such as one still being copied, is looked at again.
     if !k.print.is_empty() { m.now.push(k.clone()); m.news = true }
     k
