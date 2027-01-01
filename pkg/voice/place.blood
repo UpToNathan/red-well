@@ -27,21 +27,29 @@ priv const OTHER_ON: f32 = 2.5f32
 priv const LEAVE: f32 = 30.0f32
 /// A stretch that costs more than this for each run is not the right place.
 priv const GOOD: f32 = 2.2f32
+/// No reader is faster or slower than this, in ms for a letter. Without a bound a wrong place can look
+/// better and better the faster the reader is taken to be.
+priv const QUICK: f32 = 41.0f32
+priv const SLOW: f32 = 95.0f32
 /// Looks at ten minutes at a time, and one more on both sides.
 priv const LOOK_MS: u64 = 600000u64
 priv const MORE_MS: u64 = 60000u64
 const NEVER: f32 = 1.0e30f32
 
-/// The runs of speech in a book of this loudness.
+/// The runs of speech in a book of this loudness. One reader is softer than another, so what counts as
+/// speech is found anew for every ten minutes, from those and the ones beside them.
 pub fn runs(loud: [u16]) -> Vec<Run> {
     let out = Vec.new<Run>()
     let n = loud.len()
-    let many = Vec.filled<u64>(65536u64, 0u64)
-    for v in loud { many[v.to_u64()] = many[v.to_u64()] + 1u64 }
-    let (floor, peak) = (at_share(many, n / 20u64), at_share(many, n * 95u64 / 100u64))
-    let bar = floor.to_f64() + 0.12 * (peak - floor).to_f64()
+    let part = LOOK_MS / STEP_MS
+    let bars = Vec.new<f64>()
+    for p in 0u64..n / part + 1u64 { bars.push(bar_of(loud[(if p > 0u64 { (p - 1u64) * part } else { 0u64 })..std.num.min(n, (p + 2u64) * part)])) }
+    // Where nobody speaks, no whisper of the room is speech.
+    let least = bar_of(loud) / 8.0
+    for b in mut bars { b = std.f64.max(b, least) }
     let i = 0u64
     while i < n {
+        let bar = bars[i / part]
         if loud[i].to_f64() <= bar { i = i + 1u64; continue }
         let from = i
         let end = i + 1u64
@@ -51,6 +59,13 @@ pub fn runs(loud: [u16]) -> Vec<Run> {
         if end - from >= 5u64 { out.push(Run { from: from * STEP_MS, to: end * STEP_MS }) }
     }
     out
+}
+
+priv fn bar_of(loud: [u16]) -> f64 {
+    let many = Vec.filled<u64>(65536u64, 0u64)
+    for v in loud { many[v.to_u64()] = many[v.to_u64()] + 1u64 }
+    let (floor, peak) = (at_share(many, loud.len() / 20u64), at_share(many, loud.len() * 95u64 / 100u64))
+    floor.to_f64() + 0.12 * (peak - floor).to_f64()
 }
 
 priv fn at_share(many: Vec<u64>, rank: u64) -> u64 {
@@ -213,7 +228,7 @@ fn rough(l: Lengths, all: [Run], many: u64) -> Vec<Spot> needs { std.tasks.Tasks
         if here.len() < 8u64 { c = c + LOOK_MS; continue }
         let best: Option<(Placed, f32)> = .None
         if at is .Some(w) {
-            let rates = if rate > 0.0f32 { [rate - 3.0f32, rate, rate + 3.0f32].to_vec() } else { [48.0f32, 52.0f32, 56.0f32, 60.0f32, 64.0f32, 68.0f32].to_vec() }
+            let rates = if rate > 0.0f32 { [std.f32.max(rate - 3.0f32, QUICK), rate, std.f32.min(rate + 3.0f32, SLOW)].to_vec() } else { [48.0f32, 52.0f32, 56.0f32, 60.0f32, 64.0f32, 68.0f32].to_vec() }
             best = .Some(place_any(l, if w > 500u64 { w - 500u64 } else { 0u64 }, std.num.min(n, w + 4500u64), here, rates, many))
         }
         let lost = match best { .Some(p) => p.0.cost / here.len().to_f32() >= GOOD, .None => true }
