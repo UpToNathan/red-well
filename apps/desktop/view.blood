@@ -128,18 +128,22 @@ priv fn draw_top(s: App, mut v: ui.View<Msg>) {
 priv fn scrubber(s: App, mut v: ui.View<Msg>, width: f32, at: f32) {
     let track = v.style(ui.Style { bg: .Some(tint(s, 0.14)), radius: 1.5 })
     let fill = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 1.5 })
-    let knob = v.style(ui.Style { bg: .Some(rgb(s.theme.primary)), radius: 5.0 })
     let x = std.f32.floor(width * at)
     v.stack("scrub", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 16.0 } }) { mut v =>
         v.col("t", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track }) }
         v.col("f", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: std.num.max<f32>(x, 1.0) }, h: .Fixed { pt: 3.0 }, style: fill }) }
-        v.col("k", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.min<f32>(std.num.max<f32>(x - 5.0, 0.0), width - 10.0) } }) { mut v =>
-            v.rect("r", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: knob })
+        // Held, it is large enough to be seen around a finger.
+        let size = if s.scrub is .None { 10.0f32 } else { 22.0 }
+        // Painted, as it is higher than the line then.
+        v.col("k", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min<f32>(std.num.max<f32>(x - size * 0.5, 0.0), width - size), 8.0 - size * 0.5, size, size), fill: rgb(s.theme.primary), radius: size * 0.5 })
         }
     }
     v.describe_label("Position")
-    v.on_drag({ e => .Some(Msg.ScrubTo { at: e.ratio_x(), done: e.kind is .End || e.kind is .Cancel }) })
 }
+
+/// The line and the times under it are dragged as one: the line alone is too thin for a finger.
+priv fn scrubs(mut v: ui.View<Msg>) { v.on_drag({ e => .Some(Msg.ScrubTo { at: e.ratio_x(), done: e.kind is .End || e.kind is .Cancel }) }) }
 
 /// Width of the row of playing buttons.
 const TRANSPORT_W: f32 = 160.0
@@ -205,6 +209,7 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
                     v.text("left", "−${redwell.session.clock(b.left_ms(pos))}", right)
                 }
             }
+            scrubs(mut v)
         }
         return
     }
@@ -219,6 +224,7 @@ priv fn draw_player(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink
                 v.text("left", "−${redwell.session.clock(b.left_ms(pos))}", right)
             }
         }
+        scrubs(mut v)
         v.col("side", ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 2.0 }) { mut v =>
             let ink = v.style(ui.Style { color: .Some(rgb(s.theme.foreground)), font: ui.Font.sized(T_TEXT, FACE_UI_MEDIUM) })
             v.text("ch", fit_text(mut v, chapter, ui.Font.sized(T_TEXT, FACE_UI_MEDIUM), side), ink)
@@ -624,6 +630,7 @@ fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.Aud
                 if s.playback { draw_playback(s, mut v) }
             }
             draw_picked(s, mut v)
+            draw_warm(s, mut v)
             if s.tuning { draw_settings(s, mut v) }
             if s.help { draw_help(s, mut v) }
             if panel {

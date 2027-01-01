@@ -60,7 +60,11 @@ pub struct Session {
     /// Where the voice was at the last tick.
     last_ms: u64 = 0u64
     device_open: bool
+    /// Whether its sound was played before, and is not at its start.
+    priv again: bool = false
     priv resume_ms: u64
+    /// The word that is lit, by its place in the map.
+    priv lit: Option<u64> = .None
     priv ticks: u64
     priv map_path: str
     priv map_stamp: i64
@@ -110,6 +114,33 @@ pub fn Session.ready(s: Session) -> bool { s.stage == Stage.Map || s.stage == St
 
 /// Reads on until it can be shown, and waits for what is not here yet.
 pub fn Session.finish(mut s: Session) needs { std.sys.Fs, std.sys.Env } { while !s.ready() { let _ = s.read_next(false) } }
+
+/// Goes by where the book was left, which may be elsewhere by now.
+pub fn Session.renew(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    let p = redwell.library.load_progress(s.item.key)
+    s.place = Place { sec: p.sec, blk: p.blk, off: p.off }
+    s.resume_ms = p.audio_ms
+    s.saved = p
+    s.fresh = false
+    if s.ready() { s.find_place() }
+}
+
+/// A closed book as if it had just been read, to be opened again.
+pub fn Session.rest(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    s.again = s.again || s.device_open
+    s.device_open = false
+    s.playing = false
+    s.follow = true
+    s.note = ""
+    s.hold = ""
+    s.back.clear()
+    s.muted = false
+    s.sleep = Sleep.Off
+    s.sleep_pick = 0u64
+    s.last_ms = 0u64
+    s.lit = .None
+    s.renew()
+}
 
 /// Whether the book was left at the same place since this was begun.
 pub fn Session.current(s: Session) -> bool needs { std.sys.Fs, std.sys.Env } { redwell.library.load_progress(s.item.key) == s.saved }
@@ -308,13 +339,34 @@ pub fn Session.chapter(s: Session, ms: u64) -> u64 {
 
 /// The word being spoken at the current position, if that part is synced.
 pub fn Session.spoken(s: Session) -> Option<Spoken> needs { redwell.audio.AudioSink } {
-    s.spoken_at(s.position_ms())
+    let ms = s.position_ms()
+    if s.playing && s.lit is .Some(i) { return s.word(i, ms.to_i64()) }
+    s.spoken_at(ms)
+}
+
+/// Lights the word that is being said. A short word may begin and end between two looks; each is lit
+/// for one look at least, and the light catches up over the next ones.
+pub fn Session.light(mut s: Session) needs { redwell.audio.AudioSink } {
+    if !s.playing || s.map.len() == 0u64 { s.lit = .None; return }
+    let now = s.map.word_at(s.position_ms().to_i64())
+    if s.lit is .Some(was) && now is .Some(i) {
+        if i > was && i - was <= 5u64 { s.lit = .Some(was + 1u64); return }
+        // The clock of the sound may step back a little.
+        if i < was && was - i <= 2u64 { return }
+    }
+    s.lit = now
 }
 
 priv fn Session.spoken_at(s: Session, at_ms: u64) -> Option<Spoken> {
     if s.map.len() == 0u64 || !s.has_text() || !s.has_audio() { return .None }
     let ms = at_ms.to_i64()
     let .Some(i) = s.map.word_at(ms) else { return .None }
+    s.word(i, ms)
+}
+
+/// Word `i` of the map, if it is the one of `ms`.
+priv fn Session.word(s: Session, i: u64, ms: i64) -> Option<Spoken> {
+    if i >= s.map.len() || !s.has_text() { return .None }
     // Past the synced part, or in a long stretch with no matching text: show nothing.
     if ms > s.map.t1[i] + 4000i64 { return .None }
     let sec = s.map.sec[i]
@@ -334,7 +386,7 @@ priv fn ensure_device(mut s: Session) -> bool needs { redwell.audio.AudioSink } 
             s.device_open = true
             try { s.audio[0].set_speed(s.speed)? } catch { _ => {} }
             s.speed_heard = s.speed
-            if s.resume_ms > 0u64 {
+            if s.resume_ms > 0u64 || s.again {
                 try { s.audio[0].seek_ms(s.resume_ms)? } catch { _ => { s.error = "Could not resume where you left off." } }
             }
             true

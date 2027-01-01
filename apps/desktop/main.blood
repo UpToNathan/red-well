@@ -96,8 +96,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         r.font(FACE_BOOK_BOLD_ITALIC, slanted(family, "bold:italic"), 3u8)
         s.loaded_font = s.settings.font.clone()
         s.reader.refit()
-        s.coming_reader.refit()
-        s.coming_laid = false
+        for n in 0u64..s.coming.len() { s.coming[n].reader.refit(); s.coming[n].laid = false }
     }
     if s.loaded_ui != s.settings.interface_font {
         let family = interface_family(s.settings.interface_font)
@@ -122,6 +121,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
             if !going(s) && !s.case.broken && s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
             changed = tend_shelves(mut win, mut s) || changed
             lay_coming(win, mut s)
+            if !s.prepared { let _ = look_ahead(mut s) }
+            changed = warm_up(win, mut s) || changed
             // Weaving takes longer than a frame, so it is done while nothing moves.
             if s.book.len() == 0u64 && !s.waiting && !s.case.busy && !stirring(s) { changed = weave(mut win, mut s) || look_ahead(mut s) || changed }
         } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
@@ -150,7 +151,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         // The one at the lower edge of the shelf goes on turning its pages.
         if (reading || s.low && !going(s)) && s.book[0].has_text() && s.turning.len() == 0u64 {
             changed = flow(win, mut s) || changed
-            s.laying = lay_ahead(win, mut s)
+            s.laying = restless(s) || lay_ahead(win, mut s)
             changed = haunt(mut s) || changed
             changed = weave(mut win, mut s) || changed
             changed = tend_ribbon(mut s) || changed
@@ -211,9 +212,6 @@ priv fn tall(win: ui.Window, pt: f32, face: u8) -> Tall needs { ui.WindowHost } 
     }
 }
 
-/// How long a frame may lay out pages for that are not seen yet, in nanoseconds.
-priv const LAY_NS: u64 = 3_000_000u64
-
 /// Lays out some of what is likely to be turned to. True while there is more.
 priv fn lay_ahead(win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.WindowHost } {
     let pt = s.font_pt
@@ -225,23 +223,15 @@ priv fn lay_ahead(win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.
     more
 }
 
-/// The same for the pages that the book on its way to the reader opens at.
-priv fn lay_coming(win: ui.Window, mut s: App) needs { std.sys.Clock, ui.WindowHost } {
-    if s.coming.len() == 0u64 || s.coming_laid || !s.coming[0].ready() { return }
-    let pt = s.font_pt
-    let spec = page_spec(s, geometry_for(s, s.coming[0].has_audio()), win.measure_text(" ", pt, FACE_BOOK, ""))
-    let begun = std.sys.Clock.now()
-    let widths = Map.new<str, f32>()
-    while !s.coming_laid && std.sys.Clock.now() < begun + LAY_NS {
-        s.coming_laid = s.coming_reader.laid_out(s.coming[0], spec) || !s.coming_reader.look_ahead(s.coming[0], spec, { t, h => word_width(win, pt, mut widths, t, h) })
-    }
+fn measure_faces(win: ui.Window, mut s: App) needs { ui.WindowHost } {
+    s.tall.clear()
+    for face in [FACE_BOOK, FACE_BOOK_BOLD, FACE_BOOK_ITALIC, FACE_BOOK_BOLD_ITALIC] { s.tall.push(tall(win, s.font_pt, face)) }
 }
 
 /// Lays out the current section if needed and starts a turn when the page should change.
 priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
     let pt = s.font_pt
-    s.tall.clear()
-    for face in [FACE_BOOK, FACE_BOOK_BOLD, FACE_BOOK_ITALIC, FACE_BOOK_BOLD_ITALIC] { s.tall.push(tall(win, pt, face)) }
+    measure_faces(win, mut s)
     let g = geometry(s)
     let spec = page_spec(s, g, win.measure_text(" ", pt, FACE_BOOK, ""))
     let widths = Map.new<str, f32>()
@@ -361,7 +351,13 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
 
 priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.os.Libc, redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
-    if more { feel(mut r, mut s); settle(mut r, mut s); note_open(mut s) }
+    if more {
+        feel(mut r, mut s); settle(mut r, mut s); note_open(mut s)
+        if !s.prepared {
+            prepare(mut s)
+            if s.prepared { if s.reopen is .Some(i) { open_book(mut s, i) } }
+        }
+    }
     more
 }
 
@@ -369,7 +365,7 @@ priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs {
 /// again: a page in a browser is easily loaded anew.
 priv fn note_open(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     let now = if reading(s) { s.open_ix + 1u64 } else { 0u64 }
-    if now == s.noted { return }
+    if now == s.noted || !s.prepared { return }
     s.noted = now
     let .Some(path) = std.sys.Env.var("REDWELL_REOPEN") else { return }
     if now == 0u64 { std.sys.Fs.remove(path) ?? () }
@@ -539,7 +535,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
     let s = App {
         desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false, low: false }, silk: Silk.none(), order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-        ahead: Vec.new<Ahead>(), coming: Vec.new<redwell.session.Session>(), coming_reader: redwell.session.Reader.new(), reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        ahead: Vec.new<Ahead>(), coming: Vec.new<Waiting>(), warm: Vec.new<redwell.session.Spread>(), reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_on: false, drag_used: false, drag_undone: false, drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
@@ -554,7 +550,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
     defer r.close()
     r.set_quit_policy(.Explicit)
     fonts(mut r, s)
-    if begin.open is .Some(i) { open_book(mut s, i) }
+    if redwell.system.page() { s.prepared = false; s.reopen = begin.open }
+    else if begin.open is .Some(i) { open_book(mut s, i) }
     let more = pass(mut r, mut s) && pass(mut r, mut s)
     if more && r.window(ui.app.MAIN) is .None {
         std.sys.Stdio.eprintln("redwell: could not open a window (no display, or no Vulkan driver). redwell --tui works in a terminal.")

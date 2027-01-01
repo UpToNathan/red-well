@@ -207,8 +207,8 @@ priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.P
 
 /// The words of a page that is not seen yet, without any ink: a browser draws new words slowly, and so
 /// gets to know them a little before.
-priv fn ghost_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32) {
-    let blocks = s.book[0].text[0].sections[sec].blocks
+priv fn ghost_page(s: App, mut v: ui.View<Msg>, book: redwell.session.Session, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32) {
+    let blocks = book.text[0].sections[sec].blocks
     for w in page.words {
         if w.picture { continue }
         let t = tall_of(s, w.look)
@@ -244,10 +244,23 @@ fn draw_ghosts(s: App, mut v: ui.View<Msg>, g: Geometry) {
         .Before => s.reader.beside(s.book[0], 0i64 - 1i64)
     }
     let .Some(l) = leaf else { return }
+    draw_ghost_leaf(s, mut v, s.book[0], g, l)
+}
+priv fn draw_ghost_leaf(s: App, mut v: ui.View<Msg>, book: redwell.session.Session, g: Geometry, l: redwell.session.Spread) {
     for i in 0u64..l.pages.len() {
         v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: g.page_w * i.to_f32() } }) { mut v =>
-            v.stack("p", ui.Box { w: .Fixed { pt: g.page_w }, h: .Fixed { pt: g.page_h } }) { mut v => ghost_page(s, mut v, l.sec, l.pages[i], g, 0.0) }
+            v.stack("p", ui.Box { w: .Fixed { pt: g.page_w }, h: .Fixed { pt: g.page_h } }) { mut v => ghost_page(s, mut v, book, l.sec, l.pages[i], g, 0.0) }
         }
+    }
+}
+
+/// Those of a book that is not open yet, where its pages will be.
+fn draw_warm(s: App, mut v: ui.View<Msg>) {
+    if s.warm.len() == 0u64 || s.warm_ix >= s.coming.len() { return }
+    let g = geometry_for(s, s.coming[s.warm_ix].book.has_audio())
+    let w = g.page_w * g.step.to_f32()
+    v.row("warm", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (s.w - w) * 0.5, top: g.top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.stack("ghosts", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: g.page_h } }) { mut v => draw_ghost_leaf(s, mut v, s.coming[s.warm_ix].book, g, s.warm[0]) }
     }
 }
 

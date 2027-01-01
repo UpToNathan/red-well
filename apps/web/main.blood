@@ -8,7 +8,7 @@ priv layer ReadNow(asked: std.sync.Channel<redwell.desktop.Wish>): redwell.deskt
 }
 
 pub fn main() -> u8 {
-    let env = try { std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/config"), ("XDG_STATE_HOME", "/home/state"), ("XDG_CACHE_HOME", "/home/cache"), ("REDWELL_REOPEN", "/home/state/redwell/open.txt")])? } catch { _ => return 1u8 }
+    let env = try { std.sys.EnvMap.from([("HOME", "/home"), ("XDG_CONFIG_HOME", "/home/config"), ("XDG_STATE_HOME", "/home/state"), ("XDG_CACHE_HOME", "/home/cache"), ("REDWELL_REOPEN", "/home/state/redwell/open.txt"), ("REDWELL_READY", "/home/ready")])? } catch { _ => return 1u8 }
     let asked = std.sync.Channel.new<redwell.desktop.Wish>(8u64)
     let code = 0u8
     provide { Page } { provide { PageFs, PageClock, PageStdio, PageProcess, std.sys.Env.Fixed(move env), std.sys.Unix.Live, std.sys.Net.Live } {

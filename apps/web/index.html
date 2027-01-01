@@ -8,12 +8,20 @@
 <link rel="icon" href="red-well.svg" type="image/svg+xml">
 <style>
 html, body { margin: 0; height: 100%; overflow: hidden; background: Canvas; overscroll-behavior: none }
-canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; opacity: 0 }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; opacity: 0; transition: opacity .25s }
 .on canvas { opacity: 1 }
+div { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1.1rem; font: 1.05rem/1.5 system-ui, sans-serif; transition: opacity .2s }
+div img { width: 4.5rem }
+progress { appearance: none; width: 13rem; height: 3px; border: 0; background: color-mix(in srgb, CanvasText 15%, Canvas) }
+progress::-webkit-progress-bar { background: color-mix(in srgb, CanvasText 15%, Canvas) }
+progress::-webkit-progress-value { background: #b3262e; transition: width .2s }
+progress::-moz-progress-bar { background: #b3262e }
+.on div, .told div { opacity: 0; pointer-events: none }
 p { position: fixed; inset: auto 0 45%; margin: 0; padding: 0 2rem; text-align: center; font: 1rem/1.5 system-ui, sans-serif }
 p:not([hidden]) ~ canvas { opacity: .15 }
 </style>
 <p hidden role="status"></p>
+<div><img src="red-well.svg" alt=""><progress max="1" value="0" aria-label="Getting the books ready"></progress></div>
 <canvas></canvas>
 <script type="module" src="js/page.js"></script>
 </html>

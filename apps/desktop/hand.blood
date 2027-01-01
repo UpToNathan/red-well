@@ -728,10 +728,15 @@ priv fn large_of(s: App, item: u64) -> u32 {
     for i in 0u64..s.case.large.len() { if s.case.large[i].book == item + 1u64 && !s.case.large[i].none { return i.to_u32() + 1u32 } }
     0u32
 }
+/// Whether nothing is left to be read of it.
+fn has_large(s: App, item: u64) -> bool {
+    for l in s.case.large { if l.book == item + 1u64 { return true } }
+    false
+}
 priv fn reading_large(s: App, item: u64) -> bool { s.case.reading == item + 1u64 }
 
 /// Has the large cover of a book read, once: when it rests before the reader or is taken in hand.
-priv fn want_large(mut s: App, item: u64) needs { Reader, std.sys.Env } {
+fn want_large(mut s: App, item: u64) needs { Reader, std.sys.Env } {
     if s.case.reading != 0u64 { return }
     for i in 0u64..s.case.large.len() { if s.case.large[i].book == item + 1u64 { s.case.large[i].used = s.case.now; return } }
     s.case.reading = item + 1u64
@@ -744,7 +749,7 @@ priv fn take_large(mut s: App) -> bool needs { Reader, redwell.scene.Easel, std.
     let item = s.case.reading
     s.case.reading = 0u64
     if item == 0u64 || item > s.items.len() || s.items[item - 1u64].key != r.key { return true }
-    while s.case.large.len() < redwell.scene.LARGES { s.case.large.push(Large { book: 0u64, used: 0u64, none: false }) }
+    while s.case.large.len() < redwell.scene.larges() { s.case.large.push(Large { book: 0u64, used: 0u64, none: false }) }
     let best = 0u64
     let used = 0xffffffffffffffffu64
     for i in 0u64..s.case.large.len() {

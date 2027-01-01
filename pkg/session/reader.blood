@@ -121,6 +121,16 @@ pub fn Reader.beside(r: Reader, s: Session, dir: i64) -> Option<Spread> {
     .None
 }
 
+/// The pages that a book opens at, if they are laid out.
+pub fn Reader.opening(r: Reader, s: Session, spec: redwell.layout.Spec, step: u64) -> Option<Spread> {
+    for l in r.ahead {
+        if l.sec != s.place.sec.to_u64() || l.spec != spec { continue }
+        let p = redwell.layout.page_of(l.pages, s.place.blk, s.place.off)
+        return .Some(copied(l.sec, l.pages, p - p % step, step))
+    }
+    .None
+}
+
 priv fn copied(sec: u64, all: Vec<redwell.layout.Page>, from: u64, n: u64) -> Spread {
     let pages = Vec.new<redwell.layout.Page>()
     for i in from..std.num.min(from + n, all.len()) { pages.push(redwell.layout.Page { words: all[i].words.clone() }) }

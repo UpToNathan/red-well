@@ -3,7 +3,7 @@
 import { CTL, EV, MOD, EVENTS, EVENT, TOUCHES, TOUCH, wake } from './shared.js'
 
 const canvas = document.querySelector('canvas'), note = document.querySelector('p')
-const stop = text => { note.textContent = text; note.hidden = false }
+const stop = text => { note.textContent = text; note.hidden = false; document.body.classList.add('told') }
 
 const ctl = new Int32Array(new SharedArrayBuffer(CTL.SIZE * 4))
 const events = new SharedArrayBuffer(EVENTS * EVENT * 4), evI = new Int32Array(events)
@@ -12,7 +12,7 @@ const touches = new SharedArrayBuffer(TOUCHES * TOUCH * 4), tI = new Int32Array(
 const tell = (kind, mods = 0, a = 0, b = 0) => {
   const i = ctl[CTL.evEnd], next = (i + 1) % (EVENTS * 1024)
   if ((i - Atomics.load(ctl, CTL.evAt) + EVENTS * 1024) % (EVENTS * 1024) >= EVENTS - 1) return
-  evI.set([kind, mods, a, b, Math.round(performance.now())], (i % EVENTS) * EVENT)
+  evI.set([kind, mods, a, b, Math.floor(performance.now())], (i % EVENTS) * EVENT)
   Atomics.store(ctl, CTL.evEnd, next); wake(ctl)
 }
 
@@ -63,9 +63,9 @@ const [module, library] = await Promise.all([
 const draw = new Worker('js/draw.js', { type: 'module' }), app = new Worker('js/app.js', { type: 'module' }), pipe = new MessageChannel()
 const surface = canvas.transferControlToOffscreen()
 draw.postMessage({ ctl, canvas: surface, app: pipe.port1, library: { fonts: library.fonts }, fontBytes: library.fontBytes }, [surface, pipe.port1])
-app.postMessage({ ctl, events, touches, draw: pipe.port2, library, kept, module, fontBytes: library.fontBytes }, [pipe.port2, ...library.files.flatMap(f => f.picture ?? [])])
+app.postMessage({ zero: performance.timeOrigin, ctl, events, touches, draw: pipe.port2, library, kept, module, fontBytes: library.fontBytes }, [pipe.port2, ...library.files.flatMap(f => f.picture ?? [])])
 for (const w of [draw, app]) w.onerror = e => { console.error(e.message, e.filename, e.lineno); stop('Red Well stopped. Reload the page to go on where you were.') }
-draw.onmessage = ({ data }) => { if (data.type === 'never') stop('This browser cannot draw Red Well: it needs WebGPU. A recent Chrome, Edge, Safari or Firefox has it.'); else if (data.type === 'seen') { document.body.classList.add('on'); setTimeout(ahead, 1500) } }
+draw.onmessage = ({ data }) => { if (data.type === 'never') stop('This browser cannot draw Red Well: it needs WebGPU. A recent Chrome, Edge, Safari or Firefox has it.'); else if (data.type === 'rested') show() }
 
 // For checks: a PNG of the window, as a data address.
 globalThis.redwell = { picture: () => new Promise(ok => { draw.addEventListener('message', function got({ data }) { if (data.type !== 'picture') return; draw.removeEventListener('message', got); const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(data.png) }); draw.postMessage({}) }) }
@@ -78,21 +78,31 @@ globalThis.redwell.kept = () => new Promise(ok => {
   r.onsuccess = () => { const c = r.result; if (!c) return ok(all); let s = ''; for (const x of c.value.bytes) s += String.fromCharCode(x); all.push({ path: c.key, ms: c.value.ms, bytes: btoa(s) }); c.continue() }
 })
 
-// --- Sound. A browser lets a page make any only once it has been touched.
-let audio = null, node = null, ring = null
+// --- Sound. A browser lets a page make any only once it has been touched, and some only from within the
+// touch itself: so what plays is made then, whatever was touched, and used for every book.
+let audio = null, loaded = null, node = null, ring = null
+const RATE = 44100
 globalThis.redwell.sound = () => ring && { state: audio?.state, ...Object.fromEntries(['written', 'read', 'played', 'run', 'last', 'paused'].map((k, i) => [k, ring[i]])), quiet: ctl[CTL.quiet] }
-const sound = async ({ sab, frames, channels, rate }) => {
-  silence(); ring = new Int32Array(sab, 0, 16)
-  const a = audio = new AudioContext({ sampleRate: rate, latencyHint: 'playback' })
-  await a.audioWorklet.addModule('js/sound.js')
-  if (audio !== a) return
-  node = new AudioWorkletNode(a, 'redwell', { numberOfInputs: 0, outputChannelCount: [Math.min(2, channels)], processorOptions: { sab, frames, channels } })
-  node.connect(a.destination)
-  a.resume()
+const allow = () => {
+  if (!audio) {
+    // Else a phone that is set to ring silently plays nothing.
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback' } catch { /* as it was */ }
+    audio = new AudioContext({ sampleRate: RATE, latencyHint: 'playback' })
+    loaded = audio.audioWorklet.addModule('js/sound.js')
+    audio.resume().then(() => setTimeout(() => { if (!ring) audio.suspend() }, 200)).catch(() => {})
+  } else if (ring && audio.state !== 'running') audio.resume().catch(() => {})
 }
-const silence = () => { node?.port.postMessage(0); node?.disconnect(); node = null; audio?.close(); audio = null }
+const sound = async ({ sab, frames, channels, rate }) => {
+  node?.port.postMessage(0); node?.disconnect(); node = null
+  const mine = ring = new Int32Array(sab, 0, 16)
+  allow(); await loaded
+  if (ring !== mine) return
+  node = new AudioWorkletNode(audio, 'redwell', { numberOfInputs: 0, outputChannelCount: [Math.min(2, channels)], processorOptions: { sab, frames, channels, step: rate / audio.sampleRate } })
+  node.connect(audio.destination)
+  audio.resume().catch(() => {})
+}
+const silence = () => { node?.port.postMessage(0); node?.disconnect(); node = ring = null; audio?.suspend() }
 setInterval(() => { if (audio) Atomics.store(ctl, CTL.quiet, audio.outputLatency ? Math.round((audio.outputLatency + (audio.baseLatency || 0)) * 1000) : 100) }, 500)
-const allow = () => { if (audio?.state === 'suspended') audio.resume() }
 
 // --- Books and the indexes of audiobooks: at once when one is opened, else quietly, one by one.
 const places = new Map([...library.fonts, ...library.files].filter(f => f.room).map(f => [f.path, f])), coming = new Map()
@@ -104,9 +114,11 @@ const bring = path => {
       try {
         const r = await fetch(f.index ?? f.url)
         if (!r.ok) throw r.status
-        const b = new Uint8Array(await (f.index ? new Response(r.body.pipeThrough(new DecompressionStream('gzip'))) : r).arrayBuffer())
-        if (b.length !== to.length) throw b.length
-        to.set(b); Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); wake(ctl)
+        const from = (f.index ? r.body.pipeThrough(new DecompressionStream('gzip')) : r.body).getReader()
+        let n = 0
+        for (;;) { const { done, value: b } = await from.read(); if (done) break; if (n + b.length > to.length) throw n; to.set(b, n); n += b.length; here += b.length; tellLoad() }
+        if (n !== to.length) { here -= n; throw n }
+        Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); wake(ctl)
         return
       } catch { await new Promise(ok => setTimeout(ok, 300 << t)) }
     }
@@ -115,10 +127,14 @@ const bring = path => {
   coming.set(path, p)
   return p
 }
-const ahead = async () => {
-  if (navigator.connection?.saveData) return
-  for (const f of [...places.values()].sort((a, b) => a.room.byteLength - b.room.byteLength)) if (f.front || f.size < 3e6) await bring(f.path)
-}
+// Everything but the sound itself is here, and made ready, before the shelf is shown: nothing that is
+// read or drawn for the first time holds up what moves after that.
+const all = [...places.values()].reduce((n, f) => n + f.room.byteLength - 8, 0), bar = document.querySelector('progress')
+let here = 0, made = 0
+const tellLoad = () => { bar.value = Math.max(bar.value, 0.6 * here / (all || 1) + 0.4 * made) }
+const ahead = async () => { const left = [...places.values()].sort((a, b) => a.room.byteLength - b.room.byteLength); await Promise.all(Array.from({ length: 6 }, async () => { while (left.length) await bring(left.shift().path) })) }
+ahead()
+const show = () => document.body.classList.add('on')
 
 // --- Parts of audiobooks, which the app goes on without until they are here.
 const fetchPart = async ({ url, size, sab }) => {
@@ -144,6 +160,7 @@ app.onmessage = ({ data: d }) => {
     case 'copy': navigator.clipboard?.writeText(d.text); break
     case 'keep': waiting.set(d.path, d.v); if (!saving) saving = setTimeout(save, 300); break
     case 'want': d.path ? bring(d.path) : fetchPart(d); break
+    case 'ready': if (d.text === 'ready') draw.postMessage('ready'); else { const [n, of] = d.text.split(' '); made = n / of; tellLoad() } break
     case 'sound': sound(d); break
     case 'silence': silence(); break
     case 'ended': save(); stop('Red Well is closed. Reload the page to open it again.'); break

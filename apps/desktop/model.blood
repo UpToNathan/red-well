@@ -162,12 +162,15 @@ struct App {
     /// Whether sections are being laid out that are not seen yet.
     laying: bool = false
     ahead: Vec<Ahead>
-    /// Zero or one: the book on its way to the reader, as far as it is read.
-    coming: Vec<redwell.session.Session>
+    /// Books that are ready to be opened, the one wanted last at the end, and whether there is more to read.
+    coming: Vec<Waiting>
     coming_goes_on: bool = false
-    /// Its pages, and whether those it opens at are laid out.
-    coming_reader: redwell.session.Reader
-    coming_laid: bool = false
+    /// Whether what a page shows from the start is ready; what was last told about that, and the book to open then.
+    prepared: bool = true
+    told: str = ""
+    warm: Vec<redwell.session.Spread>
+    warm_ix: u64 = 0u64
+    reopen: Option<u64> = Option.None
     sink: f32 = 0.0
     ribbon: Option<Ribbon> = Option.None
     silk: Silk
@@ -315,50 +318,8 @@ priv fn choose(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, 
     if s.case.broken || !s.covers[i].measured || mine && (s.low || going(s)) { open_book(mut s, i); return }
     if s.low && !going(s) { put_away(mut s, false) }
     take_up(mut s, i)
-    if s.items[i].away { s.coming.clear() } else { expect(mut s, i) }
+    expect(mut s, i)
 }
-
-/// How long a frame may read a book for, in nanoseconds.
-priv const READ_NS: u64 = 4_000_000u64
-
-/// The book that is likely to be opened next is read already: the one on its way to the reader, or
-/// else the one that is looked at.
-priv fn likely(s: App) -> Option<u64> {
-    if in_hand(s) is .Some(l) { return .Some(s.case.loose[l].item) }
-    if peeked(s) is .Some(l) { return .Some(s.case.loose[l].item) }
-    .None
-}
-
-/// Begins to read book `i`, unless it is being read.
-priv fn expect(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env } {
-    if s.coming.len() > 0u64 && s.coming[0].item.key == s.items[i].key { return }
-    s.coming.clear()
-    s.coming.push(redwell.session.Session.begin(s.items[i]))
-    s.coming_reader = redwell.session.Reader.new()
-    s.coming_laid = false
-}
-
-/// Whether a book is being read a piece at a time.
-fn reads(s: App) -> bool { s.coming_goes_on || s.laying || !(in_hand(s) is .None) && s.coming.len() > 0u64 }
-
-/// Goes on reading the book that is likely to be opened, or the rest of the one that lies open.
-priv fn read_on(mut s: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let begun = std.sys.Clock.now()
-    if !reading(s) {
-        match likely(s) {
-            .Some(i) => { if s.items[i].away { s.coming.clear() } else { expect(mut s, i) } }
-            .None => { s.coming.clear() }
-        }
-    }
-    let now = redwell.session.Reads.More
-    while now == redwell.session.Reads.More && std.sys.Clock.now() < begun + READ_NS {
-        now = if s.coming.len() > 0u64 { s.coming[0].more() } else if s.book.len() > 0u64 { s.book[0].more() } else { redwell.session.Reads.Done }
-    }
-    s.coming_goes_on = now == redwell.session.Reads.More
-}
-
-/// Whether the book that was picked up can be opened now.
-priv fn can_open(s: App) -> bool { s.coming.len() == 0u64 || s.coming[0].ready() && s.coming_laid }
 
 /// Puts away everything that belongs to an open page, so the shelf can be shown.
 priv fn clear_page(mut s: App) {
@@ -376,10 +337,8 @@ priv fn clear_page(mut s: App) {
 }
 
 fn close_book(mut s: App) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
-    if s.book.len() > 0u64 {
-        s.book[0].close()
-        s.book.clear()
-    }
+    if s.book.len() > 0u64 { s.book[0].close() }
+    keep_open_book(mut s)
     s.shelved = false
     clear_page(mut s)
 }
@@ -413,14 +372,12 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
     if !s.far.here(s.items[i]) { return }
     let here = !(in_hand(s) is .None)
     close_book(mut s)
-    let b = match try { s.coming.pop()? } {
-        .Ok(c) => if c.item.key == s.items[i].key && c.current() { c } else { redwell.session.Session.begin(s.items[i]) }
-        .Err(_) => redwell.session.Session.begin(s.items[i])
-    }
+    let w = take_ready(mut s, i)
+    let b = w.book
     b.finish()
     s.coming_goes_on = true
     b.trial = s.trial
-    s.reader = std.mem.replace(mut s.coming_reader, redwell.session.Reader.new())
+    s.reader = w.reader
     s.marked = b.has_text() && !b.fresh
     // One that was picked up is before the reader already.
     if here { s.front.push(Front { stage: if b.has_text() { .Open } else { .Settle }, u: 0.0, from: shelf_rect(s, i), wait: false }) }
@@ -649,6 +606,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.os.Libc, red
             if s.book.len() > 0u64 {
                 s.book[0].play_as(s.settings.speed, s.settings.volume)
                 s.book[0].tick()
+                s.book[0].light()
                 if s.turning.len() == 0u64 || !s.turning[0].dragging { s.reader.rejoin(mut s.book[0]) }
                 if s.book[0].playing && s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
             }

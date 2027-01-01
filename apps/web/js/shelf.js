@@ -2,7 +2,7 @@
 // the most urgent first, in slices short enough that the window stays smooth.
 import { CTL, wake } from './shared.js'
 
-const LAYERS = 64, LARGE = 1000, LARGES = 3, COVER = [320, 480], STAMP = [272, 968], GROUND = 140
+const LAYERS = 64, LARGE = 1000, LARGES = 16, COVER = [320, 480], STAMP = [272, 968], GROUND = 140
 const SCENE = 352, PART = 356, SLICE = 3, NOW = 9
 
 const mipsOf = (w, h) => { let n = 1; while ((w > 1 || h > 1) && n < 6) { w = Math.max(1, w >> 1); h = Math.max(1, h >> 1); n++ } return n }

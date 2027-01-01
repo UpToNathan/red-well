@@ -1,0 +1,192 @@
+/// Books that are read before they are opened: a piece at a time while nothing moves. They stay ready
+/// after they are closed. In a browser's page there is no second thread for anything that takes longer
+/// than a frame, so the whole library is made ready there before it is shown.
+namespace redwell.desktop
+
+/// A book that is ready to be opened, or getting there.
+struct Waiting {
+    book: redwell.session.Session
+    /// Its pages, and whether those it opens at are laid out.
+    reader: redwell.session.Reader
+    laid: bool
+    /// Whether all of it is read, and whether all pages near its place are laid out.
+    read: bool = false
+    done: bool = false
+    /// Whether it was open before, and whether the words it opens at were drawn once.
+    used: bool = false
+    warm: bool = false
+}
+
+/// How many books stay ready.
+priv fn most_ready() -> u64 { if redwell.system.page() { 16u64 } else { 3u64 } }
+/// How long a page may take to make its library ready, in nanoseconds.
+priv const PATIENCE: u64 = 20_000_000_000u64
+/// How long a frame may read a book for, and lay out pages that are not seen yet, in nanoseconds.
+priv const READ_NS: u64 = 4_000_000u64
+priv const LAY_NS: u64 = 3_000_000u64
+/// The same while nothing is shown yet.
+priv const HIDDEN_NS: u64 = 25_000_000u64
+
+priv fn waiting_ix(s: App, key: str) -> Option<u64> {
+    for n in 0u64..s.coming.len() { if s.coming[n].book.item.key == key { return .Some(n) } }
+    .None
+}
+
+/// Whether something moves, so that work that can wait should.
+fn restless(s: App) -> bool { s.prepared && (s.turning.len() > 0u64 || moving(s) || gliding(s) || (!reading(s) && stirring(s))) }
+
+/// The book that is likely to be opened next: the one on its way to the reader, or else the one that is
+/// looked at.
+priv fn likely(s: App) -> Option<u64> {
+    if in_hand(s) is .Some(l) { return .Some(s.case.loose[l].item) }
+    if peeked(s) is .Some(l) { return .Some(s.case.loose[l].item) }
+    .None
+}
+
+/// Begins to read book `i`, unless it is being read.
+fn expect(mut s: App, i: u64) needs { std.sys.Fs, std.sys.Env } {
+    if s.items[i].away || !(waiting_ix(s, s.items[i].key) is .None) { return }
+    keep_ready(mut s, Waiting { book: redwell.session.Session.begin(s.items[i]), reader: redwell.session.Reader.new(), laid: false })
+}
+
+/// Keeps one more; the one that was not wanted for longest makes way.
+priv fn keep_ready(mut s: App, move w: Waiting) {
+    if s.coming.len() >= most_ready() { let _ = try { let _ = s.coming.remove(0u64)?; true } catch { _ => false } }
+    s.coming.push(move w)
+}
+
+/// Whether a book is being read a piece at a time.
+fn reads(s: App) -> bool { !s.prepared || s.coming_goes_on || s.laying || !reading(s) && !(in_hand(s) is .None) && s.coming.len() > 0u64 }
+
+/// Goes on reading: the book that is likely to be opened, the rest of the one that lies open, then others.
+fn read_on(mut s: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if !reading(s) { if likely(s) is .Some(i) { expect(mut s, i) } }
+    // One that is in hand is waited for.
+    if restless(s) && (in_hand(s) is .None || can_open(s)) { return }
+    let begun = std.sys.Clock.now()
+    let most = if s.prepared { READ_NS } else { HIDDEN_NS }
+    let more = true
+    while more && std.sys.Clock.now() < begun + most { more = read_piece(mut s) }
+    s.coming_goes_on = more
+}
+
+/// True while there is more that can be read now.
+priv fn read_piece(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !reading(s) && likely(s) is .Some(i) { if waiting_ix(s, s.items[i].key) is .Some(n) { if !s.coming[n].read { return read_one_of(mut s, n) != redwell.session.Reads.Wait } } }
+    if s.book.len() > 0u64 {
+        let r = s.book[0].more()
+        if r != redwell.session.Reads.Done { return r == redwell.session.Reads.More }
+    }
+    for n in 0u64..s.coming.len() { if !s.coming[n].read { if read_one_of(mut s, n) != redwell.session.Reads.Wait { return true } } }
+    if redwell.system.page() && s.coming.len() < most_ready() {
+        for i in s.order {
+            if s.items[i].away || !(waiting_ix(s, s.items[i].key) is .None) || s.book.len() > 0u64 && s.book[0].item.key == s.items[i].key { continue }
+            expect(mut s, i)
+            return true
+        }
+    }
+    false
+}
+priv fn read_one_of(mut s: App, n: u64) -> redwell.session.Reads needs { std.sys.Fs, std.sys.Env } {
+    let r = s.coming[n].book.more()
+    if r == redwell.session.Reads.Done { s.coming[n].read = true }
+    r
+}
+
+/// Lays out the pages that those books open at, and their neighbours.
+fn lay_coming(win: ui.Window, mut s: App) needs { std.sys.Clock, ui.WindowHost } {
+    if s.coming.len() == 0u64 || restless(s) && (in_hand(s) is .None || can_open(s)) { return }
+    let pt = s.font_pt
+    let space = win.measure_text(" ", pt, FACE_BOOK, "")
+    let begun = std.sys.Clock.now()
+    let most = if s.prepared { LAY_NS } else { HIDDEN_NS }
+    let widths = Map.new<str, f32>()
+    // The one that is wanted first.
+    let first = match likely(s) { .Some(i) => waiting_ix(s, s.items[i].key) ?? 0u64, .None => 0u64 }
+    for k in 0u64..s.coming.len() {
+        let n = (first + k) % s.coming.len()
+        if !s.coming[n].book.ready() { continue }
+        let spec = page_spec(s, geometry_for(s, s.coming[n].book.has_audio()), space)
+        let r = std.mem.replace(mut s.coming[n].reader, redwell.session.Reader.new())
+        let more = true
+        while more && std.sys.Clock.now() < begun + most { more = r.look_ahead(s.coming[n].book, spec, { t, h => word_width(win, pt, mut widths, t, h) }) }
+        s.coming[n].laid = r.laid_out(s.coming[n].book, spec)
+        s.coming[n].done = !more
+        s.coming[n].reader = move r
+        if more { s.laying = true; return }
+    }
+    if !reading(s) { s.laying = false }
+}
+
+/// Whether the book that was picked up can be opened now.
+fn can_open(s: App) -> bool {
+    let .Some(l) = in_hand(s) else { return true }
+    match waiting_ix(s, s.items[s.case.loose[l].item].key) { .Some(n) => s.coming[n].book.ready() && s.coming[n].laid, .None => true }
+}
+
+/// The book itself, as far as it is ready, to be opened.
+fn take_ready(mut s: App, i: u64) -> Waiting needs { std.sys.Fs, std.sys.Env } {
+    if waiting_ix(s, s.items[i].key) is .Some(n) {
+        let w = try { s.coming.remove(n)? }
+        if move w is .Ok(it) {
+            if it.book.item.text == s.items[i].text && it.book.item.audio == s.items[i].audio {
+                if it.used { it.book.rest() } else if !it.book.current() { it.book.renew() }
+                return it
+            }
+        }
+    }
+    Waiting { book: redwell.session.Session.begin(s.items[i]), reader: redwell.session.Reader.new(), laid: false }
+}
+
+/// Puts the open book, once it is closed, back among those that are ready.
+fn keep_open_book(mut s: App) {
+    if s.book.len() == 0u64 { return }
+    if s.book[0].item.away || s.book[0].trial { s.book.clear(); return }
+    let b = try { s.book.pop()? }
+    if move b is .Ok(it) {
+        keep_ready(mut s, Waiting { book: move it, reader: std.mem.replace(mut s.reader, redwell.session.Reader.new()), laid: true, used: true })
+    }
+}
+
+/// Makes ready what would hold up a frame later, behind whatever a page shows until then. What is done
+/// is noted in the file named by REDWELL_READY, for the page to show.
+fn prepare(mut s: App) needs { redwell.audio.AudioSink, redwell.scene.Easel, Reader, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.prepared { return }
+    let path = std.sys.Env.var("REDWELL_READY")
+    if s.case.since_ns == 0u64 || s.order.len() == 0u64 && s.waiting { return }
+    let all = 0u64
+    let left = 0u64
+    for i in s.order {
+        if all >= most_ready() * 5u64 { break }
+        if s.items[i].away { continue }
+        all = all + 5u64
+        if !s.covers[i].measured { left = left + 5u64; continue }
+        match waiting_ix(s, s.items[i].key) { .Some(n) => { if !s.coming[n].read || !s.coming[n].done { left = left + 1u64 } }, .None => { left = left + 1u64 } }
+        if !has_large(s, i) { want_large(mut s, i); left = left + 1u64 }
+        if waiting_ix(s, s.items[i].key) is .Some(n) { if !s.coming[n].warm { left = left + 1u64 } } else { left = left + 1u64 }
+        if !is_ahead(s, i) { left = left + 1u64 }
+        if !s.case.broken && lift(mut s, i, 2u32) is .None && !lost_side(s, i, .Lift) { left = left + 1u64 }
+    }
+    if left == 0u64 && !s.waiting && !s.case.busy || s.now_ns > s.case.since_ns + PATIENCE { s.prepared = true }
+    let now = if s.prepared { "ready" } else { "${all - left} ${all}" }
+    if now == s.told { return }
+    s.told = now.clone()
+    if path is .Some(p) { let _ = redwell.library.write_file(p, now) }
+}
+
+/// Goes through the pages those books open at, one book a frame, so that each word on them has been drawn
+/// once before it is seen. True when there is one to draw.
+fn warm_up(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
+    let had = s.warm.len() > 0u64
+    s.warm.clear()
+    if s.prepared { return had }
+    let space = win.measure_text(" ", s.font_pt, FACE_BOOK, "")
+    for n in 0u64..s.coming.len() {
+        if s.coming[n].warm || !s.coming[n].laid || !s.coming[n].done { continue }
+        if s.tall.len() == 0u64 { measure_faces(win, mut s) }
+        let g = geometry_for(s, s.coming[n].book.has_audio())
+        s.coming[n].warm = true
+        if s.coming[n].reader.opening(s.coming[n].book, page_spec(s, g, space), g.step) is .Some(l) { s.warm.push(l); s.warm_ix = n; return true }
+    }
+    had
+}

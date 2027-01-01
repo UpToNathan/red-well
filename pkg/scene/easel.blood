@@ -5,7 +5,8 @@ namespace redwell.scene
 /// the large cover to use in its thousands, from 1.
 pub const LAYERS: u64 = 64u64
 pub const LARGE: u32 = 1000u32
-pub const LARGES: u64 = 3u64
+/// A browser's page keeps those of a small library: it has no second thread to read one on.
+pub fn larges() -> u64 { if std.os.target() is .Wasm { 16u64 } else { 3u64 } }
 
 @derive(Copy, Eq, Show)
 pub enum Ready { Starting, Yes, Never }

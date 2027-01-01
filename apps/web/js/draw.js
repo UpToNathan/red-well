@@ -5,7 +5,7 @@ import { CTL, wake } from './shared.js'
 import { Fonts, canvas } from './text.js'
 import { Shelf } from './shelf.js'
 
-const ATLAS = 4096, NONE = 0xFFFFFFFF
+const NONE = 0xFFFFFFFF
 const half = new Float32Array(1), halfI = new Int32Array(half.buffer)
 const f16 = v => {
   half[0] = v
@@ -30,6 +30,7 @@ onmessage = async ({ data: start }) => {
   if (!device) { Atomics.store(ctl, CTL.shelf, -1); wake(ctl); postMessage({ type: 'never' }); return }
   device.lost.then(i => { console.error('the graphics card was lost:', i.message); postMessage({ type: 'never' }) })
   device.onuncapturederror = e => console.error(e.error.message)
+  const ATLAS = Math.min(8192, device.limits.maxTextureDimension2D)
   const queue = device.queue, [uiCode, sceneCode] = await Promise.all(['ui.wgsl', 'scene.wgsl'].map(f => fetch(f).then(r => r.text())))
 
   const plain = gpu.getPreferredCanvasFormat(), format = `${plain}-srgb`
@@ -76,13 +77,13 @@ onmessage = async ({ data: start }) => {
     await fonts.take(f, given.get(path) ?? await fetch(new URL(`../${f.url}`, import.meta.url)).then(r => r.arrayBuffer()))
   }
   for (const [path] of fontBytes) await faceIn(path)
-  let sprites = new Map(), ax = 2, ay = 2, rowH = 0, stageFont = '', pend = [], sx = 0, sy = 0, srow = 0
+  let sprites = new Map(), ax = 4, ay = 4, rowH = 0, stageFont = '', pend = [], sx = 0, sy = 0, srow = 0
   /** New words in this frame, how many are fine, and whether some are not quite in their place yet. */
   let made = 0, rough = false, moving = false
   const MOST = 60, LATER = {}
   /** Words of pages that will be seen soon. */
   let soon = []
-  const forget = () => { sprites = new Map(); ax = ay = 2; rowH = 0; pend = []; sx = sy = srow = 0; stage.clearRect(0, 0, 2048, 512) }
+  const forget = () => { sprites = new Map(); ax = ay = 4; rowH = 0; pend = []; sx = sy = srow = 0; stage.clearRect(0, 0, 2048, 512) }
   /** Brings what was drawn for the atlas to the card. */
   const flushText = () => {
     if (!pend.length) return
@@ -109,16 +110,17 @@ onmessage = async ({ data: start }) => {
     const m = stage.measureText(text)
     const left = Math.ceil(Math.max(0, m.actualBoundingBoxLeft)) + 1, up = Math.ceil(Math.max(0, m.actualBoundingBoxAscent)) + 1
     let w = left + Math.ceil(Math.max(0, m.actualBoundingBoxRight) + 0.75) + 1, h = up + Math.ceil(Math.max(0, m.actualBoundingBoxDescent)) + 1
-    w = Math.min(2044, w + (w & 1)); h = Math.min(508, h + (h & 1))
-    if (ax + w + 2 > ATLAS) { ax = 2; ay += rowH + 2; rowH = 0 }
-    if (ay + h + 2 > ATLAS) return null
+    // Places in the atlas go to the card as halves, which far out fall on every fourth pixel only.
+    w = Math.min(2044, (w + 3) & ~3); h = Math.min(508, (h + 3) & ~3)
+    if (ax + w + 4 > ATLAS) { ax = 4; ay += rowH + 4; rowH = 0 }
+    if (ay + h + 4 > ATLAS) return null
     if (sx + w > 2048) { sx = 0; sy += srow; srow = 0 }
     if (sy + h > 512) flushText()
     stage.fillStyle = '#fff'
     stage.fillText(text, sx + left + sub / 4, sy + up)
     pend.push({ x: ax, y: ay, w, h, sx, sy })
     const s = { left, up, w, h, uv: f16x2(ax / ATLAS, ay / ATLAS), uvs: f16x2(w / ATLAS, h / ATLAS), size: f16x2(w, h) }
-    sx += w; srow = Math.max(srow, h); ax += w + 2; rowH = Math.max(rowH, h)
+    sx += w; srow = Math.max(srow, h); ax += w + 4; rowH = Math.max(rowH, h)
     sprites.set(key, s)
     return s
   }
@@ -155,13 +157,16 @@ onmessage = async ({ data: start }) => {
   let glyphBuf = new ArrayBuffer(32 * 4096), gF = new Float32Array(glyphBuf), gU = new Uint32Array(glyphBuf), glyphs = 0
   const room = () => { if ((glyphs + 1) * 32 <= glyphBuf.byteLength) return; const b = new ArrayBuffer(glyphBuf.byteLength * 2); new Uint8Array(b).set(new Uint8Array(glyphBuf)); glyphBuf = b; gF = new Float32Array(b); gU = new Uint32Array(b) }
   const dec = new TextDecoder()
+  let letters = new Uint8Array(65536)
+  /** The text of a frame, where it can be decoded: not in memory that is shared. */
+  const lettersOf = (buf, [off, len]) => { if (letters.length < len) letters = new Uint8Array(len * 2); letters.set(new Uint8Array(buf, off, len)); return letters }
 
   const corner = (r, dx, dy) => { if (!(r > 0.01 && r < 1e9) || dx >= r || dy >= r) return 0; if ((r - dx) ** 2 + (r - dy) ** 2 <= r * r) return 0; return Math.max(0, r - Math.max(dx, dy)) }
 
   /** All text of one frame, into `glyphs`. False when the atlas ran full on the way. */
   const layText = (buf, parts, clips, clipN, sc) => {
     const [off, len] = parts[3], n = len / 64, F32 = new Float32Array(buf, off, len / 4), U32 = new Uint32Array(buf, off, len / 4), B = new Uint8Array(buf, off, len), U16 = new Uint16Array(buf, off, len / 2)
-    const bytes = new Uint8Array(buf, parts[4][0], parts[4][1]), cF = clips, frameClips = clipN
+    const bytes = lettersOf(buf, parts[4]), cF = clips, frameClips = clipN
     const banded = i => (B[i * 64 + 43] & 72) === 72
     const order = byBand(n, i => B[i * 64 + 43] & 128, i => banded(i) ? U32[i * 16 + 5] & 255 : 0), runs = [[], []]
     glyphs = 0
@@ -312,42 +317,39 @@ onmessage = async ({ data: start }) => {
 
   // --- What the app sends, in its order. Frames go to the screen one at a time, the newest first.
   const shelf = new Shelf(device, sceneCode, ctl)
-  let drawing = false, newest = null, last = null, seen = false
-  // A graphics card with nothing to do runs at a fraction of its speed, and takes longer to wake than a
-  // ribbon takes to fall. So it is kept busy from the moment a hand moves until all has come to rest.
-  const SIDE = 2048, spare = []
-  let awake = 0, stirring = false, before = 0
-  const stir = () => {
-    if (performance.now() > awake || ctl[CTL.hidden]) { stirring = false; return }
-    if (!spare.length) for (let i = 0; i < 2; i++) spare.push({ texture: device.createTexture({ size: [SIDE, SIDE], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }) })
-    const enc = device.createCommandEncoder()
-    enc.copyTextureToTexture(spare[0], spare[1], [SIDE, SIDE]); queue.submit([enc.finish()])
-    setTimeout(stir, 6)
+  let newest = null, last = null, seen = false
+  // The screen's beat. Asked for only when there is something to show, it starts anew each time, out of
+  // step, and every few frames one is missed. So it goes on for as long as more may come, and starts
+  // when a hand moves.
+  let beating = false, until = 0, before = 0
+  const keep = ms => { until = Math.max(until, performance.now() + ms); if (!beating) { beating = true; next(beat) } }
+  const beat = () => {
+    show()
+    if (asked && !rough && !soon.length && !newest) { asked = early = false; postMessage({ type: 'rested' }) }
+    if ((rough || soon.length || newest || full() || performance.now() < until) && !ctl[CTL.hidden]) next(beat)
+    else beating = false
   }
-  const wakeCard = ms => { awake = Math.max(awake, performance.now() + ms); if (!stirring) { stirring = true; stir() } }
   const next = globalThis.requestAnimationFrame ?? (f => setTimeout(f, 8))
   const show = () => {
     const f = newest
-    newest = null; drawing = false
-    if (!f) return rest()
+    newest = null
+    if (!f) { if (last) rest(); return }
     // The app makes the next one while this is drawn.
     Atomics.store(ctl, CTL.taken, f.n); Atomics.notify(ctl, CTL.taken)
     const now = performance.now()
     moving = now - before < 40
-    if (moving) wakeCard(120)
     before = now
     frame(f); last = f
     Atomics.store(ctl, CTL.shown, f.n); Atomics.notify(ctl, CTL.shown)
     if (!seen) { seen = true; postMessage({ type: 'seen' }) }
     if (made < MOST / 2) learn()
-    again()
   }
-  let swept = -1e9
+  let swept = -1e9, early = true, asked = false
   const full = () => ay > ATLAS * 0.6 && performance.now() - swept > 10000
-  const again = () => { if ((rough || soon.length || full()) && !drawing) { drawing = true; next(show) } }
   /** Draws some of the words that will be needed soon. */
   const learn = () => {
-    const most = made + MOST
+    // Few at a time once all is shown: bringing them over takes a good part of a frame.
+    const most = made + (early ? MOST * 4 : MOST / 4)
     while (soon.length && made < most) { const s = sprite(...soon.shift()); if (!s) soon = []; else if (s === LATER) break }
     flushText()
   }
@@ -357,11 +359,10 @@ onmessage = async ({ data: start }) => {
     if (rough) frame(last)
     else if (soon.length) learn()
     else if (full() && performance.now() - before > 400) { swept = performance.now(); forget(); frame(last) }   // room for more, while nothing moves
-    again()
   }
   const take = async d => {
     switch (d.type) {
-      case 'frame': newest = d; if (!drawing) { drawing = true; next(show) } break
+      case 'frame': newest = d; keep(500); break
       case 'image': image(d); break
       case 'drop': { const im = images.get(d.id); images.delete(d.id); im?.t.destroy(); break }
       case 'face': await faceIn(d.path); break
@@ -374,7 +375,8 @@ onmessage = async ({ data: start }) => {
   }
   // For checks: what is in the window now, as a PNG.
   onmessage = async ({ data }) => {
-    if (data === 'hand') return wakeCard(700)
+    if (data === 'hand') return keep(1000)
+    if (data === 'ready') { asked = true; return keep(500) }
     const { w, h } = last, line = (w * 4 + 255) & ~255, t = device.createTexture({ size: [w, h], format: plain, viewFormats: [format], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), b = device.createBuffer({ size: line * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
     frame(last, t)
     const enc = device.createCommandEncoder()

@@ -126,7 +126,7 @@ priv fn gone_away(mut s: App) {
     s.front.clear()
     s.low = false
     s.sink = 0.0
-    if s.book.len() > 0u64 && !s.book[0].playing { s.book.clear(); s.shelved = false; s.ribbon = .None }
+    if s.book.len() > 0u64 && !s.book[0].playing { keep_open_book(mut s); s.shelved = false; s.ribbon = .None }
 }
 
 /// The book's own cover image at reading size, or `.None`.
@@ -163,7 +163,7 @@ fn look_ahead(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     true
 }
 
-priv fn is_ahead(s: App, i: u64) -> bool {
+fn is_ahead(s: App, i: u64) -> bool {
     for a in s.ahead { if a.key == s.items[i].key { return true } }
     false
 }

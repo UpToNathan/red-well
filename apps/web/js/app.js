@@ -8,7 +8,7 @@ const HOST = 1n
 const FD_TOUCH = 101, FD_BELL = 102
 
 onmessage = async ({ data: start }) => {
-  const { ctl, events, touches, draw, library, kept, module, fontBytes } = start
+  const { ctl, events, touches, draw, library, kept, module, fontBytes, zero } = start
   const evI = new Int32Array(events), tI = new Int32Array(touches)
   const say = (type, more, list) => postMessage({ type, ...more }, list ?? [])
 
@@ -20,11 +20,15 @@ onmessage = async ({ data: start }) => {
   // --- Files and time
   const files = new Files({
     ctl, library, kept, fonts: library.fonts,
-    keep: (path, v) => say('keep', { path, v }),
+    // How far it is with making everything ready is for the page alone.
+    keep: (path, v) => { if (!path.startsWith('/home/ready')) say('keep', { path, v }); else if (v?.bytes.length) say('ready', { text: dec.decode(v.bytes) }) },
     want: w => say('want', w),
   })
   for (const [path, b] of fontBytes) { const f = files.at.get(path); if (f) f.bytes = new Uint8Array(b) }
-  const nowNs = () => BigInt(Math.round(performance.now() * 1e6))
+  // Counted from when the page began, as its clicks and keys are. This worker began later: by its own
+  // clock they would come from the future, and all that moves would wait until then.
+  const late = performance.timeOrigin - zero
+  const nowNs = () => BigInt(Math.round((performance.now() + late) * 1e6))
 
   // --- Fonts
   // The last picture sent, and a way to tell that the next is no different.
@@ -39,6 +43,7 @@ onmessage = async ({ data: start }) => {
   for (const s of [4, 5, 6]) setFace(s, 'sans-serif', 0)
 
   // --- The window
+  const slots = [null, null, null, null]
   let ui = 1, light = 1, sent = 0, stuck = 0, images = 0n, own = [], watches = new Map(), nextWatch = 1n, opened = false, lastSize = ''
   const scale = () => ctl[CTL.dots] / 1000 * ui
   const points = () => [Math.max(1, ctl[CTL.w] / ui), Math.max(1, ctl[CTL.h] / ui)]
@@ -59,6 +64,7 @@ onmessage = async ({ data: start }) => {
       for (const w of watches.values()) if (w.armed && level(w.fd)) { w.armed = false; push(w.kind, 0, w.fd, 0) }
       let n = 0
       view()
+      const now = nowNs()
       const put = (kind, mods, a, b, t) => { const o = (out >>> 2) + n * 6; m32[o] = kind; m32[o + 1] = mods; m32[o + 2] = a; m32[o + 3] = b; m64[(out >>> 3) + n * 3 + 2] = t; n++ }
       while (n < cap && own.length) put(...own.shift())
       let i = ctl[CTL.evAt]
@@ -68,7 +74,8 @@ onmessage = async ({ data: start }) => {
         let [kind, mods, a, b] = [evI[o], evI[o + 1], evI[o + 2], evI[o + 3]]
         // The pointer and the wheel are in CSS pixels; the app counts in points, which may be larger.
         if (ui !== 1 && (kind === EV.move || kind === EV.down || kind === EV.up || kind === EV.scroll)) { a = Math.round(a / ui); b = Math.round(b / ui) }
-        put(kind, mods, a, b, BigInt(evI[o + 4]) * 1000000n)
+        const t = BigInt(evI[o + 4]) * 1000000n
+        put(kind, mods, a, b, t < now ? t : now)
         i = (i + 1) % (EVENTS * 1024)
       }
       Atomics.store(ctl, CTL.evAt, i)
@@ -133,11 +140,14 @@ onmessage = async ({ data: start }) => {
       const s = scale(), key = `${parts.flat()} ${ctl[CTL.w]} ${ctl[CTL.h]} ${s} ${light}`
       // The same picture again is not drawn again.
       if (key === was.key && parts.every(([o, n], i) => same(a[i * 2] >>> 0, was.bytes, o, n))) return 1n
-      const to = new Uint8Array(all)
+      // Each goes where the app and the one that draws both see it, so nothing is made anew for it. Four take
+      // turns: the last one shown, the next, and the one being made are never the same.
+      const turn = (sent + 1) % slots.length
+      if (!(slots[turn]?.byteLength >= all) || sent - Atomics.load(ctl, CTL.taken) > 1) slots[turn] = new SharedArrayBuffer(Math.max(65536, 2 ** Math.ceil(Math.log2(all + 1))))
+      const to = new Uint8Array(slots[turn])
       for (let i = 0; i < 8; i++) if (parts[i][1]) to.set(at(a[i * 2], parts[i][1]), parts[i][0])
       was.key = key; was.bytes = to
-      const buf = to.slice().buffer
-      draw.postMessage({ type: 'frame', n: ++sent, buf, parts, w: Math.round(ctl[CTL.w] * ctl[CTL.dots] / 1000), h: Math.round(ctl[CTL.h] * ctl[CTL.dots] / 1000), scale: s, light }, [buf])
+      draw.postMessage({ type: 'frame', n: ++sent, buf: slots[turn], parts, w: Math.round(ctl[CTL.w] * ctl[CTL.dots] / 1000), h: Math.round(ctl[CTL.h] * ctl[CTL.dots] / 1000), scale: s, light })
       // One for each time the screen asks, so that what moves does so evenly. A page that is not looked
       // at draws nothing, and is not waited for a second time.
       const t = performance.now()
