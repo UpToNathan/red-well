@@ -66,7 +66,8 @@ fn Silk.none() -> Silk { Silk { image: ui.ImageId.none(), made_for: "", w: 0.0, 
 
 /// Weaves the ribbon for pages of this size, once. True when there is a new one.
 fn weave(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
-    let g = geometry(s)
+    // The same before a book is open, so that it is ready when one is.
+    let g = geometry_for(s, s.book.len() == 0u64 || s.book[0].has_audio())
     let dots = std.num.max<f32>(s.case.dots, 1.0)
     let want = "${g.page_h} ${foot_x(g)} ${dots} ${s.theme.primary}"
     if s.silk.made_for == want { return false }

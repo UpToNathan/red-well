@@ -153,6 +153,11 @@ struct App {
     shelved: bool = false
     /// Whether it lies open at the lower edge of the shelf then, and how far it has sunk there, 0 to 1.
     low: bool = false
+    /// The open book plus one, as last noted in the file for the next start.
+    noted: u64 = 0u64
+    ahead: Vec<Ahead>
+    /// Zero or one: the book on its way to the reader, as far as it is read.
+    coming: Vec<redwell.session.Session>
     sink: f32 = 0.0
     ribbon: Option<Ribbon> = Option.None
     silk: Silk
@@ -300,6 +305,25 @@ priv fn choose(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, 
     if s.case.broken || !s.covers[i].measured || mine && (s.low || going(s)) { open_book(mut s, i); return }
     if s.low && !going(s) { put_away(mut s, false) }
     take_up(mut s, i)
+    // It is read on its way to the reader. One on a server is asked for when it gets there.
+    s.coming.clear()
+    if in_hand(s) is .Some(_) && !s.items[i].away {
+        s.coming.push(redwell.session.Session.begin(s.items[i]))
+        let _ = s.coming[0].more()
+    }
+}
+
+/// How long a frame may read a book for, in nanoseconds.
+priv const READ_NS: u64 = 4_000_000u64
+
+/// Goes on reading the book that is on its way, or the rest of the one that lies open.
+priv fn read_on(mut s: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let begun = std.sys.Clock.now()
+    if in_hand(s) is .None { s.coming.clear() }
+    let more = true
+    while more && std.sys.Clock.now() < begun + READ_NS {
+        more = if s.coming.len() > 0u64 { s.coming[0].more() } else if s.book.len() > 0u64 { s.book[0].more() } else { false }
+    }
 }
 
 /// Puts away everything that belongs to an open page, so the shelf can be shown.
@@ -355,7 +379,11 @@ fn open_book(mut s: App, i: u64) needs { redwell.audio.AudioSink, std.sys.Fs, st
     if !s.far.here(s.items[i]) { return }
     let here = !(in_hand(s) is .None)
     close_book(mut s)
-    let b = redwell.session.Session.open(s.items[i])
+    let b = match try { s.coming.pop()? } {
+        .Ok(c) => if c.item.key == s.items[i].key { c } else { redwell.session.Session.begin(s.items[i]) }
+        .Err(_) => redwell.session.Session.begin(s.items[i])
+    }
+    while !b.ready() { let _ = b.more() }
     b.trial = s.trial
     s.reader = redwell.session.Reader.new()
     s.marked = b.has_text() && !b.fresh
@@ -582,6 +610,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.os.Libc, red
             if s.mode.poll(s.now_ns) { apply_settings(mut s) }
             watch_files(mut s)
             watch_server(mut s)
+            read_on(mut s)
             if s.book.len() > 0u64 {
                 s.book[0].play_as(s.settings.speed, s.settings.volume)
                 s.book[0].tick()
@@ -593,6 +622,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.os.Libc, red
         }
         .Frame => {
             advance_turn(mut s)
+            read_on(mut s)
             if !s.case.shift.on { if s.case.shift.after is .Some(i) { s.case.shift.after = .None; if !reading(s) { choose(mut s, i) } } }
             if !reading(s) && s.far.opening.is_empty() { if arrived(s) is .Some(i) { open_book(mut s, i) } }
             return

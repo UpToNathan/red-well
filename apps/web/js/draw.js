@@ -296,6 +296,18 @@ onmessage = async ({ data: start }) => {
   // --- What the app sends, in its order. Frames go to the screen one at a time, the newest first.
   const shelf = new Shelf(device, sceneCode, ctl)
   let drawing = false, newest = null, last = null, seen = false
+  // A graphics card with nothing to do runs at a fraction of its speed, and takes longer to wake than a
+  // ribbon takes to fall. So it is kept busy from the moment a hand moves until all has come to rest.
+  const SIDE = 2048, spare = []
+  let awake = 0, stirring = false, before = 0
+  const stir = () => {
+    if (performance.now() > awake || ctl[CTL.hidden]) { stirring = false; return }
+    if (!spare.length) for (let i = 0; i < 2; i++) spare.push({ texture: device.createTexture({ size: [SIDE, SIDE], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }) })
+    const enc = device.createCommandEncoder()
+    enc.copyTextureToTexture(spare[0], spare[1], [SIDE, SIDE]); queue.submit([enc.finish()])
+    setTimeout(stir, 6)
+  }
+  const wakeCard = ms => { awake = Math.max(awake, performance.now() + ms); if (!stirring) { stirring = true; stir() } }
   const next = globalThis.requestAnimationFrame ?? (f => setTimeout(f, 8))
   const show = () => {
     const f = newest
@@ -303,6 +315,9 @@ onmessage = async ({ data: start }) => {
     if (!f) return
     // The app makes the next one while this is drawn.
     Atomics.store(ctl, CTL.taken, f.n); Atomics.notify(ctl, CTL.taken)
+    const now = performance.now()
+    if (now - before < 40) wakeCard(120)
+    before = now
     frame(f); last = f
     Atomics.store(ctl, CTL.shown, f.n); Atomics.notify(ctl, CTL.shown)
     if (!seen) { seen = true; postMessage({ type: 'seen' }) }
@@ -321,7 +336,8 @@ onmessage = async ({ data: start }) => {
     }
   }
   // For checks: what is in the window now, as a PNG.
-  onmessage = async () => {
+  onmessage = async ({ data }) => {
+    if (data === 'hand') return wakeCard(700)
     const { w, h } = last, line = (w * 4 + 255) & ~255, t = device.createTexture({ size: [w, h], format: plain, viewFormats: [format], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), b = device.createBuffer({ size: line * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
     frame(last, t)
     const enc = device.createCommandEncoder()

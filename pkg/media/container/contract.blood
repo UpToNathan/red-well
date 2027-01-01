@@ -55,6 +55,9 @@ pub struct DemuxOptions {
     pub read_attachments: bool = true
     pub read_tags: bool = true
     pub build_index: bool = true
+    /// Keeps the table of a sound track as the file has it and looks samples up when they are asked
+    /// for: a long book has millions. Only for `next_sample` and seeking by time.
+    pub on_demand: bool = false
 }
 
 /// Conservative default demuxer options.

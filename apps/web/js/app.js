@@ -80,18 +80,19 @@ onmessage = async ({ data: start }) => {
   }
 
   // --- Sound
-  // What is lit now is seen this much later: until it is next looked what is said, and the screen has it.
-  const SEEN_MS = 40
+  // What is lit now is seen later: it takes a while until it is next looked what is said, and until the
+  // screen has it. An eye also finds a word late that lights up just as it is said.
+  const SEEN_MS = 120
   let snd = null, heard = 0, base = 0, flush = 0, volume = 100
   const played = () => {
     if (!snd) return 0
     const c = snd.c
     if (Atomics.load(c, SND.flushed) !== flush) return base
     // What left for the speakers a moment ago is heard now.
-    const late = Math.round(Math.max(0, ctl[CTL.quiet] - SEEN_MS) / 1000 * snd.rate), since = Atomics.load(c, SND.run) - Atomics.load(c, SND.last)
+    const late = Math.round((ctl[CTL.quiet] - SEEN_MS) / 1000 * snd.rate), since = Atomics.load(c, SND.run) - Atomics.load(c, SND.last)
     // It is counted in lumps of twenty milliseconds or more.
     const lump = since ? 0 : Math.round(Math.min(30, Math.max(0, (Date.now() | 0) - c[SND.at])) / 1000 * snd.rate)
-    const n = base + Atomics.load(c, SND.played) - Atomics.load(c, SND.flushedAt) - Math.max(0, late - since - lump)
+    const n = base + Atomics.load(c, SND.played) - Atomics.load(c, SND.flushedAt) - (since ? Math.max(0, late - since) : late - lump)
     return heard = Math.max(heard, n, base)
   }
   const room = () => snd.frames - (Atomics.load(snd.c, SND.write) - Math.max(Atomics.load(snd.c, SND.read), snd.c[SND.flushTo]))

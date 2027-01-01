@@ -1,0 +1,210 @@
+/// A sound track's sample table as the file has it: where a sample lies and when it plays is worked out
+/// when it is asked for.
+namespace media.container
+
+/// Chunks from `chunk` on hold `per` samples each, the first of them `sample`.
+@derive(Copy)
+priv struct Mp4ChunkRun { pub sample: u64, pub chunk: u64, pub per: u64 }
+
+/// Samples from `sample` on take `delta` each, the first at `dts`.
+@derive(Copy)
+priv struct Mp4TimeRun { pub sample: u64, pub dts: i64, pub delta: u32 }
+
+priv struct Mp4Packed {
+    pub count: u64
+    pub constant: u32
+    pub sizes: Vec<u8>
+    pub chunks: Vec<u64>
+    pub runs: Vec<Mp4ChunkRun>
+    pub times: Vec<Mp4TimeRun>
+    pub stream_index: u32
+    pub time_offset: i64
+    /// Where the track ends, before `time_offset`.
+    pub end_dts: i64
+    /// A sample whose place is known already: the one after the last that was read.
+    pub known: u64
+    pub known_at: u64
+}
+
+priv fn mp4_stays_packed(desc: Mp4SampleDesc, t: Mp4SampleTables) -> bool {
+    !desc.is_pcm && t.sample_count > 0 && t.ctts.is_empty() && !t.has_stss
+}
+
+/// The sizes one by one, for a track that is not kept packed.
+priv fn mp4_unpack_sizes(mut t: Mp4SampleTables) {
+    let n = t.packed_sizes.len() / 4
+    if n == 0 { return }
+    let sizes: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { sizes.push(std.bytes.load_u32_be(t.packed_sizes, i * 4)) }
+    t.sample_sizes = move sizes
+    t.packed_sizes = []
+}
+
+priv fn mp4_pack(t: Mp4SampleTables, stream_index: u32, time_offset: i64, file_len: u64) -> Mp4Packed fails { media.core.Error } {
+    let count = t.sample_count.to_u64()
+    let sizes = t.packed_sizes.clone()
+    if t.constant_size == 0 && sizes.len() != count * 4 {
+        // A compact table (`stz2`) was read one by one.
+        if t.sample_sizes.len() != count { fail .Malformed }
+        sizes = Vec.with_capacity_u8(count * 4)
+        for z in t.sample_sizes { sizes.push(((z >> 24) & 255u32).to_u8()); sizes.push(((z >> 16) & 255u32).to_u8()); sizes.push(((z >> 8) & 255u32).to_u8()); sizes.push((z & 255u32).to_u8()) }
+    }
+    let chunks = t.chunk_offsets.len()
+    if chunks == 0 || t.stsc.is_empty() { fail .Malformed }
+    for c in t.chunk_offsets { if c > file_len { fail .Truncated } }
+    let runs: Vec<Mp4ChunkRun> = []
+    let sample = 0u64
+    for i in 0..t.stsc.len() {
+        let first = t.stsc[i].first_chunk.to_u64()
+        let chunk = if first > 0 { first - 1 } else { 0 }
+        let end = chunks
+        if i + 1 < t.stsc.len() { let next = t.stsc[i + 1].first_chunk.to_u64(); end = std.num.min(if next > 0 { next - 1 } else { 0 }, chunks) }
+        let per = t.stsc[i].samples_per_chunk.to_u64()
+        if end <= chunk || per == 0 { continue }
+        runs.push(Mp4ChunkRun { sample, chunk, per })
+        sample = mp4_checked_add_u64(sample, mp4_checked_mul_u64(end - chunk, per)?)?
+    }
+    if sample < count { fail .Malformed }
+    let times: Vec<Mp4TimeRun> = []
+    let at = 0u64
+    let dts = 0i64
+    for e in t.stts {
+        if at >= count { break }
+        if e.count == 0 { continue }
+        times.push(Mp4TimeRun { sample: at, dts, delta: e.delta })
+        let n = std.num.min(e.count.to_u64(), count - at)
+        dts = mp4_checked_add_i64(dts, mp4_u64_to_i64_checked(mp4_checked_mul_u64(n, e.delta.to_u64())?)?)?
+        at += n
+    }
+    if at < count { times.push(Mp4TimeRun { sample: at, dts, delta: 0 }) }
+    let _ = mp4_checked_add_i64(dts, time_offset)?
+    let p = Mp4Packed {
+        count, constant: t.constant_size, sizes, chunks: t.chunk_offsets.clone(), runs, times, stream_index, time_offset
+        end_dts: dts, known: 0, known_at: 0
+    }
+    p.known_at = p.place_of(0)
+    if mp4_checked_add_u64(p.place_of(count - 1), p.size_of(count - 1).to_u64())? > file_len { fail .Truncated }
+    p
+}
+
+priv fn Mp4Packed.size_of(p: Mp4Packed, i: u64) -> u32 { if p.constant > 0 { p.constant } else { std.bytes.load_u32_be(p.sizes, i * 4) } }
+
+priv fn Mp4Packed.place_of(p: Mp4Packed, i: u64) -> u64 {
+    let lo = 0u64
+    let hi = p.runs.len()
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if p.runs[mid].sample <= i { lo = mid } else { hi = mid } }
+    let r = p.runs[lo]
+    let k = (i - r.sample) / r.per
+    let at = p.chunks[r.chunk + k]
+    for j in r.sample + k * r.per..i { at += p.size_of(j).to_u64() }
+    at
+}
+
+/// Whether sample `i` is the first of its chunk.
+priv fn Mp4Packed.starts_chunk(p: Mp4Packed, i: u64) -> bool {
+    let lo = 0u64
+    let hi = p.runs.len()
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if p.runs[mid].sample <= i { lo = mid } else { hi = mid } }
+    (i - p.runs[lo].sample) % p.runs[lo].per == 0
+}
+
+priv fn Mp4Packed.time_run(p: Mp4Packed, i: u64) -> Mp4TimeRun {
+    let lo = 0u64
+    let hi = p.times.len()
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if p.times[mid].sample <= i { lo = mid } else { hi = mid } }
+    p.times[lo]
+}
+
+priv fn Mp4Packed.dts_of(p: Mp4Packed, i: u64) -> i64 {
+    let r = p.time_run(i)
+    r.dts + ((i - r.sample) * r.delta.to_u64()).to_i64() + p.time_offset
+}
+
+priv fn Mp4Packed.sample(p: Mp4Packed, i: u64) -> Mp4Sample {
+    let dts = p.dts_of(i)
+    Mp4Sample {
+        offset: if i == p.known { p.known_at } else { p.place_of(i) }, dts, pts: dts, size: p.size_of(i)
+        duration: p.time_run(i).delta, stream_index: p.stream_index, flags: MP4_SAMPLE_KEYFRAME
+    }
+}
+
+/// The first sample at or after `dts`; the count when there is none.
+priv fn Mp4Packed.from_dts(p: Mp4Packed, dts: i64) -> u64 {
+    let lo = 0u64
+    let hi = p.count
+    while lo < hi { let mid = (lo + hi) / 2; if p.dts_of(mid) < dts { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// As `SeekTable.find_by_pts`: every sample can be started from.
+priv fn Mp4Packed.find(p: Mp4Packed, pts: i64, flags: SeekFlags) -> Option<u64> {
+    let at = p.from_dts(pts)
+    let same = at < p.count && p.dts_of(at) == pts
+    if same { return .Some(at) }
+    if flags.exact { return .None }
+    if flags.backward { return if at == 0 { .None } else { .Some(p.from_dts(p.dts_of(at - 1))) } }
+    if at < p.count { .Some(at) } else { .None }
+}
+
+/// The sample to go to, and its time.
+priv fn mp4_find_packed(p: Mp4Packed, pts: i64, flags: SeekFlags) -> Option<(u64, i64)> {
+    let .Some(i) = p.find(pts, flags) else { return .None }
+    .Some((i, p.dts_of(i)))
+}
+
+priv fn mp4_count(t: Mp4TrackState) -> u64 { if t.packed.len() > 0 { t.packed[0].count } else { t.samples.len() } }
+
+priv fn mp4_sample_at(t: Mp4TrackState, i: u64) -> Mp4Sample {
+    if t.packed.len() == 0 { return t.samples[i] }
+    let s = t.packed[0].sample(i)
+    if t.initial_media_time > 0 && s.pts + s.duration.to_i64() <= t.start_time { s.flags |= MP4_SAMPLE_DISCARD }
+    s
+}
+
+/// Goes on past `s`, the sample at the cursor.
+priv fn mp4_step(mut t: Mp4TrackState, s: Mp4Sample) {
+    t.cursor += 1
+    if t.packed.len() == 0 || t.cursor >= t.packed[0].count { return }
+    let next = if t.packed[0].starts_chunk(t.cursor) { t.packed[0].place_of(t.cursor) } else { s.offset + s.size.to_u64() }
+    t.packed[0].known = t.cursor
+    t.packed[0].known_at = next
+}
+
+priv fn mp4_lower_bound_dts(t: Mp4TrackState, dts: i64, ref_tb: u32) -> u64 {
+    if t.packed.len() == 0 { return mp4_lower_bound_sample_dts(t.samples, t.timescale, dts, ref_tb) }
+    let lo = 0u64
+    let hi = t.packed[0].count
+    while lo < hi { let mid = (lo + hi) / 2; if mp4_cmp_ts(t.packed[0].dts_of(mid), t.timescale, dts, ref_tb) is .Less { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+test "a packed table says the same as one read out" {
+    let t = mp4_sample_tables_empty()
+    t.sample_count = 23
+    t.stts = [Mp4SttsEntry { count: 9, delta: 1024 }, Mp4SttsEntry { count: 2, delta: 0 }, Mp4SttsEntry { count: 12, delta: 700 }]
+    t.stsc = [Mp4StscEntry { first_chunk: 1, samples_per_chunk: 3, desc_index: 1 }, Mp4StscEntry { first_chunk: 4, samples_per_chunk: 5, desc_index: 1 }, Mp4StscEntry { first_chunk: 6, samples_per_chunk: 7, desc_index: 1 }]
+    t.chunk_offsets = [100, 900, 500, 2000, 4000, 7000]
+    for i in 0..23u32 { t.sample_sizes.push(10 + i * 300 % 70) }
+    let r: Option<(Vec<Mp4Sample>, i64, bool)> = try { mp4_expand_sample_tables(t, mp4_sample_desc_empty(), 0, false, 0 - 2048, 100_000, 1_000, media.core.Limits {})? }
+    let q: Option<Mp4Packed> = try { mp4_pack(t, 0, 0 - 2048, 100_000)? }
+    let .Some(all) = r else { assert false; return }
+    let .Some(p) = q else { assert false; return }
+    assert p.count == all.0.len()
+    assert p.end_dts == all.1
+    for i in 0..p.count {
+        let s = p.sample(i)
+        assert s.offset == all.0[i].offset && s.pts == all.0[i].pts && s.size == all.0[i].size && s.duration == all.0[i].duration
+    }
+    let table = SeekTable.with_max_entries(1_000)
+    for s in all.0 { let _ = try { table.push(SeekEntry { stream_index: 0, pts: s.pts, dts: s.dts, pos: s.offset, size: s.size, is_keyframe: true })? } }
+    for flags in [SeekFlags { backward: true }, SeekFlags {}, SeekFlags { exact: true }] {
+        for x in 0..200i64 {
+            let to = x * 103 - 3000
+            let want: Option<Option<SeekEntry>> = try { table.find_by_pts(0, to, flags)? }
+            match want ?? .None {
+                .None => { assert p.find(to, flags) is .None }
+                .Some(e) => { if p.find(to, flags) is .Some(i) { assert p.place_of(i) == e.pos && p.dts_of(i) == e.dts } else { assert false } }
+            }
+        }
+    }
+}

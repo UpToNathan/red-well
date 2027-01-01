@@ -122,7 +122,7 @@ priv fn index_file(path: str) -> media.container.Mp4Demuxer needs { std.sys.Fs }
     let limits = media.core.Limits { max_index_entries: 16_777_216, max_output_bytes: map.view_of().len + 1u64 }
     // Where files come from a server, only the start is mapped, up to where the sound begins.
     let whole = try { std.sys.Fs.stat(path)?.len } catch { _ => map.view_of().len }
-    let r = try { media.container.Mp4Demuxer.index_start(map.view_of(), whole, media.container.DemuxOptions { limits })? }
+    let r = try { media.container.Mp4Demuxer.index_start(map.view_of(), whole, media.container.DemuxOptions { limits, on_demand: true })? }
     try { map.close()? } catch { _ => {} }
     match move r {
         .Ok(d) => d

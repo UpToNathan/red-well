@@ -401,32 +401,51 @@ priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Ve
 
 /// Opens an EPUB and extracts its reading order as blocks of text and pictures.
 pub fn Epub.open(path: str) -> Epub needs { std.sys.Fs } fails { EpubError } {
+    let r = EpubReader.open(path)?
+    while !r.more() {}
+    EpubReader.done(move r)
+}
+
+/// Reads an EPUB a document at a time, for where nothing may stand still meanwhile.
+pub struct EpubReader {
+    priv opf: Opf
+    /// What its table of contents calls each document.
+    priv names: Map<str, str>
+    priv rd: Reading
+    priv sections: Vec<redwell.text.Section>
+    /// The document to read next, by its place in the spine.
+    priv next: u64
+}
+
+pub fn EpubReader.open(path: str) -> EpubReader needs { std.sys.Fs } fails { EpubError } {
     let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
     let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
-    let opf_path = rootfile_path(a)?
-    let opf = read_opf(a, opf_path)?
-    let sections = Vec.new<redwell.text.Section>()
+    let opf = read_opf(a, rootfile_path(a)?)?
     // Without a readable table of contents, a section is named by its first heading.
     let names = try { read_ncx(a, opf.ncx)? } catch { _ => Map.new<str, str>() }
     let rd = Reading { file: move a, sheets: Vec.new<Map<str, Rule>>(), sheet_at: Map.new<str, u64>(), marks: Map.new<str, Target>() }
-    for p in opf.spine {
-        // A missing or unreadable spine item is skipped rather than failing the whole book.
-        let body = try { part(rd.file, p)? }
-        match body {
-            .Ok(bytes) => {
-                let blocks = try { read_document(mut rd, p, sections.len().to_u32(), bytes)? }
-                match blocks {
-                    .Ok(bl) => {
-                        let title = names.lookup(p) ?? ""
-                        for b in bl { if title.is_empty() && b.kind is .Heading { title = b.text.clone() } }
-                        sections.push(redwell.text.Section { path: p.clone(), title, blocks: bl })
-                    }
-                    .Err(_) => {}
-                }
-            }
-            .Err(_) => {}
-        }
-    }
+    EpubReader { opf, names, rd, sections: Vec.new<redwell.text.Section>(), next: 0u64 }
+}
+
+/// Reads the next document; true when there is none left.
+pub fn EpubReader.more(mut r: EpubReader) -> bool {
+    if r.next >= r.opf.spine.len() { return true }
+    let p = r.opf.spine[r.next].clone()
+    r.next = r.next + 1u64
+    // A missing or unreadable spine item is skipped rather than failing the whole book.
+    let body: Option<Vec<u8>> = try { part(r.rd.file, p)? }
+    let .Some(bytes) = body else { return false }
+    let n = r.sections.len().to_u32()
+    let blocks: Option<Vec<redwell.text.Block>> = try { read_document(mut r.rd, p, n, bytes)? }
+    let .Some(bl) = blocks else { return false }
+    let title = r.names.lookup(p) ?? ""
+    for b in bl { if title.is_empty() && b.kind is .Heading { title = b.text.clone() } }
+    r.sections.push(redwell.text.Section { path: p, title, blocks: bl })
+    false
+}
+
+pub fn EpubReader.done(move r: EpubReader) -> Epub {
+    let EpubReader { opf, rd, sections, .. } = move r
     let Reading { file, marks, .. } = move rd
     hide_cover(mut sections, opf.cover, opf.cover_page)
     Epub { title: opf.title, author: opf.author, sections, file, marks }

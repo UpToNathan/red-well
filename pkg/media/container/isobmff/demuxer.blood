@@ -17,6 +17,8 @@ priv struct Mp4TrackState {
     pub roll_distances: Vec<i16>
     pub roll_runs: Vec<Mp4SbgpEntry>
     pub samples: Vec<Mp4Sample>
+    /// Zero or one: the same as a packed table, with `samples` empty.
+    pub packed: Vec<Mp4Packed>
     pub cursor: u64 = 0
 }
 
@@ -116,8 +118,8 @@ pub fn Mp4Demuxer.index_start(start: [u8], whole: u64, options: DemuxOptions) ->
 /// Advances to the next sample without touching its bytes (see `index_view`).
 pub fn Mp4Demuxer.next_sample(mut d: Mp4Demuxer) -> Option<Mp4SampleRef> fails { media.core.Error } {
     let .Some(ti) = mp4_next_track(d) else { return .None }
-    let s = d.tracks[ti].samples[d.tracks[ti].cursor]
-    d.tracks[ti].cursor += 1
+    let s = mp4_sample_at(d.tracks[ti], d.tracks[ti].cursor)
+    mp4_step(mut d.tracks[ti], s)
     media.core.check_byte_limit(s.size.to_u64(), d.options.limits.max_packet_bytes)?
     .Some(Mp4SampleRef { stream_index: s.stream_index, offset: s.offset, size: s.size.to_u64(), pts: s.pts })
 }
@@ -278,7 +280,7 @@ pub fn Mp4Demuxer.fragment_count(d: Mp4Demuxer) -> u64 {
 /// Total indexed sample count for `stream_index` (0 if out of range).
 pub fn Mp4Demuxer.sample_count(d: Mp4Demuxer, stream_index: u32) -> u64 {
     let idx = stream_index.to_u64()
-    if idx >= d.tracks.len() { 0 } else { d.tracks[idx].samples.len() }
+    if idx >= d.tracks.len() { 0 } else { mp4_count(d.tracks[idx]) }
 }
 
 /// Returns the `roll` pre-roll distance for `(stream_index, sample_index)` (0 when absent).
@@ -306,8 +308,8 @@ impl Demuxer for Mp4Demuxer {
 
     fn read_packet(mut d: Mp4Demuxer) -> Option<media.core.Packet> fails { media.core.Error } {
         let .Some(ti) = mp4_next_track(d) else { return .None }
-        let s = d.tracks[ti].samples[d.tracks[ti].cursor]
-        d.tracks[ti].cursor += 1
+        let s = mp4_sample_at(d.tracks[ti], d.tracks[ti].cursor)
+        mp4_step(mut d.tracks[ti], s)
         let sz = s.size.to_u64()
         media.core.check_byte_limit(sz, d.options.limits.max_packet_bytes)?
         let end_off = mp4_checked_add_u64(s.offset, sz)?
@@ -341,6 +343,7 @@ impl Demuxer for Mp4Demuxer {
             fail .Unsupported
         }
         if flags.byte_offset {
+            for t in d.tracks { if t.packed.len() > 0 { fail .Unsupported } }
             if timestamp < 0 {
                 fail .InvalidArgument
             }
@@ -378,15 +381,20 @@ impl Demuxer for Mp4Demuxer {
             .Some(_) => timestamp
             .None => media.core.rescale_ts(timestamp, TIME_BASE_US, d.meta.streams[si_u64].time_base, .Down)?
         }
+        let ref_tb = d.tracks[si_u64].timescale
+        if d.tracks[si_u64].packed.len() > 0 {
+            let .Some((at, dts)) = mp4_find_packed(d.tracks[si_u64].packed[0], target_pts, flags) else { fail .NotFound }
+            for i in 0..d.tracks.len() { d.tracks[i].cursor = if i == si_u64 { at } else { mp4_lower_bound_dts(d.tracks[i], dts, ref_tb) } }
+            return
+        }
         let .Some(entry) = d.index.find_by_pts(si, target_pts, flags)? else {
             fail .NotFound
         }
-        let ref_tb = d.tracks[si_u64].timescale
         for i in 0..d.tracks.len() {
             if i == si_u64 {
                 d.tracks[i].cursor = mp4_find_sample_by_entry(d.tracks[i].samples, entry)
             } else {
-                d.tracks[i].cursor = mp4_lower_bound_sample_dts(d.tracks[i].samples, d.tracks[i].timescale, entry.dts, ref_tb)
+                d.tracks[i].cursor = mp4_lower_bound_dts(d.tracks[i], entry.dts, ref_tb)
             }
         }
     }
@@ -460,10 +468,10 @@ priv fn mp4_next_track(d: Mp4Demuxer) -> Option<u64> {
     let best_off: u64 = 0
     for i in 0..d.tracks.len() {
         let cur = d.tracks[i].cursor
-        if cur >= d.tracks[i].samples.len() {
+        if cur >= mp4_count(d.tracks[i]) {
             continue
         }
-        let s = d.tracks[i].samples[cur]
+        let s = mp4_sample_at(d.tracks[i], cur)
         let tb = d.tracks[i].timescale
         let take = match best_opt {
             .None => true
@@ -627,10 +635,18 @@ priv fn mp4_demuxer_parse(data: [u8], file_len: u64, options: DemuxOptions) -> M
         let is_video = kind is .Video
         let (time_offset, init_media_time, start_time) = mp4_compute_edit_offset(rt.edits, movie_timescale, rt.timescale)?
         let rem_budget = options.limits.max_index_entries - total_samples
-        let (samples, next_raw_dts, has_b) = mp4_expand_sample_tables(
-            rt.tables, rt.desc, next_idx, is_video, time_offset, file_len, rem_budget, options.limits,
-        )?
-        total_samples += samples.len()
+        let packed: Vec<Mp4Packed> = []
+        if rt.tables.packed && kind is .Audio && !is_chap && mp4_stays_packed(rt.desc, rt.tables) {
+            if rt.tables.sample_count.to_u64() > rem_budget { fail .LimitExceeded }
+            packed.push(mp4_pack(rt.tables, next_idx, time_offset, file_len)?)
+        } else { mp4_unpack_sizes(mut rt.tables) }
+        let none: Vec<Mp4Sample> = []
+        let (samples, next_raw_dts, has_b) = if packed.len() > 0 { (move none, packed[0].end_dts, false) } else {
+            mp4_expand_sample_tables(
+                rt.tables, rt.desc, next_idx, is_video, time_offset, file_len, rem_budget, options.limits,
+            )?
+        }
+        total_samples += if packed.len() > 0 { packed[0].count } else { samples.len() }
         let stream_tags = rt.tags
         if !rt.handler_name.is_empty() && options.read_tags {
             mp4_push_tag_checked(mut stream_tags, "handler_name", rt.handler_name, options.limits)?
@@ -772,6 +788,7 @@ priv fn mp4_demuxer_parse(data: [u8], file_len: u64, options: DemuxOptions) -> M
             roll_distances: rt.tables.roll_distances
             roll_runs: rt.tables.roll_runs
             samples: move samples
+            packed: move packed
             cursor: 0
         })
         next_idx += 1
@@ -1042,6 +1059,7 @@ priv fn mp4_parse_trak(
         tables: mp4_sample_tables_empty()
         tags: []
     }
+    out.tables.packed = options.on_demand
     let p = start
     while p < end {
         let hdr = mp4_read_box_header(data, p, end)?

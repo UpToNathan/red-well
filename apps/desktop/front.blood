@@ -144,6 +144,36 @@ fn cover_from(at: Source) -> Option<Thumb> needs { std.sys.Fs } {
     }
 }
 
+/// A cover at reading size, ready before its book is opened.
+struct Ahead { key: str, cover: Option<Thumb> }
+/// As many as are kept. Each takes some megabytes.
+const MOST_AHEAD: u64 = 12u64
+
+/// Reads the next cover while nothing moves, the book under the pointer first. In a browser that
+/// takes several frames, which would be missed when the book opens. True when it read one.
+fn look_ahead(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !redwell.system.page() { return false }
+    let want: Option<u64> = .None
+    if s.case.over is .Some(i) { if i < s.items.len() && !is_ahead(s, i) { want = .Some(i) } }
+    if want is .None && s.ahead.len() < MOST_AHEAD { for i in s.order { if want is .None && !is_ahead(s, i) { want = .Some(i) } } }
+    let .Some(i) = want else { return false }
+    if s.ahead.len() >= MOST_AHEAD { let _ = try { s.ahead.remove(0u64)? } }
+    let cover = load_cover(s.items[i])
+    s.ahead.push(Ahead { key: s.items[i].key.clone(), cover: move cover })
+    true
+}
+
+priv fn is_ahead(s: App, i: u64) -> bool {
+    for a in s.ahead { if a.key == s.items[i].key { return true } }
+    false
+}
+
+/// The cover of the open book.
+fn cover_ahead(mut s: App) -> Option<Thumb> needs { std.sys.Fs, std.sys.Env } {
+    for a in s.ahead { if a.key == s.items[s.open_ix].key { return a.cover.clone() } }
+    load_cover(s.items[s.open_ix])
+}
+
 /// Starts opening the closed book, or closes the open one.
 fn swing(mut s: App, open: bool) {
     let still = s.settings.turn() == redwell.settings.Turn.None

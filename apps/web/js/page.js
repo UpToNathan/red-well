@@ -35,6 +35,7 @@ const save = () => {
 }
 
 const size = () => { ctl[CTL.w] = innerWidth; ctl[CTL.h] = innerHeight; ctl[CTL.dots] = Math.round(devicePixelRatio * 1000); wake(ctl) }
+ctl[CTL.quiet] = 100   // about what most say, until this one does
 size()
 addEventListener('resize', size)
 const dark = matchMedia('(prefers-color-scheme: dark)')
@@ -90,7 +91,7 @@ const sound = async ({ sab, frames, channels, rate }) => {
   a.resume()
 }
 const silence = () => { node?.port.postMessage(0); node?.disconnect(); node = null; audio?.close(); audio = null }
-setInterval(() => { if (audio) Atomics.store(ctl, CTL.quiet, Math.round(((audio.outputLatency || 0) + (audio.baseLatency || 0)) * 1000)) }, 500)
+setInterval(() => { if (audio) Atomics.store(ctl, CTL.quiet, audio.outputLatency ? Math.round((audio.outputLatency + (audio.baseLatency || 0)) * 1000) : 100) }, 500)
 const allow = () => { if (audio?.state === 'suspended') audio.resume() }
 
 // --- Books and the indexes of audiobooks: at once when one is opened, else quietly, one by one.
@@ -150,6 +151,10 @@ app.onmessage = ({ data: d }) => {
 }
 
 // --- Keys, pointer and fingers
+// Where there is a hand, something may move soon.
+let handed = 0
+const hand = () => { const t = performance.now(); if (t - handed > 250) { handed = t; draw.postMessage('hand') } }
+for (const e of ['pointermove', 'pointerdown', 'keydown', 'wheel']) addEventListener(e, hand, { passive: true, capture: true })
 const mods = e => (e.ctrlKey ? MOD.ctrl : 0) | (e.shiftKey ? MOD.shift : 0) | (e.altKey ? MOD.alt : 0) | (e.metaKey ? MOD.meta : 0)
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ' ': 32, ArrowUp: 0xF700, ArrowDown: 0xF701, ArrowLeft: 0xF702, ArrowRight: 0xF703, Insert: 0xF727, Delete: 0xF728, Home: 0xF729, End: 0xF72B, PageUp: 0xF72C, PageDown: 0xF72D }
 for (let i = 1; i <= 12; i++) KEYS[`F${i}`] = 0xF703 + i

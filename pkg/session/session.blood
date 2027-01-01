@@ -64,33 +64,89 @@ pub struct Session {
     priv ticks: u64
     priv map_path: str
     priv map_stamp: i64
+    /// What is still to be read of it, and with what.
+    priv stage: Stage
+    priv text_reader: Vec<redwell.epub.EpubReader>
+    priv map_reader: Vec<redwell.sync.MapReader>
 }
+
+@derive(Copy, Eq)
+priv enum Stage { Sound, Text, Rest, Map, Done }
 
 /// Opens a book where it was left. A missing or broken half never prevents using the other.
 pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, std.sys.Env } {
+    let s = Session.begin(item)
+    while s.more() {}
+    s
+}
+
+/// The same, with nothing read yet: `more` reads it a piece at a time.
+pub fn Session.begin(item: redwell.library.Item) -> Session needs { std.sys.Fs, std.sys.Env } {
     let p = redwell.library.load_progress(item.key)
-    let s = Session {
+    Session {
         item: item.clone(), audio: Vec.new<redwell.core.Audiobook>(), text: Vec.new<redwell.epub.Epub>()
         map: redwell.sync.SyncMap.new(), playing: false
         place: Place { sec: p.sec, blk: p.blk, off: p.off }, follow: true, error: "", back: Vec.new<Place>()
         device_open: false, resume_ms: p.audio_ms, ticks: 0u64
         map_path: redwell.library.map_file(item.key), map_stamp: 0i64
-        saved: p
+        saved: p, stage: Stage.Sound, text_reader: Vec.new<redwell.epub.EpubReader>(), map_reader: Vec.new<redwell.sync.MapReader>()
     }
-    if !item.audio.is_empty() {
-        let r = try { redwell.core.Audiobook.open(item.audio)? }
-        match move r {
-            .Ok(b) => { s.audio.push(move b) }
-            .Err(_) => { s.error = "This audiobook could not be opened." }
+}
+
+/// Whether it can be shown and played. What links its voice to its text may still be on its way.
+pub fn Session.ready(s: Session) -> bool { s.stage == Stage.Map || s.stage == Stage.Done }
+
+/// How much of a map is read at once: about two milliseconds' worth.
+priv const MAP_PIECE: u64 = 262_144
+
+/// Reads the next piece of the book; false once all of it is there.
+pub fn Session.more(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match s.stage {
+        .Sound => {
+            if !s.item.audio.is_empty() {
+                let r = try { redwell.core.Audiobook.open(s.item.audio)? }
+                match move r {
+                    .Ok(b) => { s.audio.push(move b) }
+                    .Err(_) => { s.error = "This audiobook could not be opened." }
+                }
+            }
+            s.stage = Stage.Text
         }
-    }
-    if !item.text.is_empty() {
-        let r = try { redwell.epub.Epub.open(item.text)? }
-        match move r {
-            .Ok(e) => { s.text.push(move e) }
-            .Err(_) => { s.error = "This EPUB could not be opened." }
+        .Text => {
+            if s.item.text.is_empty() { s.stage = Stage.Rest; return true }
+            if s.text_reader.len() == 0u64 {
+                let r = try { redwell.epub.EpubReader.open(s.item.text)? }
+                match move r {
+                    .Ok(e) => { s.text_reader.push(move e) }
+                    .Err(_) => { s.error = "This EPUB could not be opened."; s.stage = Stage.Rest }
+                }
+                return true
+            }
+            if !s.text_reader[0].more() { return true }
+            match try { s.text_reader.pop()? } { .Ok(r) => s.text.push(redwell.epub.EpubReader.done(move r)), .Err(_) => {} }
+            s.stage = Stage.Rest
         }
+        .Rest => {
+            s.find_place()
+            if s.has_audio() && s.has_text() { s.linking = linking_line(s.item.key) }
+            if s.item.away && redwell.library.kept(s.item.key) { s.keeping = .Some(redwell.library.here_percent(s.item.key)) }
+            s.begin_map()
+            s.stage = Stage.Map
+        }
+        .Map => {
+            if s.map_reader.len() > 0u64 {
+                if !s.map_reader[0].more(MAP_PIECE) { return true }
+                s.take_map()
+            }
+            s.stage = Stage.Done
+        }
+        .Done => {}
     }
+    s.stage != Stage.Done
+}
+
+/// Where it goes on, once it is known what the book holds.
+priv fn Session.find_place(mut s: Session) {
     if !s.exists(s.place) { s.place = Place {} }
     if s.has_audio() { s.resume_ms = std.num.min(s.resume_ms, s.duration_ms()) }
     // A book that was never read starts at its first page of text, not at a picture of the cover.
@@ -100,10 +156,6 @@ pub fn Session.open(item: redwell.library.Item) -> Session needs { std.sys.Fs, s
         s.place = Place { sec: n.to_u32() }
         s.fresh = true
     }
-    if s.has_audio() && s.has_text() { s.linking = linking_line(item.key) }
-    if item.away && redwell.library.kept(item.key) { s.keeping = .Some(redwell.library.here_percent(item.key)) }
-    s.reload_map()
-    s
 }
 
 /// Whether the text has such a place: a saved one may be from another edition, or another computer.
@@ -131,29 +183,38 @@ pub fn Session.link_next(mut s: Session, at_ns: i64) needs { std.sys.Fs, std.sys
 
 /// Picks up a newer map.
 pub fn Session.reload_map(mut s: Session) needs { std.sys.Fs } {
+    if !s.begin_map() { return }
+    while !s.map_reader[0].more(std.u64.MAX) {}
+    s.take_map()
+}
+
+/// Starts to read the map if there is a newer one.
+priv fn Session.begin_map(mut s: Session) -> bool needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(s.map_path)? }
-    match st {
-        .Err(_) => {}
-        .Ok(info) => {
-            if info.modified.ns != s.map_stamp {
-                s.map_stamp = info.modified.ns
-                let body: Option<str> = try { std.sys.Fs.read_text(s.map_path)? }
-                if body is .Some(b) {
-                    let lens = Vec.new<Vec<u64>>()
-                    if s.has_text() {
-                        for sec in s.text[0].sections {
-                            let one = Vec.new<u64>()
-                            for blk in sec.blocks { one.push(blk.text.len()) }
-                            lens.push(one)
-                        }
-                    }
-                    let m = redwell.sync.SyncMap.parse(b)
-                    // One for another edition of the text would point at the wrong words.
-                    if redwell.library.same_text(m.text, s.item.text_print) { s.map = m.without_strays(lens) }
-                }
-            }
+    let .Ok(info) = st else { return false }
+    if info.modified.ns == s.map_stamp { return false }
+    s.map_stamp = info.modified.ns
+    let body: Option<str> = try { std.sys.Fs.read_text(s.map_path)? }
+    let .Some(b) = body else { return false }
+    s.map_reader.clear()
+    s.map_reader.push(redwell.sync.MapReader.new(b))
+    true
+}
+
+/// Puts the map that was read to use.
+priv fn Session.take_map(mut s: Session) {
+    let .Ok(r) = (try { s.map_reader.pop()? }) else { return }
+    // One for another edition of the text would point at the wrong words.
+    if !redwell.library.same_text(r.map.text, s.item.text_print) { return }
+    let lens = Vec.new<Vec<u64>>()
+    if s.has_text() {
+        for sec in s.text[0].sections {
+            let one = Vec.new<u64>()
+            for blk in sec.blocks { one.push(blk.text.len()) }
+            lens.push(one)
         }
     }
+    s.map = r.map.without_strays(lens)
 }
 
 pub fn Session.duration_ms(s: Session) -> u64 {

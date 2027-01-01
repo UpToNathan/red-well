@@ -70,6 +70,24 @@ priv fn number_after(text: str, key: str) -> u64 {
 /// Parses the file image written by `to_json` (tolerates whitespace; ignores anything before
 /// the `"words"` key). A malformed tail yields the words parsed so far.
 pub fn SyncMap.parse(text: str) -> SyncMap {
+    let r = MapReader.new(text.clone())
+    while !r.more(std.u64.MAX) {}
+    let MapReader { map, .. } = move r
+    map
+}
+
+/// Reads a map a piece at a time, for where nothing may stand still meanwhile.
+pub struct MapReader {
+    /// What was read so far.
+    pub map: SyncMap
+    priv text: str
+    priv at: u64
+    /// The numbers of the word it is at, and how many of them there are.
+    priv nums: [i64; 6]
+    priv have: u64
+}
+
+pub fn MapReader.new(move text: str) -> MapReader {
     let m = SyncMap.new()
     m.upto_ms = number_after(text, "\"upto\":")
     m.total_ms = number_after(text, "\"total\":")
@@ -79,30 +97,36 @@ pub fn SyncMap.parse(text: str) -> SyncMap {
         m.text = rest[0..rest.find("\"") ?? 0u64].clone()
     }
     let at = text.find("\"words\"") ?? text.len()
-    let nums = Vec.new<i64>()
-    let i = at
-    let n = text.len()
-    while i < n {
-        let c = text.byte(i)
+    MapReader { map: m, text, at, nums: [0i64; 6], have: 0u64 }
+}
+
+/// Reads about `bytes` more; true at the end.
+pub fn MapReader.more(mut r: MapReader, bytes: u64) -> bool {
+    let n = r.text.len()
+    let i = r.at
+    let stop = if bytes < n - i { i + bytes } else { n }
+    while i < stop {
+        let c = r.text.byte(i)
         let neg = c == 45u8
-        if (c >= 48u8 && c <= 57u8) || (neg && i + 1u64 < n && text.byte(i + 1u64) >= 48u8 && text.byte(i + 1u64) <= 57u8) {
+        if (c >= 48u8 && c <= 57u8) || (neg && i + 1u64 < n && r.text.byte(i + 1u64) >= 48u8 && r.text.byte(i + 1u64) <= 57u8) {
             let v = 0i64
             if neg { i = i + 1u64 }
-            while i < n && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
-                v = v * 10i64 + (text.byte(i) - 48u8).to_i64()
+            while i < n && r.text.byte(i) >= 48u8 && r.text.byte(i) <= 57u8 {
+                v = v * 10i64 + (r.text.byte(i) - 48u8).to_i64()
                 i = i + 1u64
             }
-            nums.push(if neg { 0i64 - v } else { v })
+            r.nums[r.have] = if neg { 0i64 - v } else { v }
+            r.have = r.have + 1u64
+            if r.have == 6u64 {
+                r.map.push(r.nums[0].to_u32(), r.nums[1].to_u32(), r.nums[2].to_u32(), r.nums[3].to_u32(), r.nums[4], r.nums[5])
+                r.have = 0u64
+            }
         } else {
             i = i + 1u64
         }
     }
-    let k = 0u64
-    while k + 5u64 < nums.len() {
-        m.push(nums[k].to_u32(), nums[k + 1u64].to_u32(), nums[k + 2u64].to_u32(), nums[k + 3u64].to_u32(), nums[k + 4u64], nums[k + 5u64])
-        k = k + 6u64
-    }
-    m
+    r.at = i
+    i >= n
 }
 
 /// Shorter stretches than this, on their own, are chance matches.

@@ -119,6 +119,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         if !reading {
             if !going(s) && !s.case.broken && s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
             changed = tend_shelves(mut win, mut s) || changed
+            // Weaving takes longer than a frame, so it is done while nothing moves.
+            if s.book.len() == 0u64 && !s.waiting && !s.case.busy && !stirring(s) { changed = weave(mut win, mut s) || look_ahead(mut s) || changed }
         } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
             s.covers[s.open_ix].flat_tried = true
             if load_thumb(s.items[s.open_ix]) is .Some(t) {
@@ -131,7 +133,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         if reading && s.book[0].has_text() && s.art.book != s.open_ix + 1u64 {
             if !s.art.image.is_none() { win.release_image(s.art.image) }
             s.art = CoverArt { book: s.open_ix + 1u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }
-            if load_cover(s.items[s.open_ix]) is .Some(t) {
+            if cover_ahead(mut s) is .Some(t) {
                 s.art.image = win.upload_image(t.rgba, t.w.to_u64(), t.h.to_u64())
                 s.art.ratio = t.h.to_f32() / t.w.to_f32()
                 s.art.cloth = cover_edge(t)
@@ -328,8 +330,29 @@ priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, s: App) needs { ui.WindowH
 
 priv fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { std.os.Libc, redwell.touch.Screen, redwell.system.Native, std.sys.Clock, std.sys.Net, ui.WindowHost, redwell.scene.Easel, Reader, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let more = r.next(mut s, declare, draw, update)
-    if more { feel(mut r, mut s); settle(mut r, mut s) }
+    if more { feel(mut r, mut s); settle(mut r, mut s); note_open(mut s) }
     more
+}
+
+/// Notes the book that is open in the file named by REDWELL_REOPEN, so that the next start opens it
+/// again: a page in a browser is easily loaded anew.
+priv fn note_open(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    let now = if reading(s) { s.open_ix + 1u64 } else { 0u64 }
+    if now == s.noted { return }
+    s.noted = now
+    let .Some(path) = std.sys.Env.var("REDWELL_REOPEN") else { return }
+    if now == 0u64 { std.sys.Fs.remove(path) ?? () }
+    else { let _ = redwell.library.write_file(path, if s.items[s.open_ix].text.is_empty() { s.items[s.open_ix].audio } else { s.items[s.open_ix].text }) }
+}
+
+/// What to open at the start: what was asked for, or else what was open last.
+priv fn to_open(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = args.clone()
+    if out.len() == 0u64 && std.sys.Env.var("REDWELL_REOPEN") is .Some(path) {
+        let book = (std.sys.Fs.read_text(path) ?? "").trim().clone()
+        if !book.is_empty() && (std.sys.Fs.exists(book) ?? false) { out.push(book) }
+    }
+    out
 }
 
 priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
@@ -474,7 +497,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
         desk.close()
         return 0u8
     }
-    let begin = redwell.library.start(if shot { Vec.new<str>() } else { args.clone() })
+    let begin = redwell.library.start(if shot { Vec.new<str>() } else { to_open(args) })
     for u in begin.unknown { std.sys.Stdio.eprintln("redwell: not a folder or a book: ${u}") }
     let theme_path = redwell.theme.file_path()
     // Off-screen shots can use their own settings file, so checking a look never changes yours.
@@ -485,7 +508,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
     let s = App {
         desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false, low: false }, silk: Silk.none(), order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-        reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        ahead: Vec.new<Ahead>(), coming: Vec.new<redwell.session.Session>(), reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_on: false, drag_used: false, drag_undone: false, drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64

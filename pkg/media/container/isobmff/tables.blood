@@ -78,6 +78,9 @@ priv struct Mp4SampleTables {
     pub constant_size: u32 = 0
     pub sample_count: u32 = 0
     pub sample_sizes: Vec<u32>
+    /// The sizes as they lie in the file, when they are wanted so.
+    pub packed: bool = false
+    pub packed_sizes: Vec<u8>
     pub chunk_offsets: Vec<u64>
     pub has_stss: bool = false
     pub sync_samples: Vec<u32>
@@ -92,6 +95,7 @@ priv fn mp4_sample_tables_empty() -> Mp4SampleTables {
         ctts: []
         stsc: []
         sample_sizes: []
+        packed_sizes: []
         chunk_offsets: []
         sync_samples: []
         sdtp: []
@@ -168,6 +172,14 @@ priv fn mp4_parse_stsz(
     let sample_count = std.bytes.load_u32_be(data, p0 + 4)
     if sample_size == 0 {
         mp4_check_table_entries(sample_count.to_u64(), 4, end - (p0 + 8), limits)?
+        if tables.packed {
+            let raw = Vec.with_capacity_u8(sample_count.to_u64() * 4)
+            raw.push_bytes(data[p0 + 8..p0 + 8 + sample_count.to_u64() * 4])
+            tables.constant_size = 0
+            tables.sample_count = sample_count
+            tables.packed_sizes = move raw
+            return
+        }
         let sizes: Vec<u32> = Vec.with_capacity(sample_count.to_u64())
         let p = p0 + 8
         for _ in 0..sample_count {
