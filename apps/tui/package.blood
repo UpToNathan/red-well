@@ -1,7 +1,7 @@
 /// Red Well terminal app: a view over the shared session.
 Package {
     name: "redwell.tui"
-    version: "0.1.7"
+    version: "0.1.8"
     src: "."
     ffi: Ffi {}
     deps: [
