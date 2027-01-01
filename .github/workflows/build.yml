@@ -41,7 +41,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Test
-        run: blood test pkg/bus pkg/epub pkg/far pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/secure pkg/server pkg/settings pkg/sync pkg/theme pkg/touch pkg/wire
+        run: blood test pkg/bus pkg/epub pkg/far pkg/layout pkg/library pkg/link pkg/linker pkg/pairing pkg/remote pkg/secure pkg/server pkg/session pkg/settings pkg/sync pkg/syncjob pkg/theme pkg/touch pkg/voice pkg/wire
 
       - name: Build
         run: |
