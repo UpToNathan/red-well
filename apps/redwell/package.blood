@@ -1,7 +1,7 @@
 /// The Red Well program: both apps behind one command.
 Package {
     name: "redwell"
-    version: "0.1.6"
+    version: "0.1.8"
     src: "."
     entry: "redwell.main"
     ffi: Ffi {}

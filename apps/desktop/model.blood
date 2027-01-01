@@ -231,11 +231,19 @@ fn take_size(mut s: App, w: f32, h: f32, scale: f32) -> bool {
     s.w = w
     s.h = h
     s.case.dots = dots
-    // A page in the air was laid out for the old size: it lands at once, where it was going.
+    // A page in the air was laid out for the old size: it lands at once, where it was going. One still
+    // in the hand goes back: the window was moved, not the page.
     if s.turning.len() > 0u64 {
-        if s.turning[0].dragging { drop_page(mut s); s.drag_on = false; s.drag_used = true }
+        if s.turning[0].dragging && s.book.len() > 0u64 {
+            s.book[0].place = s.drag_before
+            s.book[0].follow = s.drag_follow
+        }
         s.turning.clear()
     }
+    s.drag_on = false
+    s.drag_used = true
+    s.drag_dx = 0.0
+    if s.want_turn == 2i64 || s.want_turn == -2i64 { s.want_turn = 0i64 }
     s.wheel = 0.0
     true
 }
@@ -438,6 +446,8 @@ priv fn on_page(mut s: App, kind: u8, x: f32, y: f32, dx: f32) needs { redwell.a
     }
     s.drag_on = false
     if s.turning.len() > 0u64 && s.turning[0].dragging { drop_page(mut s); return }
+    // The hand came down on another page or another size than it leaves: it meant nothing here.
+    if s.drag_used { return }
     if kind == 2u8 && s.settings.turn() == redwell.settings.Turn.None && (s.drag_dx > 40.0 || s.drag_dx < -40.0) {
         s.want_turn = if s.drag_dx < 0.0 { 1i64 } else { -1i64 }
         return
@@ -575,6 +585,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.os.Libc, red
             if s.book.len() > 0u64 {
                 s.book[0].play_as(s.settings.speed, s.settings.volume)
                 s.book[0].tick()
+                if s.turning.len() == 0u64 || !s.turning[0].dragging { s.reader.rejoin(mut s.book[0]) }
                 if s.book[0].playing && s.front.len() > 0u64 && s.front[0].stage == Stage.Shut { swing(mut s, true) }
             }
             heed(mut s, mut c)

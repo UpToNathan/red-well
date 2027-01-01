@@ -68,8 +68,24 @@ priv fn page_place(r: Reader, p: u64) -> Place {
     Place { sec: r.sec.to_u32() }
 }
 
+/// Follows the voice again once it reads on the pages showing: after paging away, by turning back to
+/// it or by letting it catch up. Otherwise another page size could part the two. Call after `tick`.
+pub fn Reader.rejoin(r: Reader, mut s: Session) needs { redwell.audio.AudioSink } {
+    if s.follow || !s.playing || !r.ready { return }
+    let .Some(w) = s.spoken_soon() else { return }
+    if r.shows(w.sec, w.blk, w.bs) { s.follow = true }
+}
+
+/// Whether a place in the text is on the pages showing.
+priv fn Reader.shows(r: Reader, sec: u32, blk: u32, off: u32) -> bool {
+    if sec.to_u64() != r.sec || r.pages.len() == 0u64 { return false }
+    let p = redwell.layout.page_of(r.pages, blk, off)
+    p >= r.page && p < r.page + r.step
+}
+
 /// Turns the page by hand (`dir` 1 or -1), crossing into the next or previous section. Stops the
-/// page from following the voice until playback is started again or the reader returns to it.
+/// page from following the voice until the voice reads on the pages showing, playback is started
+/// again, or the reader returns to it.
 /// False at either end of the book.
 pub fn Reader.turn(mut r: Reader, mut s: Session, dir: i64, measure: |view str, u8| -> f32) -> bool {
     if !r.ready { return false }

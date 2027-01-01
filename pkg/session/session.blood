@@ -282,11 +282,15 @@ pub fn Session.go_back(mut s: Session) -> bool {
     true
 }
 
+/// The word being read, a little ahead of the voice, so the next page is there when its first word is.
+fn Session.spoken_soon(s: Session) -> Option<Spoken> needs { redwell.audio.AudioSink } {
+    s.spoken_at(s.position_ms() + 350u64 * s.speed.to_u64() / 100u64)
+}
+
 /// Moves to the page being read, when the reader is following the voice.
 priv fn Session.keep_up(mut s: Session) needs { redwell.audio.AudioSink } {
     if !s.follow { return }
-    // A little ahead of the voice, so the next page is there when its first word is read.
-    if s.spoken_at(s.position_ms() + 350u64 * s.speed.to_u64() / 100u64) is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
+    if s.spoken_soon() is .Some(w) { s.place = Place { sec: w.sec, blk: w.blk, off: w.bs } }
 }
 
 /// Looks as if it were playing at `ms`, without sound: for recording the app frame by frame.
