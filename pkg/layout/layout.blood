@@ -228,56 +228,81 @@ priv fn place_picture(mut f: Flow, pic: redwell.text.Picture, blk: u32, spec: Sp
 /// Breaks `sec` into pages. `measure(text, look)` is the width of one word. Always returns at
 /// least one page.
 pub fn paginate(sec: redwell.text.Section, spec: Spec, measure: |view str, u8| -> f32) -> Vec<Page> {
+    let l = Layout.new(spec)
+    while !l.more(sec, std.u64.MAX, measure) {}
+    Layout.pages(move l)
+}
+
+/// The same a piece at a time, for where nothing may stand still meanwhile.
+pub struct Layout {
+    pub spec: Spec
+    priv f: Flow
+    /// The block to place next, and whether a paragraph came before it.
+    priv b: u64
+    priv prev_para: bool
+}
+
+pub fn Layout.new(spec: Spec) -> Layout {
     let f = Flow { pages: Vec.new<Page>(), y: 0.0 }
     new_page(mut f)
-    let prev_para = false
-    let b = 0u64
-    while b < sec.blocks.len() {
-        if sec.blocks[b].picture is .Some(pic) {
+    Layout { spec, f, b: 0u64, prev_para: false }
+}
+
+pub fn Layout.pages(move l: Layout) -> Vec<Page> {
+    let Layout { f, .. } = move l
+    f.pages
+}
+
+/// Places about `words` more; true when the section is done.
+pub fn Layout.more(mut l: Layout, sec: redwell.text.Section, words: u64, measure: |view str, u8| -> f32) -> bool {
+    let left_over = words
+    while l.b < sec.blocks.len() && left_over > 0u64 {
+        if sec.blocks[l.b].picture is .Some(pic) {
             // Room around a picture, except between two of them.
-            if f.y > 0.0 && b > 0u64 && !(sec.blocks[b - 1u64].kind is .Picture) { f.y = f.y + spec.line_h }
-            place_picture(mut f, pic, b.to_u32(), spec, sec.blocks[b].align)
-            if b + 1u64 < sec.blocks.len() && !(sec.blocks[b + 1u64].kind is .Picture) { f.y = f.y + spec.line_h }
-            prev_para = false
-            b = b + 1u64
+            if l.f.y > 0.0 && l.b > 0u64 && !(sec.blocks[l.b - 1u64].kind is .Picture) { l.f.y = l.f.y + l.spec.line_h }
+            place_picture(mut l.f, pic, l.b.to_u32(), l.spec, sec.blocks[l.b].align)
+            if l.b + 1u64 < sec.blocks.len() && !(sec.blocks[l.b + 1u64].kind is .Picture) { l.f.y = l.f.y + l.spec.line_h }
+            l.prev_para = false
+            l.b = l.b + 1u64
             continue
         }
-        let heading = sec.blocks[b].kind is .Heading
-        let line_h = if heading { spec.heading_line_h } else { spec.line_h }
-        let gap = sec.blocks[b].gap && !heading
-        if f.y > 0.0 { f.y = f.y + (if heading { spec.heading_gap } else if gap { spec.line_h } else { spec.para_gap }) }
+        let heading = sec.blocks[l.b].kind is .Heading
+        let line_h = if heading { l.spec.heading_line_h } else { l.spec.line_h }
+        let gap = sec.blocks[l.b].gap && !heading
+        if l.f.y > 0.0 { l.f.y = l.f.y + (if heading { l.spec.heading_gap } else if gap { l.spec.line_h } else { l.spec.para_gap }) }
         // Keep a heading with at least two lines of what follows.
-        if heading && f.y > 0.0 && f.y + line_h + spec.heading_gap + spec.line_h * 2.0 > spec.height { new_page(mut f) }
-        let space = if heading { measure(" ", redwell.text.HEADING) } else { spec.space }
-        let align = if heading && sec.blocks[b].align is .Natural { redwell.text.Align.Center } else { sec.blocks[b].align }
-        let indent = if !heading && prev_para && !gap && align is .Natural { spec.indent } else { 0.0 }
-        let frags = fragments(sec.blocks[b], measure)
-        let ends = break_lines(frags, spec.width, indent, space, spec.justify && align is .Natural)
+        if heading && l.f.y > 0.0 && l.f.y + line_h + l.spec.heading_gap + l.spec.line_h * 2.0 > l.spec.height { new_page(mut l.f) }
+        let space = if heading { measure(" ", redwell.text.HEADING) } else { l.spec.space }
+        let align = if heading && sec.blocks[l.b].align is .Natural { redwell.text.Align.Center } else { sec.blocks[l.b].align }
+        let indent = if !heading && l.prev_para && !gap && align is .Natural { l.spec.indent } else { 0.0 }
+        let frags = fragments(sec.blocks[l.b], measure)
+        let ends = break_lines(frags, l.spec.width, indent, space, l.spec.justify && align is .Natural)
         let n = ends.len()
+        left_over = left_over - std.num.min(left_over, frags.len() + 1u64)
         let k = 0u64
         while k < n {
             let left = n - k
-            let room = std.f32.floor(std.num.max<f32>(spec.height - f.y + 0.01, 0.0) / line_h).to_u64()
+            let room = std.f32.floor(std.num.max<f32>(l.spec.height - l.f.y + 0.01, 0.0) / line_h).to_u64()
             let take = std.num.min(left, room)
             // Never leave one line of a paragraph alone at the foot or the head of a page.
             if take < left && !heading {
                 if left - take == 1u64 { take = std.num.max(take, 1u64) - 1u64 }
                 if take == 1u64 && k == 0u64 { take = 0u64 }
             }
-            if take == 0u64 && f.y == 0.0 { take = std.num.min(left, std.num.max(room, 1u64)) }
+            if take == 0u64 && l.f.y == 0.0 { take = std.num.min(left, std.num.max(room, 1u64)) }
             let stop = k + take
             while k < stop {
                 let from = if k == 0u64 { 0u64 } else { ends[k - 1u64] }
-                place_line(mut f, frags, from, ends[k], b.to_u32(), spec, space, line_h, if k == 0u64 { indent } else { 0.0 }, align)
+                place_line(mut l.f, frags, from, ends[k], l.b.to_u32(), l.spec, space, line_h, if k == 0u64 { indent } else { 0.0 }, align)
                 k = k + 1u64
             }
-            if k < n { new_page(mut f) }
+            if k < n { new_page(mut l.f) }
         }
-        if heading { f.y = f.y + spec.heading_gap }
-        prev_para = !heading
-        b = b + 1u64
+        if heading { l.f.y = l.f.y + l.spec.heading_gap }
+        l.prev_para = !heading
+        l.b = l.b + 1u64
     }
-    f.pages
+    l.b >= sec.blocks.len()
 }
 
 /// Index of the page showing byte `off` of block `blk` (the last page that starts at or before it).
@@ -432,5 +457,20 @@ test "a place stays on the page whatever size the page is" {
                 off = off + 13u64
             }
         }
+    }
+}
+
+test "a section laid out in pieces comes out the same" {
+    let spec = Spec { width: 16.0, height: 4.0, line_h: 1.0, indent: 2.0, para_gap: 0.0, heading_line_h: 1.0, heading_gap: 1.0, space: 1.0 }
+    let want = paginate(sample(), spec, cells)
+    let l = Layout.new(spec)
+    let rounds = 1u64
+    while !l.more(sample(), 1u64, cells) { rounds = rounds + 1u64 }
+    let got = Layout.pages(move l)
+    assert rounds == 3u64
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i].words.len() == want[i].words.len()
+        for k in 0u64..want[i].words.len() { assert got[i].words[k].x == want[i].words[k].x && got[i].words[k].y == want[i].words[k].y && got[i].words[k].bs == want[i].words[k].bs }
     }
 }

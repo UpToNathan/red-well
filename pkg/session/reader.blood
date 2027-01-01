@@ -14,23 +14,117 @@ pub struct Reader {
     pub laid: u64 = 0u64
     spec: redwell.layout.Spec
     ready: bool
+    /// What the pages were laid out for.
+    priv laid_for: redwell.layout.Spec
+    /// Sections that are laid out already, and zero or one that is being laid out.
+    priv ahead: Vec<Laid>
+    priv laying: Vec<redwell.layout.Layout>
+    priv laying_sec: u64
 }
+
+priv struct Laid { sec: u64, spec: redwell.layout.Spec, pages: Vec<redwell.layout.Page> }
+
+/// Pages next to those showing.
+pub struct Spread { pub sec: u64, pub pages: Vec<redwell.layout.Page> }
 
 pub fn Reader.new() -> Reader {
     Reader {
         sec: 0u64, pages: Vec.new<redwell.layout.Page>(), page: 0u64, step: 1u64, ready: false
+        ahead: Vec.new<Laid>(), laying: Vec.new<redwell.layout.Layout>(), laying_sec: 0u64
         spec: redwell.layout.Spec { width: 0.0, height: 0.0, line_h: 1.0, indent: 0.0, para_gap: 0.0, heading_line_h: 1.0, heading_gap: 0.0, space: 1.0 }
+        laid_for: redwell.layout.Spec { width: 0.0, height: 0.0, line_h: 1.0, indent: 0.0, para_gap: 0.0, heading_line_h: 1.0, heading_gap: 0.0, space: 1.0 }
     }
 }
 
 priv fn section_len(s: Session) -> u64 { if s.has_text() { s.text[0].sections.len() } else { 0u64 } }
 
 priv fn load(mut r: Reader, s: Session, sec: u64, measure: |view str, u8| -> f32) {
-    r.pages = redwell.layout.paginate(s.text[0].sections[sec], r.spec, measure)
+    // What was showing is likely to be turned back to.
+    if r.ready && r.pages.len() > 0u64 { r.ahead.push(Laid { sec: r.sec, spec: r.laid_for, pages: std.mem.replace(mut r.pages, Vec.new<redwell.layout.Page>()) }) }
+    r.pages = match r.take_laid(sec) { .Some(p) => p, .None => redwell.layout.paginate(s.text[0].sections[sec], r.spec, measure) }
+    r.laid_for = r.spec
     r.sec = sec
     r.link = .None
     r.ready = true
     r.laid = r.laid + 1u64
+}
+
+priv fn Reader.take_laid(mut r: Reader, sec: u64) -> Option<Vec<redwell.layout.Page>> {
+    for i in 0u64..r.ahead.len() {
+        if r.ahead[i].sec == sec && r.ahead[i].spec == r.spec {
+            let l = try { r.ahead.remove(i)? } catch { _ => return .None }
+            return .Some(l.pages)
+        }
+    }
+    .None
+}
+
+priv fn Reader.has_laid(r: Reader, sec: u64, spec: redwell.layout.Spec) -> bool {
+    if r.ready && r.sec == sec && r.laid_for == spec { return true }
+    for l in r.ahead { if l.sec == sec && l.spec == spec { return true } }
+    false
+}
+
+/// How many words are laid out at once: about a millisecond's worth.
+priv const PIECE: u64 = 300u64
+
+/// Lays out a piece of a section that is likely to be shown soon: the one of the session's place, the
+/// next, the one before. True while there is more of them.
+pub fn Reader.look_ahead(mut r: Reader, s: Session, spec: redwell.layout.Spec, measure: |view str, u8| -> f32) -> bool {
+    if section_len(s) == 0u64 { return false }
+    let here = if r.ready { r.sec } else { s.place.sec.to_u64() }
+    let want = here
+    if r.has_laid(here, spec) {
+        want = s.section_beside(here, 1i64) ?? here
+        if r.has_laid(want, spec) { want = s.section_beside(here, 0i64 - 1i64) ?? here }
+        if r.has_laid(want, spec) { return false }
+    }
+    if r.laying.len() == 0u64 || r.laying_sec != want || r.laying[0].spec != spec {
+        r.laying.clear()
+        r.laying.push(redwell.layout.Layout.new(spec))
+        r.laying_sec = want
+    }
+    if !r.laying[0].more(s.text[0].sections[want], PIECE, measure) { return true }
+    let l = try { r.laying.pop()? } catch { _ => return false }
+    // Only neighbours are kept.
+    let kept = Vec.new<Laid>()
+    for old in move std.mem.replace(mut r.ahead, Vec.new<Laid>()) { if old.spec == spec && old.sec + 2u64 >= here && old.sec <= here + 2u64 { kept.push(move old) } }
+    kept.push(Laid { sec: want, spec, pages: redwell.layout.Layout.pages(move l) })
+    r.ahead = kept
+    true
+}
+
+/// Whether the section of the session's place is laid out.
+pub fn Reader.laid_out(r: Reader, s: Session, spec: redwell.layout.Spec) -> bool { section_len(s) == 0u64 || r.has_laid(s.place.sec.to_u64(), spec) }
+
+/// The next section that holds something, or the one before.
+priv fn Session.section_beside(s: Session, sec: u64, dir: i64) -> Option<u64> {
+    let n = sec
+    loop {
+        if dir > 0i64 { n = n + 1u64; if n >= section_len(s) { return .None } }
+        else { if n == 0u64 { return .None }; n = n - 1u64 }
+        if s.text[0].sections[n].blocks.len() > 0u64 { return .Some(n) }
+    }
+}
+
+/// The pages that the next turn shows, if they are laid out: on for `dir` > 0, or back.
+pub fn Reader.beside(r: Reader, s: Session, dir: i64) -> Option<Spread> {
+    if !r.ready { return .None }
+    if dir > 0i64 && r.page + r.step < r.pages.len() { return .Some(copied(r.sec, r.pages, r.page + r.step, r.step)) }
+    if dir < 0i64 && r.page >= r.step { return .Some(copied(r.sec, r.pages, r.page - r.step, r.step)) }
+    let sec = s.section_beside(r.sec, dir)?
+    for l in r.ahead {
+        if l.sec != sec || l.spec != r.spec { continue }
+        let last = l.pages.len() - 1u64
+        return .Some(copied(sec, l.pages, if dir > 0i64 { 0u64 } else { last - last % r.step }, r.step))
+    }
+    .None
+}
+
+priv fn copied(sec: u64, all: Vec<redwell.layout.Page>, from: u64, n: u64) -> Spread {
+    let pages = Vec.new<redwell.layout.Page>()
+    for i in from..std.num.min(from + n, all.len()) { pages.push(redwell.layout.Page { words: all[i].words.clone() }) }
+    Spread { sec, pages }
 }
 
 /// Shows the page holding the session's place, re-flowing only when the section or page size
@@ -57,7 +151,7 @@ pub fn Reader.fit(mut r: Reader, s: Session, spec: redwell.layout.Spec, step: u6
 pub fn Reader.fits(r: Reader, spec: redwell.layout.Spec, step: u64) -> bool { r.ready && r.spec == spec && r.step == step }
 
 /// Lays the section out again at the next `fit`: for changes `Spec` cannot show, like a new font.
-pub fn Reader.refit(mut r: Reader) { r.ready = false }
+pub fn Reader.refit(mut r: Reader) { r.ready = false; r.ahead.clear(); r.laying.clear() }
 
 /// First text position shown on page `p`.
 priv fn page_place(r: Reader, p: u64) -> Place {
@@ -93,9 +187,7 @@ pub fn Reader.turn(mut r: Reader, mut s: Session, dir: i64, measure: |view str, 
         if r.page + r.step < r.pages.len() {
             r.page = r.page + r.step
         } else {
-            let n = r.sec + 1u64
-            while n < section_len(s) && s.text[0].sections[n].blocks.len() == 0u64 { n = n + 1u64 }
-            if n >= section_len(s) { return false }
+            let .Some(n) = s.section_beside(r.sec, 1i64) else { return false }
             load(mut r, s, n, measure)
             r.page = 0u64
         }
@@ -103,12 +195,7 @@ pub fn Reader.turn(mut r: Reader, mut s: Session, dir: i64, measure: |view str, 
         if r.page >= r.step {
             r.page = r.page - r.step
         } else {
-            let n = r.sec
-            loop {
-                if n == 0u64 { return false }
-                n = n - 1u64
-                if s.text[0].sections[n].blocks.len() > 0u64 { break }
-            }
+            let .Some(n) = s.section_beside(r.sec, 0i64 - 1i64) else { return false }
             load(mut r, s, n, measure)
             let last = r.pages.len() - 1u64
             r.page = last - last % r.step

@@ -50,6 +50,15 @@ export class Files {
     return null
   }
 
+  /** Whether a file is still on its way, for those who would rather not wait for it. Asking brings it. */
+  coming(f) {
+    if (!f?.room || f.bytes) return false
+    const flag = new Int32Array(f.room, 0, 1), n = Atomics.load(flag, 0)
+    if (n === 1) return false
+    if (!f.asked || n < 0) { f.asked = true; Atomics.compareExchange(flag, 0, -1, 0); this.want({ path: f.path }) }
+    return true
+  }
+
   /** Whether part `n` of an audiobook is here. If not it is asked for, and so are the ones after it. */
   have(f, n) {
     const last = Math.ceil(f.size / PART)
@@ -68,6 +77,7 @@ export class Files {
 
   stat(path, out) {
     const p = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
+    if (p.endsWith('.coming')) return this.coming(this.at.get(p.slice(0, -7))) ? (out.fill(0n), 1) : NOENT
     const f = this.at.get(p)
     if (f) { out[0] = BigInt(f.size); out[1] = BigInt(f.ms) * 1000000n; out[2] = BigInt(f.front || f.size); return 1 }
     if (this.folders.has(p)) { out[0] = 0n; out[1] = 0n; out[2] = 0n; return 2 }

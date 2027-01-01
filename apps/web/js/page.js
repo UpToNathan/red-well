@@ -106,7 +106,7 @@ const bring = path => {
         if (!r.ok) throw r.status
         const b = new Uint8Array(await (f.index ? new Response(r.body.pipeThrough(new DecompressionStream('gzip'))) : r).arrayBuffer())
         if (b.length !== to.length) throw b.length
-        to.set(b); Atomics.store(flag, 0, 1); Atomics.notify(flag, 0)
+        to.set(b); Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); wake(ctl)
         return
       } catch { await new Promise(ok => setTimeout(ok, 300 << t)) }
     }

@@ -40,9 +40,9 @@ priv fn mp4_unpack_sizes(mut t: Mp4SampleTables) {
     t.packed_sizes = []
 }
 
-priv fn mp4_pack(t: Mp4SampleTables, stream_index: u32, time_offset: i64, file_len: u64) -> Mp4Packed fails { media.core.Error } {
+priv fn mp4_pack(mut t: Mp4SampleTables, stream_index: u32, time_offset: i64, file_len: u64) -> Mp4Packed fails { media.core.Error } {
     let count = t.sample_count.to_u64()
-    let sizes = t.packed_sizes.clone()
+    let sizes = std.mem.replace(mut t.packed_sizes, [])
     if t.constant_size == 0 && sizes.len() != count * 4 {
         // A compact table (`stz2`) was read one by one.
         if t.sample_sizes.len() != count { fail .Malformed }
@@ -79,7 +79,7 @@ priv fn mp4_pack(t: Mp4SampleTables, stream_index: u32, time_offset: i64, file_l
     if at < count { times.push(Mp4TimeRun { sample: at, dts, delta: 0 }) }
     let _ = mp4_checked_add_i64(dts, time_offset)?
     let p = Mp4Packed {
-        count, constant: t.constant_size, sizes, chunks: t.chunk_offsets.clone(), runs, times, stream_index, time_offset
+        count, constant: t.constant_size, sizes, chunks: std.mem.replace(mut t.chunk_offsets, []), runs, times, stream_index, time_offset
         end_dts: dts, known: 0, known_at: 0
     }
     p.known_at = p.place_of(0)
@@ -186,7 +186,7 @@ test "a packed table says the same as one read out" {
     t.chunk_offsets = [100, 900, 500, 2000, 4000, 7000]
     for i in 0..23u32 { t.sample_sizes.push(10 + i * 300 % 70) }
     let r: Option<(Vec<Mp4Sample>, i64, bool)> = try { mp4_expand_sample_tables(t, mp4_sample_desc_empty(), 0, false, 0 - 2048, 100_000, 1_000, media.core.Limits {})? }
-    let q: Option<Mp4Packed> = try { mp4_pack(t, 0, 0 - 2048, 100_000)? }
+    let q: Option<Mp4Packed> = try { mp4_pack(mut t, 0, 0 - 2048, 100_000)? }
     let .Some(all) = r else { assert false; return }
     let .Some(p) = q else { assert false; return }
     assert p.count == all.0.len()

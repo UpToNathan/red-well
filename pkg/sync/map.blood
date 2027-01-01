@@ -70,63 +70,120 @@ priv fn number_after(text: str, key: str) -> u64 {
 /// Parses the file image written by `to_json` (tolerates whitespace; ignores anything before
 /// the `"words"` key). A malformed tail yields the words parsed so far.
 pub fn SyncMap.parse(text: str) -> SyncMap {
-    let r = MapReader.new(text.clone())
-    while !r.more(std.u64.MAX) {}
-    let MapReader { map, .. } = move r
-    map
+    let r = MapReader.new(.None)
+    r.feed(std.bytes.of_str(text))
+    MapReader.done(move r)
 }
 
 /// Reads a map a piece at a time, for where nothing may stand still meanwhile.
 pub struct MapReader {
     /// What was read so far.
-    pub map: SyncMap
-    priv text: str
-    priv at: u64
-    /// The numbers of the word it is at, and how many of them there are.
+    priv map: SyncMap
+    /// The length of every block, by section, to leave out stray matches: see `without_strays`.
+    priv lens: Option<Vec<Vec<u64>>>
+    /// Where the stretch of words that it is in begins, and how many bytes of text they cover.
+    priv from: u64
+    priv bytes: u64
+    /// Whether the words have begun.
+    priv begun: bool
+    /// The numbers of the word it is at, how many of them there are, and the one it is in.
     priv nums: [i64; 6]
     priv have: u64
+    priv neg: bool
+    priv digits: bool
+    priv value: i64
 }
 
-pub fn MapReader.new(move text: str) -> MapReader {
-    let m = SyncMap.new()
-    m.upto_ms = number_after(text, "\"upto\":")
-    m.total_ms = number_after(text, "\"total\":")
-    let said: Option<u64> = try { text.find("\"text\":\"")? }
-    if said is .Some(from) {
-        let rest = text[from + 8u64..text.len()]
-        m.text = rest[0..rest.find("\"") ?? 0u64].clone()
-    }
-    let at = text.find("\"words\"") ?? text.len()
-    MapReader { map: m, text, at, nums: [0i64; 6], have: 0u64 }
+pub fn MapReader.new(move lens: Option<Vec<Vec<u64>>>) -> MapReader {
+    MapReader { map: SyncMap.new(), lens, from: 0u64, bytes: 0u64, begun: false, nums: [0i64; 6], have: 0u64, neg: false, digits: false, value: 0i64 }
 }
 
-/// Reads about `bytes` more; true at the end.
-pub fn MapReader.more(mut r: MapReader, bytes: u64) -> bool {
-    let n = r.text.len()
-    let i = r.at
-    let stop = if bytes < n - i { i + bytes } else { n }
-    while i < stop {
-        let c = r.text.byte(i)
-        let neg = c == 45u8
-        if (c >= 48u8 && c <= 57u8) || (neg && i + 1u64 < n && r.text.byte(i + 1u64) >= 48u8 && r.text.byte(i + 1u64) <= 57u8) {
-            let v = 0i64
-            if neg { i = i + 1u64 }
-            while i < n && r.text.byte(i) >= 48u8 && r.text.byte(i) <= 57u8 {
-                v = v * 10i64 + (r.text.byte(i) - 48u8).to_i64()
-                i = i + 1u64
-            }
-            r.nums[r.have] = if neg { 0i64 - v } else { v }
-            r.have = r.have + 1u64
-            if r.have == 6u64 {
-                r.map.push(r.nums[0].to_u32(), r.nums[1].to_u32(), r.nums[2].to_u32(), r.nums[3].to_u32(), r.nums[4], r.nums[5])
-                r.have = 0u64
-            }
-        } else {
-            i = i + 1u64
+/// Which text the map is for; known after the first piece.
+pub fn MapReader.text(r: MapReader) -> str { r.map.text.clone() }
+
+/// Reads on. The first piece must hold all that comes before the words.
+pub fn MapReader.feed(mut r: MapReader, piece: [u8]) {
+    let i = 0u64
+    if !r.begun {
+        // No letters beyond the plain ones come before the words.
+        let n = 0u64
+        while n < piece.len && n < 4096u64 && piece[n] < 128u8 { n = n + 1u64 }
+        let head = std.bytes.to_str(piece[0..n]) ?? ""
+        r.map.upto_ms = number_after(head, "\"upto\":")
+        r.map.total_ms = number_after(head, "\"total\":")
+        if (try { head.find("\"text\":\"")? }) is .Ok(from) {
+            let rest = head[from + 8u64..head.len()]
+            r.map.text = rest[0..rest.find("\"") ?? 0u64].clone()
         }
+        i = head.find("\"words\"") ?? piece.len
+        r.begun = true
     }
-    r.at = i
-    i >= n
+    while i < piece.len {
+        let c = piece[i]
+        i = i + 1u64
+        if c >= 48u8 && c <= 57u8 { r.value = r.value * 10i64 + (c - 48u8).to_i64(); r.digits = true; continue }
+        if r.digits { r.number() }
+        r.neg = c == 45u8
+    }
+}
+
+/// A number has ended.
+priv fn MapReader.number(mut r: MapReader) {
+    r.nums[r.have] = if r.neg { 0i64 - r.value } else { r.value }
+    r.have = r.have + 1u64
+    r.value = 0i64
+    r.digits = false
+    if r.have < 6u64 { return }
+    r.have = 0u64
+    let sec = r.nums[0].to_u32()
+    let blk = r.nums[1].to_u32()
+    let bs = r.nums[2].to_u32()
+    let be = r.nums[3].to_u32()
+    let n = r.map.len()
+    if !(r.lens is .None) && n > r.from && !r.map.follows(n - 1u64, sec, blk, bs) { r.end_stretch() }
+    r.bytes = r.bytes + (be - bs).to_u64()
+    r.map.push(sec, blk, bs, be, r.nums[4], r.nums[5])
+}
+
+/// Leaves out the words of the stretch that has ended if they are stray ones.
+priv fn MapReader.end_stretch(mut r: MapReader) {
+    let .Some(lens) = r.lens else { return }
+    let to = r.map.len()
+    if to > r.from && !r.map.belongs(r.from, to, r.bytes, lens) { r.map.cut(r.from) }
+    r.from = r.map.len()
+    r.bytes = 0u64
+}
+
+pub fn MapReader.done(move r: MapReader) -> SyncMap {
+    if r.digits { r.number() }
+    r.end_stretch()
+    let MapReader { map, .. } = move r
+    map
+}
+
+/// Whether a word at `sec`, `blk`, `bs` is close by word `p`, in its block or the next.
+priv fn SyncMap.follows(m: SyncMap, p: u64, sec: u32, blk: u32, bs: u32) -> bool {
+    if sec != m.sec[p] { return false }
+    if blk == m.blk[p] { bs <= m.be[p] + 60u32 } else { blk == m.blk[p] + 1u32 && bs <= 60u32 }
+}
+
+/// Whether the stretch of words `from..to`, which cover `bytes` of text, is no stray match.
+priv fn SyncMap.belongs(m: SyncMap, from: u64, to: u64, bytes: u64, lens: Vec<Vec<u64>>) -> bool {
+    if to - from >= STRAY_WORDS { return true }
+    let room = 0u64
+    let b = m.blk[from].to_u64()
+    let sec = m.sec[from].to_u64()
+    while sec < lens.len() && b <= m.blk[to - 1u64].to_u64() && b < lens[sec].len() { room = room + lens[sec][b]; b = b + 1u64 }
+    bytes * 2u64 >= room
+}
+
+priv fn SyncMap.cut(mut m: SyncMap, n: u64) {
+    m.sec.truncate(n)
+    m.blk.truncate(n)
+    m.bs.truncate(n)
+    m.be.truncate(n)
+    m.t0.truncate(n)
+    m.t1.truncate(n)
 }
 
 /// Shorter stretches than this, on their own, are chance matches.
@@ -146,21 +203,11 @@ pub fn SyncMap.without_strays(m: SyncMap, lens: Vec<Vec<u64>>) -> SyncMap {
         // A stretch goes on while the next timed word is close by, in this block or the next.
         let to = from + 1u64
         let bytes = (m.be[from] - m.bs[from]).to_u64()
-        while to < n && m.sec[to] == m.sec[from] {
-            let p = to - 1u64
-            let near = if m.blk[to] == m.blk[p] { m.bs[to] <= m.be[p] + 60u32 } else { m.blk[to] == m.blk[p] + 1u32 && m.bs[to] <= 60u32 }
-            if !near { break }
+        while to < n && m.follows(to - 1u64, m.sec[to], m.blk[to], m.bs[to]) {
             bytes = bytes + (m.be[to] - m.bs[to]).to_u64()
             to = to + 1u64
         }
-        let keep = to - from >= STRAY_WORDS
-        if !keep {
-            let room = 0u64
-            let b = m.blk[from].to_u64()
-            let sec = m.sec[from].to_u64()
-            while sec < lens.len() && b <= m.blk[to - 1u64].to_u64() && b < lens[sec].len() { room = room + lens[sec][b]; b = b + 1u64 }
-            keep = bytes * 2u64 >= room
-        }
+        let keep = m.belongs(from, to, bytes, lens)
         while from < to {
             if keep { out.push(m.sec[from], m.blk[from], m.bs[from], m.be[from], m.t0[from], m.t1[from]) }
             from = from + 1u64
@@ -230,4 +277,33 @@ test "stray matches go, headings and narration stay" {
     let out = m.without_strays(lens)
     assert out.len() == 14u64
     assert out.sec[0] == 1u32
+}
+
+test "a map read in pieces is the same, without its stray words" {
+    let m = SyncMap.new()
+    m.upto_ms = 5000u64
+    m.total_ms = 9000u64
+    m.text = "ab12"
+    let t = 0i64
+    for w in 0u32..40u32 { m.push(w / 20u32, w % 20u32 / 10u32, w % 10u32 * 6u32, w % 10u32 * 6u32 + 5u32, t, t + 90i64); t = t + 100i64 }
+    m.push(2u32, 0u32, 500u32, 505u32, t, t + 90i64)
+    m.push(3u32, 0u32, 0u32, 5u32, t + 100i64, t + 190i64)
+    m.push(4u32, 3u32, 400u32, 405u32, t + 200i64, 0i64 - 1i64)
+    let lens: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    lens.push([60u64, 60u64])
+    lens.push([60u64, 60u64])
+    lens.push([900u64])
+    lens.push([6u64])
+    lens.push([1u64, 1u64, 1u64, 800u64])
+    let want = m.without_strays(lens)
+    assert want.len() == 41u64
+    let raw = m.to_json()
+    for size in [raw.len(), 100u64, 61u64] {
+        let r = MapReader.new(.Some(lens.clone()))
+        let at = 0u64
+        while at < raw.len() { let to = std.num.min(at + size, raw.len()); r.feed(raw[at..to]); at = to }
+        let got = MapReader.done(move r)
+        assert got.t0 == want.t0 && got.t1 == want.t1 && got.sec == want.sec && got.blk == want.blk && got.bs == want.bs && got.be == want.be
+        assert got.text == "ab12" && got.upto_ms == 5000u64 && got.total_ms == 9000u64
+    }
 }

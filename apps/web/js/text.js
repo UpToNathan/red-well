@@ -27,7 +27,9 @@ export class Fonts {
     self.fonts.add(face)
     const r = { name, css: `${name}, ${f.family.includes('Serif') ? 'serif' : 'sans-serif'}`, ...heights(new Uint8Array(bytes)) }
     this.ready.set(f, r)
-    return face.load()
+    // A browser takes long over the first words in a face, so they are measured now and not in the middle
+    // of something that moves.
+    return face.load().then(() => { this.font = ''; this.ctx.font = `20px ${r.css}`; this.ctx.measureText('The quick brown fox, “jumps” over—the lazy dog’s 0123456789?!') })
   }
   /** The file for a family's name, or for a path. `weight` from 0 to 3. */
   find(spec, weight) {

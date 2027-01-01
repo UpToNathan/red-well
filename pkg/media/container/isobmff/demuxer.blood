@@ -638,7 +638,7 @@ priv fn mp4_demuxer_parse(data: [u8], file_len: u64, options: DemuxOptions) -> M
         let packed: Vec<Mp4Packed> = []
         if rt.tables.packed && kind is .Audio && !is_chap && mp4_stays_packed(rt.desc, rt.tables) {
             if rt.tables.sample_count.to_u64() > rem_budget { fail .LimitExceeded }
-            packed.push(mp4_pack(rt.tables, next_idx, time_offset, file_len)?)
+            packed.push(mp4_pack(mut rt.tables, next_idx, time_offset, file_len)?)
         } else { mp4_unpack_sizes(mut rt.tables) }
         let none: Vec<Mp4Sample> = []
         let (samples, next_raw_dts, has_b) = if packed.len() > 0 { (move none, packed[0].end_dts, false) } else {

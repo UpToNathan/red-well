@@ -402,41 +402,58 @@ priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Ve
 /// Opens an EPUB and extracts its reading order as blocks of text and pictures.
 pub fn Epub.open(path: str) -> Epub needs { std.sys.Fs } fails { EpubError } {
     let r = EpubReader.open(path)?
-    while !r.more() {}
-    EpubReader.done(move r)
+    while !r.more()? {}
+    EpubReader.done(move r)?
 }
 
-/// Reads an EPUB a document at a time, for where nothing may stand still meanwhile.
+/// Reads an EPUB a piece at a time, for where nothing may stand still meanwhile.
 pub struct EpubReader {
+    priv path: str
+    /// The file as far as it is read, and how long it is.
+    priv raw: std.bytes.Bytes
+    priv size: u64
     priv opf: Opf
     /// What its table of contents calls each document.
     priv names: Map<str, str>
-    priv rd: Reading
+    /// Zero or one: what it is read with once the whole file is there.
+    priv rd: Vec<Reading>
     priv sections: Vec<redwell.text.Section>
     /// The document to read next, by its place in the spine.
     priv next: u64
 }
 
+/// How much of the file is read at once.
+priv const PIECE: u64 = 1_048_576
+
 pub fn EpubReader.open(path: str) -> EpubReader needs { std.sys.Fs } fails { EpubError } {
-    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail .Io }
-    let a = try { zip.Archive.from_bytes(raw)? } catch { _ => fail .BadZip }
-    let opf = read_opf(a, rootfile_path(a)?)?
-    // Without a readable table of contents, a section is named by its first heading.
-    let names = try { read_ncx(a, opf.ncx)? } catch { _ => Map.new<str, str>() }
-    let rd = Reading { file: move a, sheets: Vec.new<Map<str, Rule>>(), sheet_at: Map.new<str, u64>(), marks: Map.new<str, Target>() }
-    EpubReader { opf, names, rd, sections: Vec.new<redwell.text.Section>(), next: 0u64 }
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => fail .Io }
+    EpubReader {
+        path: path.clone(), raw: std.bytes.Bytes.with_capacity(size), size
+        opf: Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "" }
+        names: Map.new<str, str>(), rd: Vec.new<Reading>(), sections: Vec.new<redwell.text.Section>(), next: 0u64
+    }
 }
 
-/// Reads the next document; true when there is none left.
-pub fn EpubReader.more(mut r: EpubReader) -> bool {
+/// Reads the next piece of the file or the next document; true when there is none left.
+pub fn EpubReader.more(mut r: EpubReader) -> bool needs { std.sys.Fs } fails { EpubError } {
+    if r.rd.len() == 0u64 {
+        if r.raw.len() < r.size { r.read_piece()?; return false }
+        let a = try { zip.Archive.from_bytes(r.raw.view_of())? } catch { _ => fail .BadZip }
+        r.raw = std.bytes.Bytes.new()
+        r.opf = read_opf(a, rootfile_path(a)?)?
+        // Without a readable table of contents, a section is named by its first heading.
+        r.names = try { read_ncx(a, r.opf.ncx)? } catch { _ => Map.new<str, str>() }
+        r.rd.push(Reading { file: move a, sheets: Vec.new<Map<str, Rule>>(), sheet_at: Map.new<str, u64>(), marks: Map.new<str, Target>() })
+        return false
+    }
     if r.next >= r.opf.spine.len() { return true }
     let p = r.opf.spine[r.next].clone()
     r.next = r.next + 1u64
     // A missing or unreadable spine item is skipped rather than failing the whole book.
-    let body: Option<Vec<u8>> = try { part(r.rd.file, p)? }
+    let body: Option<Vec<u8>> = try { part(r.rd[0].file, p)? }
     let .Some(bytes) = body else { return false }
     let n = r.sections.len().to_u32()
-    let blocks: Option<Vec<redwell.text.Block>> = try { read_document(mut r.rd, p, n, bytes)? }
+    let blocks: Option<Vec<redwell.text.Block>> = try { read_document(mut r.rd[0], p, n, bytes)? }
     let .Some(bl) = blocks else { return false }
     let title = r.names.lookup(p) ?? ""
     for b in bl { if title.is_empty() && b.kind is .Heading { title = b.text.clone() } }
@@ -444,9 +461,22 @@ pub fn EpubReader.more(mut r: EpubReader) -> bool {
     false
 }
 
-pub fn EpubReader.done(move r: EpubReader) -> Epub {
+priv fn EpubReader.read_piece(mut r: EpubReader) needs { std.sys.Fs } fails { EpubError } {
+    let before = r.raw.len()
+    try {
+        let fd = std.sys.Fs.open(r.path, .Read)?
+        let got = try { std.sys.Fs.read_at(fd, before, std.num.min(PIECE, r.size - before), mut r.raw)? }
+        std.sys.Fs.close(move fd)?
+        match got { .Ok(_) => {}, .Err(_) => fail .Io }
+    } catch { _ => fail .Io }
+    if r.raw.len() == before { fail .Io }
+}
+
+/// The book, once `more` said that it is read.
+pub fn EpubReader.done(move r: EpubReader) -> Epub fails { EpubError } {
     let EpubReader { opf, rd, sections, .. } = move r
-    let Reading { file, marks, .. } = move rd
+    let .Ok(only) = (try { rd.pop()? }) else { fail .BadZip }
+    let Reading { file, marks, .. } = move only
     hide_cover(mut sections, opf.cover, opf.cover_page)
     Epub { title: opf.title, author: opf.author, sections, file, marks }
 }

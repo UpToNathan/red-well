@@ -77,6 +77,11 @@ onmessage = async ({ data: start }) => {
   }
   for (const [path] of fontBytes) await faceIn(path)
   let sprites = new Map(), ax = 2, ay = 2, rowH = 0, stageFont = '', pend = [], sx = 0, sy = 0, srow = 0
+  /** New words in this frame, how many are fine, and whether some are not quite in their place yet. */
+  let made = 0, rough = false, moving = false
+  const MOST = 60, LATER = {}
+  /** Words of pages that will be seen soon. */
+  let soon = []
   const forget = () => { sprites = new Map(); ax = ay = 2; rowH = 0; pend = []; sx = sy = srow = 0; stage.clearRect(0, 0, 2048, 512) }
   /** Brings what was drawn for the atlas to the card. */
   const flushText = () => {
@@ -94,6 +99,11 @@ onmessage = async ({ data: start }) => {
     const key = `${slot}|${px}|${sub}|${text}`
     const had = sprites.get(key)
     if (had) return had
+    // Each new one takes a while. While much is new at once, as on a page that moves, one drawn for
+    // another part of a pixel does for now.
+    if (++made > MOST) for (const d of [1, 3, 2]) { const near = sprites.get(`${slot}|${px}|${(sub + d) & 3}|${text}`); if (near) { rough = true; return near } }
+    // And while something moves, the rest comes with the next frames rather than hold this one up.
+    if (moving && made > MOST * 2) { rough = true; return LATER }
     const f = fonts.face(slot), font = `${px}px ${f.css}`
     if (stageFont !== font) stage.font = stageFont = font
     const m = stage.measureText(text)
@@ -158,7 +168,12 @@ onmessage = async ({ data: start }) => {
     for (let layer = 0; layer < 2; layer++) for (const i of order[layer]) {
       const o = i * 16, align = B[i * 64 + 43], milli = U16[i * 32 + 20], alpha = B[i * 64 + 47], count = U32[o + 9]
       let [x, y, w, h] = [F32[o], F32[o + 1], F32[o + 2], F32[o + 3]]
-      if (!milli || !count || !(w > 1) || !(h > 1) || !alpha) continue
+      if (!milli || !count || !(w > 1) || !(h > 1)) continue
+      if (!alpha) {
+        const px = milli / 64 * sc, pen = x * sc, sub = px > 48 ? 0 : Math.floor((pen - Math.floor(pen)) * 4) & 3, slot = B[i * 64 + 42], t = dec.decode(bytes.subarray(U32[o + 8], U32[o + 8] + count))
+        if (!sprites.has(`${slot}|${px}|${sub}|${t}`)) soon.push([slot, px, t, sub])
+        continue
+      }
       const band = banded(i) ? U32[o + 5] & 255 : 0, first = glyphs
       const shiftX = F32[o + 12] || 0, shiftY = F32[o + 13] || 0, fadeY = F32[o + 15] || 0, slot = B[i * 64 + 42]
       let loose = Math.min(1, Math.max(0, F32[o + 14] || 0))
@@ -242,6 +257,7 @@ onmessage = async ({ data: start }) => {
           if (p.trim()) {
             const fl = Math.floor(pen), sub = px > 48 ? 0 : Math.floor((pen - fl) * 4) & 3, s = sprite(slot, px, p, sub)
             if (!s) return null
+            if (s === LATER) { pen += W; continue }
             room()
             const g = glyphs++ * 8, snap = Math.round(base)
             let gx = fl - s.left, gy = snap - s.up
@@ -259,6 +275,7 @@ onmessage = async ({ data: start }) => {
 
   let frameIx = 0, scaleWas = 0
   const frame = ({ buf, parts, w, h, scale, light }, onto) => {
+    made = 0; rough = false
     if (surface.width !== w || surface.height !== h) { surface.width = w; surface.height = h }
     if (scale !== scaleWas) { forget(); scaleWas = scale }
     const flags = (s, o) => s[o + 9], clipN = parts[7][1] / 32
@@ -312,15 +329,35 @@ onmessage = async ({ data: start }) => {
   const show = () => {
     const f = newest
     newest = null; drawing = false
-    if (!f) return
+    if (!f) return rest()
     // The app makes the next one while this is drawn.
     Atomics.store(ctl, CTL.taken, f.n); Atomics.notify(ctl, CTL.taken)
     const now = performance.now()
-    if (now - before < 40) wakeCard(120)
+    moving = now - before < 40
+    if (moving) wakeCard(120)
     before = now
     frame(f); last = f
     Atomics.store(ctl, CTL.shown, f.n); Atomics.notify(ctl, CTL.shown)
     if (!seen) { seen = true; postMessage({ type: 'seen' }) }
+    if (made < MOST / 2) learn()
+    again()
+  }
+  let swept = -1e9
+  const full = () => ay > ATLAS * 0.6 && performance.now() - swept > 10000
+  const again = () => { if ((rough || soon.length || full()) && !drawing) { drawing = true; next(show) } }
+  /** Draws some of the words that will be needed soon. */
+  const learn = () => {
+    const most = made + MOST
+    while (soon.length && made < most) { const s = sprite(...soon.shift()); if (!s) soon = []; else if (s === LATER) break }
+    flushText()
+  }
+  /** Nothing new to show: what was left undone. */
+  const rest = () => {
+    made = 0; moving = false
+    if (rough) frame(last)
+    else if (soon.length) learn()
+    else if (full() && performance.now() - before > 400) { swept = performance.now(); forget(); frame(last) }   // room for more, while nothing moves
+    again()
   }
   const take = async d => {
     switch (d.type) {

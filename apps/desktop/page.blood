@@ -205,6 +205,58 @@ priv fn paint_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.P
     })
 }
 
+/// The words of a page that is not seen yet, without any ink: a browser draws new words slowly, and so
+/// gets to know them a little before.
+priv fn ghost_page(s: App, mut v: ui.View<Msg>, sec: u64, page: redwell.layout.Page, g: Geometry, dx: f32) {
+    let blocks = s.book[0].text[0].sections[sec].blocks
+    for w in page.words {
+        if w.picture { continue }
+        let t = tall_of(s, w.look)
+        let tall = t.natural * 1.5
+        let at = ui.Rect.new(dx + g.pad_x + w.x, g.pad_top + baseline_of(s, w) - t.ascent - (tall - t.natural) * 0.5, w.w + 6.0, tall)
+        let _ = v.paint_text(blocks[w.blk.to_u64()].text[w.bs.to_u64()..w.be.to_u64()], ui.PaintText { at, color: ui.Color.from_rgb(0u32, 0.0), font: ui.Font.sized(s.font_pt * scale_of(w.look), face_of(w.look)) })
+    }
+}
+
+/// Which pages are drawn as ghosts in this frame: those on screen soon, the next, or the ones before.
+@derive(Copy, Eq)
+enum Ghost { None, Here, Next, Before }
+
+/// Goes from one of them to the next, a frame each, after the page has changed. True when there is one.
+fn haunt(mut s: App) -> bool {
+    if !redwell.system.page() || !s.reader.ready || s.turning.len() > 0u64 { s.ghost = Ghost.None; return false }
+    let now = s.reader.laid * 1000003u64 + s.reader.page
+    if s.haunted != now { s.haunted = now; s.to_haunt = 2u64; if s.front.len() > 0u64 { s.ghost = Ghost.Here; return true } }
+    s.ghost = Ghost.None
+    // The sections next to this one come first.
+    if s.to_haunt == 0u64 || s.laying { return false }
+    s.to_haunt = s.to_haunt - 1u64
+    s.ghost = if s.to_haunt == 1u64 { Ghost.Next } else { Ghost.Before }
+    true
+}
+
+/// The ghosts of this frame, where their words will be.
+fn draw_ghosts(s: App, mut v: ui.View<Msg>, g: Geometry) {
+    let leaf: Option<redwell.session.Spread> = match s.ghost {
+        .None => .None
+        .Here => { let l = view_leaf(s); .Some(redwell.session.Spread { sec: l.sec, pages: l.pages }) }
+        .Next => s.reader.beside(s.book[0], 1i64)
+        .Before => s.reader.beside(s.book[0], 0i64 - 1i64)
+    }
+    let .Some(l) = leaf else { return }
+    for i in 0u64..l.pages.len() {
+        v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: g.page_w * i.to_f32() } }) { mut v =>
+            v.stack("p", ui.Box { w: .Fixed { pt: g.page_w }, h: .Fixed { pt: g.page_h } }) { mut v => ghost_page(s, mut v, l.sec, l.pages[i], g, 0.0) }
+        }
+    }
+}
+
+/// The same while the pages themselves are not drawn.
+fn draw_ghost_book(s: App, mut v: ui.View<Msg>) {
+    let g = geometry(s)
+    v.stack("ghosts", ui.Box { w: .Fixed { pt: g.page_w * g.step.to_f32() }, h: .Fixed { pt: g.page_h } }) { mut v => draw_ghosts(s, mut v, g) }
+}
+
 /// A clipped piece of paper from `x` to `x + w`, showing `page` placed with its left edge at
 /// `page_x` (both in book coordinates). A missing page is blank paper.
 priv fn sheet(s: App, mut v: ui.View<Msg>, key: str, g: Geometry, x: f32, w: f32, leaf: Leaf, side: u64, page_x: f32, spoken: Option<redwell.session.Spoken>, back: bool = false) {
@@ -302,6 +354,7 @@ fn draw_pages(s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
             if g.step == 2u64 { sheet(s, mut v, "r", g, g.page_w, g.page_w, leaf, 1u64, g.page_w, spoken) }
         }
         if s.turning.len() == 0u64 || s.settings.turn() != redwell.settings.Turn.Slide { gutter(mut v, g) }
+        draw_ghosts(s, mut v, g)
     }
     v.describe_label("Page")
     on_wheel(mut v, .Page)

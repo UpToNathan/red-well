@@ -25,7 +25,7 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         return
     }
     sh.every("tick", std.time.millis(if reading(s) || s.low { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
-    if s.turning.len() > 0u64 || moving(s) || gliding(s) || (!reading(s) && stirring(s)) { sh.every("frame", std.time.millis(if reading(s) { 8i64 } else { 4i64 }), .Frame) }
+    if s.turning.len() > 0u64 || moving(s) || gliding(s) || (!reading(s) && stirring(s)) || reads(s) { sh.every("frame", std.time.millis(if redwell.system.page() { 1i64 } else { 4i64 }), .Frame) }
     if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
     if s.touches is .Some(fd) { sh.fd(fd, .Touch) }
     if s.finger.glides() { sh.every("glide", std.time.millis(4i64), .Touch) }
@@ -96,6 +96,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         r.font(FACE_BOOK_BOLD_ITALIC, slanted(family, "bold:italic"), 3u8)
         s.loaded_font = s.settings.font.clone()
         s.reader.refit()
+        s.coming_reader.refit()
+        s.coming_laid = false
     }
     if s.loaded_ui != s.settings.interface_font {
         let family = interface_family(s.settings.interface_font)
@@ -119,6 +121,7 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         if !reading {
             if !going(s) && !s.case.broken && s.covers.len() > s.open_ix && !s.covers[s.open_ix].image.is_none() { win.release_image(s.covers[s.open_ix].image); s.covers[s.open_ix].image = ui.ImageId.none() }
             changed = tend_shelves(mut win, mut s) || changed
+            lay_coming(win, mut s)
             // Weaving takes longer than a frame, so it is done while nothing moves.
             if s.book.len() == 0u64 && !s.waiting && !s.case.busy && !stirring(s) { changed = weave(mut win, mut s) || look_ahead(mut s) || changed }
         } else if !s.book[0].has_text() && s.covers[s.open_ix].image.is_none() && !s.covers[s.open_ix].flat_tried {
@@ -147,6 +150,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
         // The one at the lower edge of the shelf goes on turning its pages.
         if (reading || s.low && !going(s)) && s.book[0].has_text() && s.turning.len() == 0u64 {
             changed = flow(win, mut s) || changed
+            s.laying = lay_ahead(win, mut s)
+            changed = haunt(mut s) || changed
             changed = weave(mut win, mut s) || changed
             changed = tend_ribbon(mut s) || changed
             // Drawings are in the page's colors, so another theme needs them again.
@@ -203,6 +208,32 @@ priv fn tall(win: ui.Window, pt: f32, face: u8) -> Tall needs { ui.WindowHost } 
     match win.font_metrics(pt, face) {
         .Some(m) => Tall { natural: m.ascent + m.descent, ascent: m.ascent, cap: m.cap_height }
         .None => Tall { natural: pt * 1.23, ascent: pt * 0.95, cap: pt * 0.7 }
+    }
+}
+
+/// How long a frame may lay out pages for that are not seen yet, in nanoseconds.
+priv const LAY_NS: u64 = 3_000_000u64
+
+/// Lays out some of what is likely to be turned to. True while there is more.
+priv fn lay_ahead(win: ui.Window, mut s: App) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    let pt = s.font_pt
+    let spec = page_spec(s, geometry(s), win.measure_text(" ", pt, FACE_BOOK, ""))
+    let begun = std.sys.Clock.now()
+    let widths = Map.new<str, f32>()
+    let more = true
+    while more && std.sys.Clock.now() < begun + LAY_NS { more = s.reader.look_ahead(s.book[0], spec, { t, h => word_width(win, pt, mut widths, t, h) }) }
+    more
+}
+
+/// The same for the pages that the book on its way to the reader opens at.
+priv fn lay_coming(win: ui.Window, mut s: App) needs { std.sys.Clock, ui.WindowHost } {
+    if s.coming.len() == 0u64 || s.coming_laid || !s.coming[0].ready() { return }
+    let pt = s.font_pt
+    let spec = page_spec(s, geometry_for(s, s.coming[0].has_audio()), win.measure_text(" ", pt, FACE_BOOK, ""))
+    let begun = std.sys.Clock.now()
+    let widths = Map.new<str, f32>()
+    while !s.coming_laid && std.sys.Clock.now() < begun + LAY_NS {
+        s.coming_laid = s.coming_reader.laid_out(s.coming[0], spec) || !s.coming_reader.look_ahead(s.coming[0], spec, { t, h => word_width(win, pt, mut widths, t, h) })
     }
 }
 
@@ -508,7 +539,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
     let s = App {
         desk: move desk, hidden: false, again: false, focused: true, items, far: redwell.session.Far.new(shot), caught_ns: 0u64, covers, loaded: 0u64, waiting: true, shelf: build_list(Vec.new<f32>(), 0.0), shelf_for: ShelfFor { w: 0.0, h: 0.0, covers: 0u64, cols: 1u64, arranged: 0u64, wood: false, spines: false, low: false }, silk: Silk.none(), order: Vec.new<u64>(), rows: Vec.new<ShelfRow>(), sections: Vec.new<redwell.library.Section>(), arranged: 1u64, case: Bookcase.new(), pick: 0u64, keys: false
         toc: build_list(Vec.new<f32>(), 0.0), entries: Vec.new<redwell.session.Entry>(), toc_pick: 0u64, tune: build_list(Vec.new<f32>(), 0.0), tune_pick: 0u64, help: false, wheel: 0.0, book: Vec.new<redwell.session.Session>(), open_ix: 0u64
-        ahead: Vec.new<Ahead>(), coming: Vec.new<redwell.session.Session>(), reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
+        ahead: Vec.new<Ahead>(), coming: Vec.new<redwell.session.Session>(), coming_reader: redwell.session.Reader.new(), reader: redwell.session.Reader.new(), turning: Vec.new<Turning>(), front: Vec.new<Front>(), art: CoverArt { book: 0u64, image: ui.ImageId.none(), ratio: 0.0, cloth: 0u32, deep: 0.0 }, want_turn: 0i64, drag_dx: 0.0
         drag_on: false, drag_used: false, drag_undone: false, drag_before: redwell.session.Place {}, drag_follow: true, contents: false, playback: false, trial: shot, scrub: .None
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64

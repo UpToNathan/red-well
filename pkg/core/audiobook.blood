@@ -207,7 +207,74 @@ pub fn Audiobook.reading_at(b: Audiobook) -> u64 { b.missing ?? b.win_at }
 
 /// Opens an M4B/M4A. Fails if the file has no decodable AAC audio stream.
 pub fn Audiobook.open(path: str) -> Audiobook needs { std.sys.Fs } fails { media.core.Error } {
-    let dm = index_file(path)?
+    open_indexed(path, index_file(path)?)?
+}
+
+/// Reads the index at the start of a file that is still arriving, a piece at a time, for where nothing
+/// may stand still meanwhile.
+pub struct SoundReader {
+    path: str
+    /// What the index needs of the file so far.
+    priv got: std.bytes.Bytes
+    /// Where the next part of the file begins, and how much of the index is still to be read from there.
+    priv at: u64
+    priv left: u64
+    /// Whether it is in the index, the last part that is needed.
+    priv last: bool
+}
+
+/// How much is read at once.
+priv const PIECE: u64 = 1_048_576
+
+/// Whether the file is one that is still arriving.
+pub fn SoundReader.fits(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${path}.have") ?? false }
+
+pub fn SoundReader.new(path: str) -> SoundReader { SoundReader { path: path.clone(), got: std.bytes.Bytes.new(), at: 0u64, left: 0u64, last: false } }
+
+/// Reads the next piece; true when the index is complete.
+pub fn SoundReader.more(mut r: SoundReader) -> bool needs { std.sys.Fs } fails { media.core.Error } {
+    if r.left == 0u64 {
+        let head = std.bytes.Bytes.new()
+        read_part(r.path, r.at, 16u64, mut head)?
+        let h = head.view_of()
+        if h.len < 16u64 { fail .Truncated }
+        let size = std.bytes.load_u32_be(h, 0u64).to_u64()
+        let kind = std.bytes.load_u32_be(h, 4u64)
+        if size == 1u64 { size = std.bytes.load_u64_be(h, 8u64) }
+        if size < 8u64 { fail .Malformed }
+        // Only what says what the file is (`ftyp`) and its index (`moov`) are wanted.
+        if kind != 0x6674_7970u32 && kind != 0x6D6F_6F76u32 { r.at = r.at + size; return false }
+        r.left = size
+        r.last = kind == 0x6D6F_6F76u32
+    }
+    let n = std.num.min(r.left, PIECE)
+    let before = r.got.len()
+    read_part(r.path, r.at, n, mut r.got)?
+    let got = r.got.len() - before
+    if got == 0u64 { fail .Truncated }
+    r.at = r.at + got
+    r.left = r.left - got
+    r.left == 0u64 && r.last
+}
+
+priv fn read_part(path: str, at: u64, n: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { media.core.Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let got = try { std.sys.Fs.read_at(fd, at, n, mut into)? }
+        std.sys.Fs.close(move fd)?
+        match got { .Ok(_) => {}, .Err(_) => fail .Io }
+    } catch { _ => fail .Io }
+}
+
+pub fn SoundReader.done(move r: SoundReader) -> Audiobook needs { std.sys.Fs } fails { media.core.Error } {
+    let whole = try { std.sys.Fs.stat(r.path)?.len } catch { _ => fail .Io }
+    let limits = media.core.Limits { max_index_entries: 16_777_216, max_output_bytes: whole + 1u64 }
+    let dm = media.container.Mp4Demuxer.index_start(r.got.view_of(), whole, media.container.DemuxOptions { limits, on_demand: true })?
+    if dm.is_fragmented() { fail .Unsupported }
+    open_indexed(r.path, move dm)?
+}
+
+priv fn open_indexed(path: str, move dm: media.container.Mp4Demuxer) -> Audiobook needs { std.sys.Fs } fails { media.core.Error } {
     let m = read_meta(dm)?
     if !m.found { fail .Unsupported }
     let dec = media.audio.aac.Decoder.from_asc_bytes(m.asc, media.audio.aac.DecodeOptions { initial_padding: m.pre })?
