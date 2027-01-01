@@ -107,6 +107,11 @@ pub fn run() -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Pro
     let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/linker.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }
     let own_id = redwell.library.own_id()
+    // Links from before linking got better. Nothing has to be listened to again for these.
+    for it in redwell.library.scan(redwell.library.shared_folders()) {
+        if !redwell.library.serving() { break }
+        if !it.text.is_empty() { let _ = redwell.syncjob.remake(it.key, it.text) }
+    }
     // Books whose files cannot be read, until the server starts again.
     let bad = Set.new<str>()
     while redwell.library.serving() {

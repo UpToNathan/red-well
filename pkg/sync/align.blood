@@ -154,8 +154,9 @@ priv fn lis(book_pos: Vec<u64>) -> Vec<u64> {
 }
 
 /// Needleman-Wunsch over `asr[a0..a1)` and `book[b0..b1)`, linking pairs that are at least
-/// plausibly the same word. Writes `link[asr_index] = book_index`.
-priv fn align_region(asr: [str], book: [str], a0: u64, a1: u64, b0: u64, b1: u64, mut link: Vec<i64>) {
+/// plausibly the same word. Writes `link[asr_index] = book_index`. With `loose`, what was heard
+/// before and after the book words costs nothing.
+priv fn align_region(asr: [str], book: [str], a0: u64, a1: u64, b0: u64, b1: u64, loose: bool, mut link: Vec<i64>) {
     let m = a1 - a0
     let n = b1 - b0
     if m == 0u64 || n == 0u64 { return }
@@ -164,7 +165,7 @@ priv fn align_region(asr: [str], book: [str], a0: u64, a1: u64, b0: u64, b1: u64
     let w = n + 1u64
     let score = Vec.filled<i64>((m + 1u64) * w, 0i64)
     let i = 1u64
-    while i <= m { score[i * w] = gap * i.to_i64(); i = i + 1u64 }
+    while i <= m { score[i * w] = if loose { 0i64 } else { gap * i.to_i64() }; i = i + 1u64 }
     let j = 1u64
     while j <= n { score[j] = gap * j.to_i64(); j = j + 1u64 }
     i = 1u64
@@ -184,6 +185,7 @@ priv fn align_region(asr: [str], book: [str], a0: u64, a1: u64, b0: u64, b1: u64
     }
     i = m
     j = n
+    if loose { for k in 0u64..m { if score[k * w + n] > score[i * w + n] { i = k } } }
     while i > 0u64 && j > 0u64 {
         let s = word_score(asr[a0 + i - 1u64], book[b0 + j - 1u64])
         if score[i * w + j] == score[(i - 1u64) * w + (j - 1u64)] + s {
@@ -272,11 +274,11 @@ pub fn align_words(asr: [str], book: [str]) -> Vec<i64> {
     let first_b = anchors_b[0]
     let lead = first_a * 2u64 + 40u64
     let b_from = if first_b > lead { first_b - lead } else { 0u64 }
-    align_region(asr, book, 0u64, first_a, b_from, first_b, mut link)
+    align_region(asr, book, 0u64, first_a, b_from, first_b, false, mut link)
 
     let k2 = 0u64
     while k2 + 1u64 < anchors_a.len() {
-        align_region(asr, book, anchors_a[k2] + 3u64, anchors_a[k2 + 1u64], anchors_b[k2] + 3u64, anchors_b[k2 + 1u64], mut link)
+        align_region(asr, book, anchors_a[k2] + 3u64, anchors_a[k2 + 1u64], anchors_b[k2] + 3u64, anchors_b[k2 + 1u64], false, mut link)
         k2 = k2 + 1u64
     }
     let last = anchors_a.len() - 1u64
@@ -284,9 +286,32 @@ pub fn align_words(asr: [str], book: [str]) -> Vec<i64> {
     let tail_b = anchors_b[last] + 3u64
     let reach = (na - tail_a) * 2u64 + 40u64
     let b_to = if tail_b + reach < nb { tail_b + reach } else { nb }
-    align_region(asr, book, tail_a, na, tail_b, b_to, mut link)
+    align_region(asr, book, tail_a, na, tail_b, b_to, false, mut link)
     drop_weak_runs(asr, mut link, anchored)
     link
+}
+
+/// Where in `heard` the words of a caption or note were read aloud: for every one of them the index
+/// of the heard word, or -1. Empty unless most of them are there, close together.
+pub fn find_aside(heard: [str], aside: [str]) -> Vec<i64> {
+    let none = Vec.new<i64>()
+    let link = Vec.filled<i64>(heard.len, -1i64)
+    align_region(heard, aside, 0u64, heard.len, 0u64, aside.len, true, mut link)
+    let out = Vec.filled<i64>(aside.len, -1i64)
+    let found = 0u64
+    let letters = 0u64
+    let first = heard.len
+    let last = 0u64
+    for k in 0u64..link.len() {
+        if link[k] < 0i64 { continue }
+        out[link[k].to_u64()] = k.to_i64()
+        found = found + 1u64
+        if heard[k] == aside[link[k].to_u64()] { letters = letters + heard[k].len() }
+        if first == heard.len { first = k }
+        last = k
+    }
+    if found * 10u64 < aside.len * 6u64 || letters < 6u64 || last - first >= aside.len * 3u64 / 2u64 + 2u64 { return none }
+    out
 }
 
 /// Links found by gap alignment are kept only when they form a run of consecutive words that is
@@ -349,6 +374,16 @@ test "aligns through misheard, dropped and extra words" {
         }
         k = k + 1u64
     }
+}
+
+test "a caption counts only where it was read aloud" {
+    let heard = "and so they slept the cold lair and in the morning they went on".split(" ")
+    let found = find_aside(heard, "the cold lairs".split(" "))
+    assert found.len() == 3u64
+    assert found[0] == 4i64
+    assert found[2] == 6i64
+    assert find_aside(heard, "they looked at the harbor in the rain".split(" ")).len() == 0u64
+    assert find_aside(heard[0u64..0u64], "the cold lairs".split(" ")).len() == 0u64
 }
 
 test "unspoken front matter stays unlinked" {

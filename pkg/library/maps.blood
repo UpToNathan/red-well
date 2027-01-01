@@ -20,7 +20,7 @@ pub fn read_linked(key: str, head: str) -> redwell.wire.Linked {
         let rest = head[i + 8u64..head.len()]
         text = rest[0..rest.find("\"") ?? 0u64].clone()
     }
-    redwell.wire.Linked { key: key.clone(), upto_ms: number_in(head, "upto"), total_ms: number_in(head, "total"), text, own: false }
+    redwell.wire.Linked { key: key.clone(), upto_ms: number_in(head, "upto"), total_ms: number_in(head, "total"), text, own: false, way: number_in(head, "v") }
 }
 
 /// How far a book is linked here, from the first bytes of its file. Zeros without one.
@@ -127,6 +127,7 @@ test "the head of a map" {
     let new = read_linked("k", "{\"v\":1,\"upto\":120,\"total\":900,\"text\":\"ab12\",\"words\":[[0,1,2,3,4,5]")
     assert new.upto_ms == 120u64 && new.total_ms == 900u64 && new.text == "ab12"
     let old = read_linked("k", "{\"v\":1,\"upto\":900,\"total\":900,\"words\":[]}")
+    assert new.way == 1u64
     assert whole(old) && old.text.is_empty() && !whole(new)
     assert !whole(read_linked("k", ""))
 }

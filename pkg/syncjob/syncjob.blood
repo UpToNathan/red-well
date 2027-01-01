@@ -18,11 +18,13 @@ pub struct Files {
     pub lock: str
     /// Why the last run stopped early; absent when it did not.
     pub problem: str
+    /// Places in a finished map that may be wrong; absent when there are none.
+    pub doubts: str
 }
 
 pub fn files(key: str) -> Files needs { std.sys.Env } {
     let base = "${redwell.library.state_dir()}/sync/${key}"
-    Files { id: key.clone(), map: "${base}.map.json", heard: "${base}.heard.tsv", piece: "${base}.piece", lock: "${base}.lock", problem: "${base}.problem.txt" }
+    Files { id: key.clone(), map: "${base}.map.json", heard: "${base}.heard.tsv", piece: "${base}.piece", lock: "${base}.lock", problem: "${base}.problem.txt", doubts: "${base}.doubts.txt" }
 }
 
 /// True while the file `sync/paused` exists in the state folder: nothing is synced then.
@@ -119,6 +121,8 @@ priv struct BookWords {
     blk: Vec<u32>
     bs: Vec<u32>
     be: Vec<u32>
+    /// Words of captions, notes and the like, which may not have been read aloud.
+    aside: Vec<bool>
 }
 
 priv fn load_pieces(path: str) -> Pieces needs { std.sys.Fs } {
@@ -168,7 +172,7 @@ priv fn save_pieces(path: str, p: Pieces) needs { std.sys.Fs } fails { std.sys.I
 }
 
 priv fn book_words(epub: redwell.epub.Epub) -> BookWords {
-    let bw = BookWords { norm: Vec.new<str>(), sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>() }
+    let bw = BookWords { norm: Vec.new<str>(), sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), aside: Vec.new<bool>() }
     let si = 0u32
     for sec in epub.sections {
         let bi = 0u32
@@ -179,6 +183,7 @@ priv fn book_words(epub: redwell.epub.Epub) -> BookWords {
                 bw.blk.push(bi)
                 bw.bs.push(t.start.to_u32())
                 bw.be.push(t.end.to_u32())
+                bw.aside.push(blk.aside)
             }
             bi = bi + 1u32
         }
@@ -199,20 +204,28 @@ const MOST_MISHEARD: u64 = 30u64
 /// that match none, in `span` ms. Nobody reads captions, footnotes or the license at the front, and
 /// only as many words can have been misheard as were heard.
 priv fn missed(bw: BookWords, first: u64, end: u64, said: u64, span: u64) -> Vec<u64> {
-    let out = Vec.new<u64>()
     let whole = bw.sec[first - 1u64] == bw.sec[end] && bw.blk[first - 1u64] == bw.blk[end]
+    let all = unread(bw, first, end)
     // A word or two in the middle of a paragraph: too short to be heard apart.
-    if (whole && end - first <= 3u64) || misheard(end - first, said, span) {
-        for q in first..end { out.push(q) }
-        return out
-    }
+    if (whole && all.len() <= 3u64) || misheard(all.len(), said, span) { return all }
+    let out = Vec.new<u64>()
+    if whole { return out }
     // Something unread between two paragraphs: only the end of the one and the start of the other.
-    for q in first..end {
+    for q in all {
         let before = bw.sec[q] == bw.sec[first - 1u64] && bw.blk[q] == bw.blk[first - 1u64]
         let after = bw.sec[q] == bw.sec[end] && bw.blk[q] == bw.blk[end]
         if before || after { out.push(q) }
     }
-    if whole || !misheard(out.len(), said, span) { out.clear() }
+    if !misheard(out.len(), said, span) { out.clear() }
+    out
+}
+
+/// The words of `first..end` that should have been heard. Those beside the running text only count
+/// where the words around them, in the same caption or note, were.
+priv fn unread(bw: BookWords, first: u64, end: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let whole = bw.sec[first - 1u64] == bw.sec[end] && bw.blk[first - 1u64] == bw.blk[end]
+    for q in first..end { if whole || !bw.aside[q] { out.push(q) } }
     out
 }
 
@@ -220,11 +233,39 @@ priv fn misheard(words: u64, said: u64, span: u64) -> bool {
     words > 0u64 && words <= MOST_MISHEARD && said * 2u64 >= words && said <= words * 2u64 + 2u64 && span >= words * 90u64
 }
 
+/// The stretches with sound between `from` and `to` ms. `piece` is the one `from` lies in.
+priv fn sound_between(p: Pieces, piece: u64, from: u64, to: u64) -> Vec<redwell.sync.Speech> {
+    let out = Vec.new<redwell.sync.Speech>()
+    let w = piece
+    while w < p.to.len() && (w == piece || p.to[w - 1u64] < to) {
+        for r in p.runs[w] {
+            let a = std.num.max(r.from, from)
+            let b = std.num.min(r.to, to)
+            // What is left of the words beside it is not another word.
+            if b > a + 60u64 { out.push(redwell.sync.Speech { from: a, to: b }) }
+        }
+        w = w + 1u64
+    }
+    out
+}
+
+/// Whether `words` words fit what sounds in `runs`.
+priv fn fits(words: u64, runs: Vec<redwell.sync.Speech>) -> bool {
+    let long = 0u64
+    for r in runs { long = long + (r.to - r.from) }
+    words > 0u64 && words <= MOST_MISHEARD && long >= words * 120u64 && long <= words * 500u64 + 500u64
+}
+
+/// A finished map and what in it may be wrong.
+priv struct Made { map: redwell.sync.SyncMap, doubts: Vec<str> }
+
 /// Aligns everything heard so far to the book text and returns the sync map.
-priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> redwell.sync.SyncMap {
+priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> Made {
     let asr_norm = Vec.new<str>()
     let asr_s = Vec.new<i64>()
     let asr_e = Vec.new<i64>()
+    // The piece each word was heard in.
+    let piece = Vec.new<u64>()
     let w = 0u64
     while w < p.to.len() {
         let words = redwell.sync.heard_words(p.text[w])
@@ -234,25 +275,24 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> redwell.s
             asr_norm.push(words[i].norm.clone())
             asr_s.push(times[i].from.to_i64())
             asr_e.push(times[i].to.to_i64())
+            piece.push(w)
             i = i + 1u64
         }
         w = w + 1u64
     }
     let n = bw.norm.len()
-    let link = redwell.sync.align_words(asr_norm, bw.norm)
+    // Which heard word each word of the book is, or -1. The running text comes first, as if there
+    // was nothing else in the book.
+    let at = Vec.filled<i64>(n, -1i64)
+    let main = Vec.new<str>()
+    let main_at = Vec.new<u64>()
+    for q in 0u64..n { if !bw.aside[q] { main.push(bw.norm[q].clone()); main_at.push(q) } }
+    let link = redwell.sync.align_words(asr_norm, main)
+    for k in 0u64..link.len() { if link[k] >= 0i64 { at[main_at[link[k].to_u64()]] = k.to_i64() } }
+    link_asides(asr_norm, bw, mut at)
     let t0 = Vec.filled<i64>(n, -1i64)
     let t1 = Vec.filled<i64>(n, -1i64)
-    // Which heard word each one is.
-    let at = Vec.filled<u64>(n, 0u64)
-    let k = 0u64
-    while k < link.len() {
-        if link[k] >= 0i64 {
-            at[link[k].to_u64()] = k
-            t0[link[k].to_u64()] = asr_s[k]
-            t1[link[k].to_u64()] = asr_e[k]
-        }
-        k = k + 1u64
-    }
+    for q in 0u64..n { if at[q] >= 0i64 { t0[q] = asr_s[at[q].to_u64()]; t1[q] = asr_e[at[q].to_u64()] } }
     // Words between two timed neighbours that were said but misheard get the time between them.
     let j = 0u64
     while j < n {
@@ -262,7 +302,18 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> redwell.s
         if first == 0u64 || j == n { continue }
         let from = t1[first - 1u64]
         let span = if t0[j] > from { (t0[j] - from).to_u64() } else { 0u64 }
-        let said = at[j] - at[first - 1u64] - 1u64
+        let said = (at[j] - at[first - 1u64] - 1i64).to_u64()
+        // Words were said there, as long as these take, that were not caught or not understood. "Ugh!"
+        // is a sound to Hex, but not a word.
+        let lost = unread(bw, first, j)
+        let runs = sound_between(p, piece[at[first - 1u64].to_u64()], from.to_u64(), from.to_u64() + span)
+        if fits(lost.len(), runs) {
+            let words = Vec.new<redwell.sync.Heard>()
+            for q in lost { words.push(redwell.sync.Heard { norm: bw.norm[q].clone(), stop: 0u32 }) }
+            let times = redwell.sync.time_words(words, runs)
+            for i in 0u64..times.len() { t0[lost[i]] = times[i].from.to_i64(); t1[lost[i]] = times[i].to.to_i64() }
+            continue
+        }
         let fill = missed(bw, first, j, said, span)
         let chars = 0u64
         for q in fill { chars = chars + bw.norm[q].len() + 1u64 }
@@ -277,12 +328,130 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> redwell.s
     m.upto_ms = p.reached()
     m.total_ms = total
     m.text = print.clone()
-    j = 0u64
-    while j < n {
-        if t0[j] >= 0i64 { m.push(bw.sec[j], bw.blk[j], bw.bs[j], bw.be[j], t0[j], t1[j]) }
-        j = j + 1u64
+    for q in 0u64..n { if t0[q] >= 0i64 { m.push(bw.sec[q], bw.blk[q], bw.bs[q], bw.be[q], t0[q], t1[q]) } }
+    let doubts = Vec.new<str>()
+    too_fast(bw, t0, t1, mut doubts)
+    unmatched(asr_norm, asr_s, asr_e, at, mut doubts)
+    Made { map: m, doubts }
+}
+
+/// Finds the captions, notes and notices that were read aloud after all, in what was heard between
+/// the running text around them and matches none of it.
+priv fn link_asides(asr: Vec<str>, bw: BookWords, mut at: Vec<i64>) {
+    let n = bw.norm.len()
+    // The first word heard after the book word before.
+    let from = 0u64
+    let q = 0u64
+    while q < n {
+        if !bw.aside[q] { if at[q] >= 0i64 { from = at[q].to_u64() + 1u64 }; q = q + 1u64; continue }
+        let first = q
+        while q < n && bw.aside[q] && bw.sec[q] == bw.sec[first] && bw.blk[q] == bw.blk[first] { q = q + 1u64 }
+        // Up to the next word of the running text that was heard.
+        let k = q
+        while k < n && (bw.aside[k] || at[k] < 0i64) { k = k + 1u64 }
+        let to = if k < n { at[k].to_u64() } else { asr.len() }
+        // A long stretch of other words is the narrator's own introduction or another text.
+        if from >= to || to - from > MOST_BESIDE { continue }
+        let found = redwell.sync.find_aside(asr[from..to], bw.norm[first..q])
+        let end = from
+        for i in 0u64..found.len() {
+            if found[i] < 0i64 { continue }
+            at[first + i] = from.to_i64() + found[i]
+            end = at[first + i].to_u64() + 1u64
+        }
+        from = end
     }
-    m
+}
+const MOST_BESIDE: u64 = 1500u64
+
+/// Nobody speaks faster than this, over several words.
+const FASTEST_MS: u64 = 110u64
+const FAST_WORDS: u64 = 8u64
+
+/// Stretches of the book that go by faster than anyone speaks: they were likely not read.
+priv fn too_fast(bw: BookWords, t0: Vec<i64>, t1: Vec<i64>, mut doubts: Vec<str>) {
+    let timed = Vec.new<u64>()
+    for q in 0u64..t0.len() { if t0[q] >= 0i64 { timed.push(q) } }
+    let i = 0u64
+    while i + FAST_WORDS <= timed.len() {
+        let end = i + FAST_WORDS
+        if t1[timed[end - 1u64]] - t0[timed[i]] >= (FAST_WORDS * FASTEST_MS).to_i64() { i = i + 1u64; continue }
+        while end < timed.len() && t1[timed[end]] - t0[timed[i]] < ((end + 1u64 - i) * FASTEST_MS).to_i64() { end = end + 1u64 }
+        let said = Vec.new<str>()
+        for k in i..end { said.push(bw.norm[timed[k]].clone()) }
+        doubts.push("${clock(t0[timed[i]])}  too fast, ${end - i} words in ${t1[timed[end - 1u64]] - t0[timed[i]]} ms: ${few(said)}")
+        i = end
+    }
+}
+
+/// More words in a row than this, that are nowhere in the book, are worth a look.
+const MOST_UNMATCHED: u64 = 20u64
+
+/// Long stretches of speech between two parts of the book that light nothing up.
+priv fn unmatched(asr: Vec<str>, from: Vec<i64>, to: Vec<i64>, at: Vec<i64>, mut doubts: Vec<str>) {
+    let next = 0u64
+    let begun = false
+    for a in at {
+        if a < 0i64 { continue }
+        let k = a.to_u64()
+        if begun && k >= next + MOST_UNMATCHED {
+            let said = Vec.new<str>()
+            for i in next..k { said.push(asr[i].clone()) }
+            doubts.push("${clock(from[next])}  not in the text, ${k - next} words in ${(to[k - 1u64] - from[next]) / 1000i64} s: ${few(said)}")
+        }
+        begun = true
+        next = k + 1u64
+    }
+}
+
+priv fn few(words: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..words.len() {
+        if i == 12u64 { return "${out} …" }
+        out = if i == 0u64 { words[i].clone() } else { "${out} ${words[i]}" }
+    }
+    out
+}
+
+/// The time as the apps show it.
+priv fn clock(ms: i64) -> str {
+    let s = ms.to_u64() / 1000u64
+    let m = s / 60u64 % 60u64
+    let r = s % 60u64
+    "${s / 3600u64}:${m / 10u64}${m % 10u64}:${r / 10u64}${r % 10u64}"
+}
+
+/// Writes the map down, and what in it may be wrong beside it.
+priv fn keep_map(f: Files, made: Made) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(f.map, made.map.to_json())?
+    std.sys.Stdio.eprintln("done: ${made.map.len()} book words timed, ${made.doubts.len()} doubtful places -> ${f.map}")
+    if made.doubts.len() == 0u64 { std.sys.Fs.remove(f.doubts) ?? (); return }
+    let body = ""
+    for d in made.doubts { body = "${body}${d}\n" }
+    std.sys.Fs.write_atomic(f.doubts, body)?
+}
+
+/// Makes a book's map again from what was heard, when it was made in an older way. Takes a moment
+/// and needs neither Hex nor the audiobook. False when there was nothing to do.
+pub fn remake(key: str, epub_path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let old = redwell.library.linked_here(key)
+    if !old.own || old.upto_ms == 0u64 || old.way >= redwell.sync.WAY { return false }
+    let f = files(key)
+    let print = match redwell.epub.about(epub_path) { .Some(a) => a.print, .None => return false }
+    if !redwell.library.same_text(old.text, print) { return false }
+    let free = try { std.sys.Fs.try_lock_path(f.lock)? } catch { _ => return false }
+    let .Some(lock) = move free else { return false }
+    let made = try { remade(f, epub_path, old, print)? } catch { _ => false }
+    std.sys.Fs.Lock.release(move lock)
+    made
+}
+
+priv fn remade(f: Files, epub_path: str, old: redwell.wire.Linked, print: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, redwell.epub.EpubError } {
+    let heard = load_pieces(f.heard)
+    // Another computer may have got further with this book.
+    if heard.reached() < old.upto_ms { return false }
+    keep_map(f, build_map(heard, book_words(redwell.epub.Epub.open(epub_path)?), old.total_ms, print))?
+    true
 }
 
 /// Whether the book being linked is still the one to do, asked every few seconds.
@@ -343,7 +512,7 @@ priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
     // for another text.
     let last = redwell.sync.SyncMap.parse(std.sys.Fs.read_text(f.map) ?? "")
     let older = if redwell.library.same_text(last.text, print) { last.upto_ms } else { 0u64 }
-    if t >= limit && older >= limit { return 0u8 }
+    if t >= limit && older >= limit && last.way >= redwell.sync.WAY { return 0u8 }
     if t > 0u64 { std.sys.Stdio.eprintln("resuming at ${hms(t)} (${heard.to.len()} pieces cached)") }
     std.sys.Stdio.eprintln("${book.title}: syncing ${hms(t)} .. ${hms(limit)}")
 
@@ -370,9 +539,7 @@ priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
     t = heard.reached()
     save_pieces(f.heard, heard)?
     if t < limit && t <= older { return 0u8 }
-    let m = build_map(heard, bw, total, print)
-    std.sys.Fs.write_atomic(f.map, m.to_json())?
-    std.sys.Stdio.eprintln("done: ${m.len()} book words timed -> ${f.map}")
+    keep_map(f, build_map(heard, bw, total, print))?
     0u8
 }
 
@@ -406,7 +573,7 @@ priv fn hear(f: Files, mut book: redwell.core.Audiobook, bw: BookWords, total: u
             // Aligning takes longer the more has been heard, so it also happens less often.
             if since_map >= 10u64 && since_map * 20000u64 >= upto / 20u64 {
                 save_pieces(f.heard, heard)?
-                if upto > older { std.sys.Fs.write_atomic(f.map, build_map(heard, bw, total, print).to_json())? }
+                if upto > older { std.sys.Fs.write_atomic(f.map, build_map(heard, bw, total, print).map.to_json())? }
                 since_map = 0u64
             }
         }
@@ -516,9 +683,9 @@ priv fn with_margin(pcm: Vec<u8>, from: u64, to: u64, rate: u32, channels: u32) 
 }
 
 priv fn blocks(texts: [str]) -> BookWords {
-    let bw = BookWords { norm: Vec.new<str>(), sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>() }
+    let bw = BookWords { norm: Vec.new<str>(), sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), aside: Vec.new<bool>() }
     for i in 0u64..texts.len() {
-        for w in redwell.sync.tokenize(texts[i]) { bw.norm.push(w.norm.clone()); bw.sec.push(0u32); bw.blk.push(i.to_u32()); bw.bs.push(w.start.to_u32()); bw.be.push(w.end.to_u32()) }
+        for w in redwell.sync.tokenize(texts[i]) { bw.norm.push(w.norm.clone()); bw.sec.push(0u32); bw.blk.push(i.to_u32()); bw.bs.push(w.start.to_u32()); bw.be.push(w.end.to_u32()); bw.aside.push(false) }
     }
     bw
 }
@@ -538,4 +705,31 @@ test "only what was said is taken for misheard" {
     assert missed(one, 2u64, 7u64, 4u64, 1500u64).len() == 5u64
     // Something else was said there for a long time.
     assert missed(one, 2u64, 7u64, 30u64, 15000u64).len() == 0u64
+}
+
+priv fn add_piece(mut p: Pieces, to: u64, text: str) {
+    let runs = Vec.new<redwell.sync.Speech>()
+    runs.push(redwell.sync.Speech { from: p.reached() + 100u64, to: to - 100u64 })
+    p.to.push(to)
+    p.runs.push(move runs)
+    p.text.push(text.clone())
+}
+
+test "captions wait for their own words, and a cry is heard" {
+    let bw = blocks(["the boats went quietly out at dawn", "a picture of the harbor", "ugh", "said the keeper of the northern lantern"])
+    for q in 7u64..12u64 { bw.aside[q] = true }
+    let p = Pieces { to: Vec.new<u64>(), runs: Vec.new<Vec<redwell.sync.Speech>>(), text: Vec.new<str>() }
+    add_piece(mut p, 2500u64, "The boats went quietly out at dawn.")
+    add_piece(mut p, 3200u64, "")
+    add_piece(mut p, 5500u64, "said the keeper of the northern lantern.")
+    let m = build_map(p, bw, 5500u64, "").map
+    assert m.len() == 15u64
+    assert m.blk[7] == 2u32
+    assert m.t0[7] == 2600i64
+    assert m.t1[7] == 3100i64
+    // The same with the caption read aloud.
+    p.text[1] = "A picture of the harbor."
+    let read = build_map(p, bw, 5500u64, "").map
+    assert read.len() == 19u64
+    assert read.blk[7] == 1u32
 }

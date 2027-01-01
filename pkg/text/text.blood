@@ -50,12 +50,15 @@ pub struct Block {
     pub align: Align
     /// Whether the publisher leaves an open space above, as between scenes.
     pub gap: bool
+    /// Set apart from the running text by the publisher: a caption, a footnote, a notice about the
+    /// edition. Narrators often leave these out.
+    pub aside: bool
     /// Only for a picture.
     pub picture: Option<Picture>
 }
 
 pub fn Block.plain(kind: BlockKind, text: str) -> Block {
-    Block { kind, text: text.clone(), spans: Vec.new<Span>(), align: .Natural, gap: false, picture: .None }
+    Block { kind, text: text.clone(), spans: Vec.new<Span>(), align: .Natural, gap: false, aside: false, picture: .None }
 }
 
 /// Where the link under byte `off` leads, or "".
