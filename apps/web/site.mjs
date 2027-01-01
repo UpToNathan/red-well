@@ -1,5 +1,5 @@
 // Puts the web version together: node site.mjs OUT WASM BOOKS FONTS [STATE] [KEPT]
-//   BOOKS  a folder of books, as the app has them
+//   BOOKS  a folder of books, as the app has them; what is in a folder named _something stays out
 //   FONTS  a folder with the .ttf files named in `FACES`
 //   STATE  the app's state folder for those books, for the links between voice and text; or -
 //   KEPT   what `redwell.kept()` gave in a browser that showed this site with nothing kept: what the
@@ -48,11 +48,13 @@ const front = file => {
 const files = [{ path: '/home/config/redwell/library.txt', text: '/books\n', ms: 0 }]
 for (const e of fs.readdirSync(books, { recursive: true, withFileTypes: true })) {
   if (!e.isFile() || !/\.(epub|m4b)$/.test(e.name)) continue
-  const from = path.join(e.parentPath, e.name), rel = path.relative(books, from), to = path.join(out, 'books', rel), at = `/books/${rel}`, url = `books/${rel.split('/').map(encodeURIComponent).join('/')}`
+  const from = path.join(e.parentPath, e.name), rel = path.relative(books, from)
+  if (rel.startsWith('_')) continue
+  const to = path.join(out, 'books', rel), at = `/books/${rel}`, url = `books/${rel.split('/').map(encodeURIComponent).join('/')}`
   const ms = Math.floor(fs.statSync(from).mtimeMs)
   if (!fs.existsSync(to) || fs.statSync(to).mtimeMs < ms) {
     if (rel.endsWith('.epub')) copy(from, to)
-    else { fs.mkdirSync(path.dirname(to), { recursive: true }); run('ffmpeg', ['-v', 'error', '-y', '-i', from, '-map', '0:a:0', '-c', 'copy', '-map_chapters', '-1', '-movflags', '+faststart', '-f', 'mp4', to]) }
+    else { fs.mkdirSync(path.dirname(to), { recursive: true }); run('ffmpeg', ['-v', 'error', '-y', '-i', from, '-map', '0:a:0', '-c', 'copy', '-map_chapters', '-1', '-movflags', '+faststart', '-f', 'mp4', `${to}.part`]); fs.renameSync(`${to}.part`, to) }
   }
   const size = fs.statSync(to).size
   if (rel.endsWith('.epub')) { files.push({ path: at, url, size, ms }); continue }
