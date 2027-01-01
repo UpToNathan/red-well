@@ -39,7 +39,7 @@ onmessage = async ({ data: start }) => {
   for (const s of [4, 5, 6]) setFace(s, 'sans-serif', 0)
 
   // --- The window
-  let ui = 1, light = 1, sent = 0, images = 0n, own = [], watches = new Map(), nextWatch = 1n, opened = false, lastSize = ''
+  let ui = 1, light = 1, sent = 0, stuck = 0, images = 0n, own = [], watches = new Map(), nextWatch = 1n, opened = false, lastSize = ''
   const scale = () => ctl[CTL.dots] / 1000 * ui
   const points = () => [Math.max(1, ctl[CTL.w] / ui), Math.max(1, ctl[CTL.h] / ui)]
   const push = (kind, mods, a, b, t) => own.push([kind, mods, a | 0, b | 0, t ?? nowNs()])
@@ -80,14 +80,18 @@ onmessage = async ({ data: start }) => {
   }
 
   // --- Sound
+  // What is lit now is seen this much later: until it is next looked what is said, and the screen has it.
+  const SEEN_MS = 40
   let snd = null, heard = 0, base = 0, flush = 0, volume = 100
   const played = () => {
     if (!snd) return 0
     const c = snd.c
     if (Atomics.load(c, SND.flushed) !== flush) return base
     // What left for the speakers a moment ago is heard now.
-    const late = Math.round(ctl[CTL.quiet] / 1000 * snd.rate), since = Atomics.load(c, SND.run) - Atomics.load(c, SND.last)
-    const n = base + Atomics.load(c, SND.played) - Atomics.load(c, SND.flushedAt) - Math.max(0, late - since)
+    const late = Math.round(Math.max(0, ctl[CTL.quiet] - SEEN_MS) / 1000 * snd.rate), since = Atomics.load(c, SND.run) - Atomics.load(c, SND.last)
+    // It is counted in lumps of twenty milliseconds or more.
+    const lump = since ? 0 : Math.round(Math.min(30, Math.max(0, (Date.now() | 0) - c[SND.at])) / 1000 * snd.rate)
+    const n = base + Atomics.load(c, SND.played) - Atomics.load(c, SND.flushedAt) - Math.max(0, late - since - lump)
     return heard = Math.max(heard, n, base)
   }
   const room = () => snd.frames - (Atomics.load(snd.c, SND.write) - Math.max(Atomics.load(snd.c, SND.read), snd.c[SND.flushTo]))
@@ -132,9 +136,13 @@ onmessage = async ({ data: start }) => {
       for (let i = 0; i < 8; i++) if (parts[i][1]) to.set(at(a[i * 2], parts[i][1]), parts[i][0])
       was.key = key; was.bytes = to
       const buf = to.slice().buffer
-      // Never more than two ahead of the screen. A page that is not looked at draws nothing.
-      for (let t = 0; sent - Atomics.load(ctl, CTL.shown) >= 2 && !ctl[CTL.hidden] && t < 20; t++) Atomics.wait(ctl, CTL.shown, Atomics.load(ctl, CTL.shown), 10)
       draw.postMessage({ type: 'frame', n: ++sent, buf, parts, w: Math.round(ctl[CTL.w] * ctl[CTL.dots] / 1000), h: Math.round(ctl[CTL.h] * ctl[CTL.dots] / 1000), scale: s, light }, [buf])
+      // One for each time the screen asks, so that what moves does so evenly. A page that is not looked
+      // at draws nothing, and is not waited for a second time.
+      const t = performance.now()
+      let n
+      while ((n = Atomics.load(ctl, CTL.taken)) < sent && !ctl[CTL.hidden] && !(stuck && n === stuck) && performance.now() - t < 100) Atomics.wait(ctl, CTL.taken, n, 20)
+      stuck = n < sent ? n : 0
       return 1n
     },
     blood_ui_gpu_fence: () => 0n,

@@ -301,6 +301,8 @@ onmessage = async ({ data: start }) => {
     const f = newest
     newest = null; drawing = false
     if (!f) return
+    // The app makes the next one while this is drawn.
+    Atomics.store(ctl, CTL.taken, f.n); Atomics.notify(ctl, CTL.taken)
     frame(f); last = f
     Atomics.store(ctl, CTL.shown, f.n); Atomics.notify(ctl, CTL.shown)
     if (!seen) { seen = true; postMessage({ type: 'seen' }) }

@@ -1,5 +1,5 @@
 // Plays what the app has written into the ring, and counts it.
-const W = 0, R = 1, PLAYED = 2, RUN = 3, LAST = 4, PAUSED = 5, VOLUME = 6, TO = 7, SEQ = 8, FLUSHED = 9, AT = 10, SIZE = 16
+const W = 0, R = 1, PLAYED = 2, RUN = 3, LAST = 4, PAUSED = 5, VOLUME = 6, TO = 7, SEQ = 8, FLUSHED = 9, AT = 10, NOW = 11, SIZE = 16
 
 registerProcessor('redwell', class extends AudioWorkletProcessor {
   constructor({ processorOptions: o }) {
@@ -17,7 +17,7 @@ registerProcessor('redwell', class extends AudioWorkletProcessor {
       const o = ((r + i) % this.frames) * this.channels
       for (let k = 0; k < out.length; k++) out[k][i] = this.f[o + Math.min(k, this.channels - 1)] * this.gain
     }
-    Atomics.add(c, RUN, n)
+    Atomics.add(c, RUN, n); c[NOW] = Date.now()
     if (have) { Atomics.store(c, R, r + have); Atomics.add(c, PLAYED, have); Atomics.store(c, LAST, c[RUN]) } else this.gain = 0
     return this.on
   }

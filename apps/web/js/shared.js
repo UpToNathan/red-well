@@ -13,6 +13,7 @@ export const CTL = {
   touchAt: 10, touchEnd: 11,
   shelf: 12,      // 0 being made ready, 1 draws, -1 never will
   quiet: 13,      // milliseconds between the sound leaving the app and being heard
+  taken: 14,      // the last frame the screen has asked for
   SIZE: 64,
 }
 export const EVENTS = 1024, EVENT = 6   // kind, mods, a, b, time in ms (a float in two)
@@ -24,4 +25,4 @@ export const MOD = { ctrl: 1, shift: 2, alt: 4, meta: 8, repeat: 16 }
 export const wake = ctl => { Atomics.add(ctl, CTL.wake, 1); Atomics.notify(ctl, CTL.wake) }
 
 // Sound goes from the app to the page's audio thread in a ring of its own.
-export const SND = { write: 0, read: 1, played: 2, run: 3, last: 4, paused: 5, volume: 6, flushTo: 7, flushSeq: 8, flushed: 9, flushedAt: 10, SIZE: 16 }
+export const SND = { write: 0, read: 1, played: 2, run: 3, last: 4, paused: 5, volume: 6, flushTo: 7, flushSeq: 8, flushed: 9, flushedAt: 10, at: 11, SIZE: 16 }
