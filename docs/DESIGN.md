@@ -37,14 +37,16 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
 - **Themes**: Red Well reads its own file and knows nothing of any desktop. A desktop theme manager may write that file.
 - **Following the voice**: the page turns itself about a third of a second ahead. Turning by hand
   stops that until play is pressed again or the reader returns to the voice.
-- **Linking** belongs to the server, which runs `redwell-sync --serve` beside itself at low priority: about
-  20 s of audio at a time, cut at the narrator's pauses into pieces of 3 s for Hex, aligned to the text,
-  resumable. Loading Hex takes as long as a piece does, so a few stay open (`hex --headless-daemon`, one to
-  three by the number of cores) and one that dies is started again. Servers tell each
-  other what they are at every few seconds; two that begin the same book at once notice, and one of them,
-  the same one from both sides, leaves it. A map says which text it is for, and is used for no other. If Hex
-  fails the job stops and says so; there is no fallback to anything else. Hex gives no timestamps, so
-  word times inside a window are estimated and corrected by the alignment.
+- **Linking** belongs to the server, which runs `redwell-sync --serve` beside itself at low priority. It needs
+  nothing but the book's text and its sound (`pkg/voice`): the narrator's pauses, held against the punctuation, say
+  roughly where the reading is; from the best ten minutes it learns how this narrator says each letter; with
+  that it finds the best way through the letters of the whole book, learns once more from all over it, and
+  looks again. No speech recognition, no model to download, no language built in beyond the letters `a` to `z`. Ten hours take
+  under a minute on a fast desktop, and a word's start is usually right to a hundredth of a second or two. What is said but not written,
+  and written but not said, is left out. Places worth a look are listed beside the map (`KEY.doubts.txt`).
+  Servers tell each other what they are at every few seconds; two that begin the same book at once notice, and one of them,
+  the same one from both sides, leaves it. A map says which text it is for, and is used for no other, and which
+  way of linking made it; older ones are made again.
 - **One window**: starting the desktop app while it is open, or only in the tray, brings that one up.
 - **Server** ([SERVER.md](SERVER.md)): ordinary HTTPS, so other kinds of clients can follow. The apps never
   touch the network: a helper process for each server does (`redwell --helper ID`, started by them or by the
@@ -65,14 +67,13 @@ Apps: `redwell` (one program for the `desktop` and `tui` views), `sync` (`redwel
   the 40-byte samples (offset and size are enough for constant-duration AAC) would cut most of it.
 - Of a book's style sheet, only slant, weight, alignment, raised letters, scene gaps and picture
   widths are used. Tables are shown as lines of text.
-- Windows links no voices to texts: Hex is not there. On macOS and Windows the terminal app has no media keys,
-  and the player controls do not get the sentence being read.
+- On macOS and Windows the terminal app has no media keys, and the player controls do not get the sentence being read.
 - On Windows the shelves are drawn through Vulkan. Without it they use Direct3D, whose shader compiler takes
   about half a minute for them at each start; pages are there at once. A Windows without a graphics card
   shows the covers flat, as does any system where the shelves cannot be drawn.
 - The terminal app draws pictures with the kitty graphics protocol, or as colored blocks where the
   terminal does not have it.
-- Highlight timing inside a window is approximate.
+- Voice is linked to text only where the text is in the Latin alphabet.
 
 ## Cleanup debt in `pkg/media` (do not lose track)
 - xHE-AAC/USAC, LD/ELD and LATM/ADTS decoders are not needed for M4B.

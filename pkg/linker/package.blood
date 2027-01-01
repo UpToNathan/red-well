@@ -6,6 +6,8 @@ Package {
     caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Net]
     deps: [
         Dep { name: "redwell.wire", caps: [] }
+        Dep { name: "redwell.sync" }
+        Dep { name: "redwell.voice" }
         Dep { name: "redwell.library", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "redwell.syncjob", caps: [.Fs, .Process, .Env, .Net, .Clock, .Stdio], allow_ffi: true }
     ]

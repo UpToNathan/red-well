@@ -1,0 +1,209 @@
+/// The best way through the letters of a text for a stretch of sound (Viterbi). Each letter has three
+/// parts, one after the other; between words there may be a pause, and beside the text runs a lane for
+/// what is said but not written.
+namespace redwell.voice
+
+/// What a place stands for when it is not a word.
+const PAUSED: i64 = -1i64
+const UNWRITTEN: i64 = -2i64
+
+const STAY: f32 = -0.5108256f32
+const GO: f32 = -0.9162907f32
+priv const REST: f32 = -0.1053605f32
+priv const WAKE: f32 = -2.3025851f32
+
+/// All the places, in the order of the text. `back[at[s]..at[s + 1]]` are those before place `s`.
+struct Lane {
+    part: Vec<u8>
+    stay: Vec<f32>
+    at: Vec<u32>
+    back: Vec<u32>
+    cost: Vec<f32>
+    start: Vec<f32>
+    ends: Vec<bool>
+    word: Vec<i64>
+}
+
+fn Lane.new() -> Lane {
+    Lane { part: Vec.new<u8>(), stay: Vec.new<f32>(), at: [0u32].to_vec(), back: Vec.new<u32>(), cost: Vec.new<f32>(), start: Vec.new<f32>(), ends: Vec.new<bool>(), word: Vec.new<i64>() }
+}
+
+fn Lane.add(mut l: Lane, part: u64, stay: f32, before: [(u64, f32)], word: i64, start: f32) -> u64 {
+    for b in before { l.back.push(b.0.to_u32()); l.cost.push(b.1) }
+    l.at.push(l.back.len().to_u32())
+    l.part.push(part.to_u8())
+    l.stay.push(stay)
+    l.start.push(start)
+    l.ends.push(false)
+    l.word.push(word)
+    l.part.len() - 1u64
+}
+
+/// A pause. Gives its last place.
+fn Lane.pause(mut l: Lane, before: [(u64, f32)], start: f32) -> u64 {
+    let a = l.add(SILENCE, REST, before, PAUSED, start)
+    let b = l.add(SILENCE + 1u64, REST, [(a, WAKE)], PAUSED, NEVER_START)
+    l.add(SILENCE + 2u64, REST, [(b, WAKE), (a, -3.0f32)], PAUSED, NEVER_START)
+}
+const NEVER_START: f32 = -1.0e30f32
+
+/// A word, after any of `before`. Gives its last place.
+fn Lane.say(mut l: Lane, say: str, before: [(u64, f32)], word: i64, start: f32) -> u64 {
+    let last = 0u64
+    for i in 0u64..say.len() {
+        let p = (say.byte(i) - 97u8).to_u64() * 3u64
+        let a = if i == 0u64 { l.add(p, STAY, before, word, start) } else { l.add(p, STAY, [(last, GO)], word, NEVER_START) }
+        let b = l.add(p + 1u64, STAY, [(a, GO)], word, NEVER_START)
+        last = l.add(p + 2u64, STAY, [(b, GO), (a, GO - 2.0f32)], word, NEVER_START)
+    }
+    last
+}
+
+/// A few words with nothing beside them, to learn from.
+fn short_lane(words: [Word]) -> Lane {
+    let l = Lane.new()
+    let s = l.pause([], 0.0f32)
+    let before = [(s, GO)].to_vec()
+    for i in 0u64..words.len() {
+        let e = l.say(words[i].say, before, i.to_i64(), if i == 0u64 { 0.0f32 } else { NEVER_START })
+        let p = l.pause([(e, GO + words[i].rest)], NEVER_START)
+        before = [(e, GO), (p, GO)].to_vec()
+        if i + 1u64 == words.len() { l.ends[e] = true; l.ends[p] = true }
+    }
+    l
+}
+
+/// The words `from..to` with the lane for the unwritten beside them, which lets a reader leave out
+/// sentences too. They may begin with any of the first `free` words. `first[i]` is the first place of
+/// word `from + i`.
+fn long_lane(words: [Word], from: u64, to: u64, free: u64, mut first: Vec<u64>) -> Lane {
+    let l = Lane.new()
+    let lane = l.add(PARTS, LANE_STAY, [], UNWRITTEN, 0.0f32)
+    let lane0 = lane
+    let rest0 = l.pause([], 0.0f32)
+    let before = [(rest0, GO), (lane, -3.0f32)].to_vec()
+    let since = 0u64
+    for i in from..to {
+        first.push(l.part.len())
+        let begin = i < from + free
+        if begin && i > from { before.push((rest0, GO - 1.0f32)); before.push((lane0, -4.0f32)) }
+        let e = l.say(words[i].say, before, i.to_i64(), if begin { 0.0f32 } else { NEVER_START })
+        let p = l.pause([(e, GO + words[i].rest)], NEVER_START)
+        before = [(e, GO), (p, GO)].to_vec()
+        since = since + 1u64
+        if words[i].stop >= 2u8 || i + 1u64 == to {
+            lane = l.add(PARTS, LANE_STAY, [(p, -6.0f32), (lane, -1.0f32 - 0.02f32 * since.to_f32()), (e, -7.0f32)], UNWRITTEN, NEVER_START)
+            since = 0u64
+            before.push((lane, -3.0f32))
+        }
+        l.ends[e] = true
+        l.ends[p] = true
+    }
+    l.ends[lane] = true
+    first.push(l.part.len())
+    l
+}
+priv const LANE_STAY: f32 = -0.0512933f32
+
+/// The best way through `l` for sound that fits the parts as `fit` says, `PARTS + 1` numbers to a step:
+/// the place at every step. Ways that fall behind by more than `keep` are given up, and step `t` stays
+/// between the places `low[t]` and `high[t]`, when those are given. Empty when there is no way.
+fn Lane.best(l: Lane, fit: [f32], keep: f32, low: [u32], high: [u32]) -> Vec<u32> {
+    let row = PARTS + 1u64
+    let steps = fit.len() / row
+    let n = l.part.len()
+    let out = Vec.new<u32>()
+    if steps == 0u64 || n == 0u64 { return out }
+    // The farthest place that can follow each one.
+    let far = Vec.new<u32>()
+    for s in 0u64..n { far.push(s.to_u32()) }
+    for s in 0u64..n { for k in l.at[s]..l.at[s + 1u64] { let p = l.back[k.to_u64()].to_u64(); if far[p].to_u64() < s { far[p] = s.to_u32() } } }
+    let now = Vec.filled<f32>(n, NEVER_START)
+    let next = Vec.filled<f32>(n, NEVER_START)
+    let (lo, hi) = (n, 0u64)
+    let best = NEVER_START
+    for s in 0u64..n {
+        if l.start[s] < -1.0e29f32 { continue }
+        now[s] = l.start[s] + fit[l.part[s].to_u64()]
+        lo = std.num.min(lo, s)
+        hi = s
+        best = std.f32.max(best, now[s])
+    }
+    if lo == n { return out }
+    // For every step where its places begin, and for each of them which way it was come by: 0 when it
+    // stayed, or the number of the place before.
+    let ways = Vec.with_capacity<u8>(steps * std.num.min(n, 2600u64))
+    let begin = Vec.with_capacity<(u64, u64)>(steps)
+    begin.push((0u64, lo))
+    for t in 1u64..steps {
+        let own = fit[t * row..(t + 1u64) * row]
+        let cut = best - keep
+        while lo < hi && now[lo] < cut { now[lo] = NEVER_START; lo = lo + 1u64 }
+        let top = hi
+        for s in lo..hi + 1u64 { if now[s] < cut { now[s] = NEVER_START } else if far[s].to_u64() > top { top = far[s].to_u64() } }
+        let (least, most) = if low.len() > 0u64 { (low[t].to_u64(), high[t].to_u64()) } else { (0u64, n) }
+        if top > most { top = most }
+        if top < lo { top = lo }
+        begin.push((ways.len(), lo))
+        best = NEVER_START
+        let (a, b) = (top + 1u64, lo)
+        let k = l.at[lo].to_u64()
+        for s in lo..top + 1u64 {
+            let end = l.at[s + 1u64].to_u64()
+            let v = now[s] + l.stay[s]
+            let way = 0u8
+            let w = 1u8
+            while k < end {
+                let p = l.back[k].to_u64()
+                // Places outside are never reached and say so themselves.
+                let q = now[p] + l.cost[k]
+                if q > v { v = q; way = w }
+                w = w + 1u8
+                k = k + 1u64
+            }
+            if v > -1.0e29f32 && s >= least && s <= most {
+                v = v + own[l.part[s].to_u64()]
+                if v > best { best = v }
+                if a > top { a = s }
+                b = s
+            } else { v = NEVER_START }
+            next[s] = v
+            ways.push(way)
+        }
+        for s in lo..hi + 1u64 { now[s] = NEVER_START }
+        if a > top { return out }
+        // Kept near nought, where the numbers are fine enough.
+        if best < -20000.0f32 || best > 20000.0f32 { for s in a..b + 1u64 { if next[s] > -1.0e29f32 { next[s] = next[s] - best } }; best = 0.0f32 }
+        std.mem.swap(mut now, mut next)
+        lo = a
+        hi = b
+    }
+    let s: Option<u64> = .None
+    let top = NEVER_START
+    for i in lo..hi + 1u64 { if l.ends[i] && now[i] > top { top = now[i]; s = .Some(i) } }
+    let .Some(at) = s else { return out }
+    out = Vec.filled<u32>(steps, 0u32)
+    let t = steps
+    while t > 0u64 {
+        t = t - 1u64
+        out[t] = at.to_u32()
+        if t == 0u64 { break }
+        let (base, from) = begin[t]
+        let way = ways[base + at - from].to_u64()
+        if way > 0u64 { at = l.back[l.at[at].to_u64() + way - 1u64].to_u64() }
+    }
+    out
+}
+
+test "the best way takes each word once" {
+    let w = words("ab, ca.")
+    let l = short_lane(w)
+    // Silence, a, b, silence, c, a, each for a while.
+    let say = [26u64, 0u64, 1u64, 26u64, 2u64, 0u64]
+    let fit = Vec.new<f32>()
+    for p in say { for k in 0u64..9u64 { for s in 0u64..PARTS + 1u64 { fit.push(if s == p * 3u64 + k / 3u64 { 0.0f32 } else { -20.0f32 }) } } }
+    let path = l.best(fit, 1000.0f32, [], [])
+    assert path.len() == 54u64
+    let word = [PAUSED, 0i64, 0i64, PAUSED, 1i64, 1i64]
+    for t in 0u64..54u64 { assert l.word[path[t].to_u64()] == word[t / 9u64] }
+}

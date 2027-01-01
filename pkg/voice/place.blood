@@ -1,0 +1,329 @@
+/// Where in the book the reader is, from the pauses alone: how long each run of speech is against how
+/// many letters the words have, and how long each pause is against the commas and full stops. Rough, but
+/// good enough to learn from how each letter sounds.
+namespace redwell.voice
+
+/// A run of speech between two pauses, in milliseconds.
+@derive(Copy, Eq)
+pub struct Run { pub from: u64, pub to: u64 }
+
+/// A run of speech and the words `first..end` it holds. `cost` says how badly they fit.
+@derive(Copy)
+struct Spot { from: u64, to: u64, first: u64, end: u64, cost: f32 }
+
+/// Nobody takes a shorter break than this for a pause, in steps.
+priv const PAUSE: u64 = 12u64
+/// How often there is a pause after nothing, a comma, a semicolon and a full stop, how long it
+/// usually is (the logarithm of the milliseconds) and how much that varies.
+priv const OFTEN: [f32; 4] = [0.07f32, 0.75f32, 0.9f32, 0.97f32]
+priv const USUAL: [f32; 4] = [5.1930f32, 5.8579f32, 6.2146f32, 6.6201f32]
+priv const VARIES: f32 = 0.5f32
+/// Most words in one run.
+priv const SPAN: u64 = 45u64
+/// What it costs to take a run for something that is not in the book, to go on with that, and to leave
+/// out a part of the book.
+priv const OTHER: f32 = 12.0f32
+priv const OTHER_ON: f32 = 2.5f32
+priv const LEAVE: f32 = 30.0f32
+/// A stretch that costs more than this for each run is not the right place.
+priv const GOOD: f32 = 2.2f32
+/// Looks at ten minutes at a time, and one more on both sides.
+priv const LOOK_MS: u64 = 600000u64
+priv const MORE_MS: u64 = 60000u64
+const NEVER: f32 = 1.0e30f32
+
+/// The runs of speech in a book of this loudness.
+pub fn runs(loud: [u16]) -> Vec<Run> {
+    let out = Vec.new<Run>()
+    let n = loud.len()
+    let many = Vec.filled<u64>(65536u64, 0u64)
+    for v in loud { many[v.to_u64()] = many[v.to_u64()] + 1u64 }
+    let (floor, peak) = (at_share(many, n / 20u64), at_share(many, n * 95u64 / 100u64))
+    let bar = floor.to_f64() + 0.12 * (peak - floor).to_f64()
+    let i = 0u64
+    while i < n {
+        if loud[i].to_f64() <= bar { i = i + 1u64; continue }
+        let from = i
+        let end = i + 1u64
+        i = end
+        while i < n && i - end < PAUSE { if loud[i].to_f64() > bar { end = i + 1u64 }; i = i + 1u64 }
+        // Clicks and breaths are shorter than any word.
+        if end - from >= 5u64 { out.push(Run { from: from * STEP_MS, to: end * STEP_MS }) }
+    }
+    out
+}
+
+priv fn at_share(many: Vec<u64>, rank: u64) -> u64 {
+    let seen = 0u64
+    for v in 0u64..many.len() { seen = seen + many[v]; if seen > rank { return v } }
+    many.len() - 1u64
+}
+
+/// What is known of the text for this: the letters and the pauses passed over before each word.
+struct Lengths { letters: Vec<u32>, passed: Vec<f64>, stop: Vec<u8> }
+
+fn lengths(words: [Word]) -> Lengths {
+    let l = Lengths { letters: Vec.with_capacity<u32>(words.len() + 1u64), passed: Vec.with_capacity<f64>(words.len() + 1u64), stop: Vec.with_capacity<u8>(words.len()) }
+    let (n, p) = (0u32, 0.0f64)
+    l.letters.push(0u32)
+    l.passed.push(0.0)
+    for w in words {
+        n = n + w.say.len().to_u32() + 1u32
+        p = p - std.f64.ln(1.0 - OFTEN[w.stop.to_u64()].to_f64())
+        l.letters.push(n)
+        l.passed.push(p)
+        l.stop.push(w.stop)
+    }
+    l
+}
+
+/// The words of each run, and what all of it costs.
+priv struct Placed { spans: Vec<(u64, u64)>, cost: f32 }
+
+@derive(Copy)
+priv struct Cell { put: f32, other: f32, cost: f32, back: u8, how: u8 }
+
+/// Places the runs in the words `lo..hi`, for a reader who takes `rate` ms for a letter.
+priv fn place(l: Lengths, lo: u64, hi: u64, runs: [Run], rate: f32, many: u64) -> Placed needs { std.tasks.Tasks } {
+    let n = hi - lo
+    let wide = n + 1u64
+    let cells = Vec.filled<Cell>(wide, Cell { put: 0.0f32, other: NEVER, cost: 0.0f32, back: 0u8, how: 0u8 })
+    let before = Vec.filled<f32>(wide, 0.0f32)
+    let back = Vec.with_capacity<u8>(runs.len() * wide)
+    let how = Vec.with_capacity<u8>(runs.len() * wide)
+    // Where the cheapest place so far is left from, to skip text.
+    let lows = Vec.new<Vec<u32>>()
+    for k in 0u64..runs.len() {
+        let low = Vec.new<u32>()
+        let best = NEVER
+        for j in 0u64..wide {
+            let c = cells[j].cost
+            if c < best { best = c; low.push(j.to_u32()) }
+            before[j] = if best + LEAVE < c { best + LEAVE } else { c }
+        }
+        lows.push(move low)
+        let long = (runs[k].to - runs[k].from).to_f32()
+        let cheap = std.f32.min(1.0f32, 0.3f32 + long / 1500.0f32)
+        let pause = [0.0f32; 4]
+        if k + 1u64 < runs.len() {
+            let gap = std.f32.ln(std.f32.max((runs[k + 1u64].from - runs[k].to).to_f32(), 100.0f32))
+            for z in 0u64..4u64 { let d = (gap - USUAL[z]) / VARIES; pause[z] = 0.5f32 * d * d - std.f32.ln(OFTEN[z]) }
+        }
+        // What it costs when the run holds this many letters.
+        let fit = Vec.new<f32>()
+        fit.push(0.0f32)
+        loop {
+            let w = fit.len().to_f32() * rate
+            let d = w - long
+            if d > 4.0f32 * (100.0f32 + 4.3f32 * std.f32.sqrt(w)) + 200.0f32 { break }
+            let v = 10000.0f32 + 18.0f32 * w
+            fit.push(0.5f32 * d * d / v + 0.5f32 * std.f32.ln(v / 10000.0f32) - 2.0f32)
+        }
+        let part = if wide > 20000u64 { wide / many + 1u64 } else { wide }
+        std.tasks.par_for_chunks_mut(mut cells, part) { chunk, mut own =>
+            for x in 0u64..own.len() {
+                let j = chunk * part + x
+                let best = NEVER
+                let from = j
+                if j > 0u64 {
+                    let add = pause[l.stop[lo + j - 1u64].to_u64()]
+                    let letters = l.letters[lo + j]
+                    let passed = l.passed[lo + j - 1u64]
+                    let i = j
+                    let least = if j > SPAN { j - SPAN } else { 0u64 }
+                    while i > least {
+                        i = i - 1u64
+                        let w = (letters - l.letters[lo + i]).to_u64()
+                        if w >= fit.len() { break }
+                        let c = before[i] + fit[w] + (passed - l.passed[lo + i]).to_f32() + add
+                        if c < best { best = c; from = i }
+                    }
+                }
+                let c = own[x]
+                let begun = c.put + OTHER + OTHER_ON * cheap
+                let on = c.other + OTHER_ON * cheap
+                let other = std.f32.min(begun, on)
+                let skipped = if before[j] < c.cost { 4u8 } else { 0u8 }
+                own[x] = Cell {
+                    put: best, other, cost: std.f32.min(other, best), back: (j - from).to_u8(),
+                    how: (if other < best { 1u8 } else { 0u8 }) | (if on <= begun { 2u8 } else { 0u8 }) | skipped
+                }
+            }
+        }
+        for c in cells { back.push(c.back); how.push(c.how) }
+    }
+    let j = 0u64
+    for i in 0u64..wide { if cells[i].cost < cells[j].cost { j = i } }
+    let out = Placed { spans: Vec.filled<(u64, u64)>(runs.len(), (0u64, 0u64)), cost: cells[j].cost }
+    // Back from the end. Once in something that is not in the book, it says where that began.
+    let inside = false
+    let other = false
+    let k = runs.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let h = how[k * wide + j]
+        if if inside { other } else { h & 1u8 != 0u8 } {
+            out.spans[k] = (lo + j, lo + j)
+            inside = true
+            other = h & 2u8 != 0u8
+            continue
+        }
+        let i = j - back[k * wide + j].to_u64()
+        out.spans[k] = (lo + i, lo + j)
+        if i != j { j = if how[k * wide + i] & 4u8 != 0u8 { last_low(lows[k], i) } else { i } }
+        inside = false
+    }
+    out
+}
+
+/// The last of `low` up to `i`.
+priv fn last_low(low: Vec<u32>, i: u64) -> u64 {
+    let (a, b) = (0u64, low.len())
+    while b - a > 1u64 { let mid = (a + b) / 2u64; if low[mid].to_u64() <= i { a = mid } else { b = mid } }
+    low[a].to_u64()
+}
+
+/// The cheapest of several rates.
+priv fn place_any(l: Lengths, lo: u64, hi: u64, runs: [Run], rates: [f32], many: u64) -> (Placed, f32) needs { std.tasks.Tasks } {
+    // The whole of a long book takes much memory.
+    let all = std.tasks.for_n_bounded(rates.len(), if hi - lo > 20000u64 { 1u64 } else { many }, { i => place(l, lo, hi, runs, rates[i], many) })
+    let best = 0u64
+    for i in 1u64..all.len() { if all[i].cost < all[best].cost { best = i } }
+    (all[best].clone(), rates[best])
+}
+
+priv fn spots(runs: [Run], p: Placed) -> Vec<Spot> {
+    let out = Vec.new<Spot>()
+    let each = p.cost / runs.len().to_f32()
+    for i in 0u64..runs.len() { out.push(Spot { from: runs[i].from, to: runs[i].to, first: p.spans[i].0, end: p.spans[i].1, cost: each }) }
+    out
+}
+
+/// Goes through the whole book, and says of every run where it seems to be.
+fn rough(l: Lengths, all: [Run], many: u64) -> Vec<Spot> needs { std.tasks.Tasks } {
+    let out = Vec.new<Spot>()
+    let n = l.stop.len()
+    let at: Option<u64> = .None
+    let rate = 0.0f32
+    let c = 0u64
+    while all.len() > 0u64 && c < all[all.len() - 1u64].to {
+        let a = all.partition_point { r => r.from + MORE_MS < c }
+        let b = all.partition_point { r => r.from < c + LOOK_MS + MORE_MS }
+        let here = all[a..b]
+        if here.len() < 8u64 { c = c + LOOK_MS; continue }
+        let best: Option<(Placed, f32)> = .None
+        if at is .Some(w) {
+            let rates = if rate > 0.0f32 { [rate - 3.0f32, rate, rate + 3.0f32].to_vec() } else { [48.0f32, 52.0f32, 56.0f32, 60.0f32, 64.0f32, 68.0f32].to_vec() }
+            best = .Some(place_any(l, if w > 500u64 { w - 500u64 } else { 0u64 }, std.num.min(n, w + 4500u64), here, rates, many))
+        }
+        let lost = match best { .Some(p) => p.0.cost / here.len().to_f32() >= GOOD, .None => true }
+        if lost {
+            let far = place_any(l, 0u64, n, here, [48.0f32, 52.0f32, 56.0f32, 60.0f32, 64.0f32, 68.0f32], many)
+            let better = match best { .Some(p) => far.0.cost < p.0.cost - 25.0f32, .None => true }
+            if better { best = .Some(move far) }
+        }
+        let .Some(p) = move best else { return out }
+        let found = spots(here, p.0)
+        let long: Option<Vec<Spot>> = .None
+        for s in stretches(found) { if held(s) >= 60u64 && held(s) > (match long { .Some(x) => held(x), .None => 0u64 }) { long = .Some(s.clone()) } }
+        if p.0.cost / here.len().to_f32() < GOOD && long is .Some(s) {
+            rate = p.1
+            let end = s[s.len() - 1u64].end
+            for q in s { if q.from < c + LOOK_MS { end = q.end } }
+            at = .Some(end)
+        }
+        for q in found { if c <= q.from && q.from < c + LOOK_MS { out.push(q) } }
+        c = c + LOOK_MS
+    }
+    out
+}
+
+/// How many words a stretch holds.
+priv fn held(s: [Spot]) -> u64 { s[s.len() - 1u64].end - s[0].first }
+
+/// The parts where the words of each run follow on from those of the one before.
+priv fn stretches(all: [Spot]) -> Vec<Vec<Spot>> {
+    let out = Vec.new<Vec<Spot>>()
+    let cur = Vec.new<Spot>()
+    for q in all {
+        if q.end <= q.first { continue }
+        if cur.len() > 0u64 {
+            let last = cur[cur.len() - 1u64].end
+            if q.first + 4u64 < last || q.first > last + 12u64 { if solid(cur) { out.push(cur.clone()) }; cur.clear() }
+        }
+        cur.push(q)
+    }
+    if cur.len() > 0u64 && solid(cur) { out.push(move cur) }
+    out
+}
+
+priv fn solid(s: [Spot]) -> bool { s.len() >= 4u64 && held(s) >= 12u64 }
+
+/// Keeps only the stretches that follow on from each other, and of those the longest chain: wrong
+/// islands drop out.
+fn steady(all: [Spot]) -> Vec<Spot> {
+    let s = stretches(all)
+    let sum = Vec.new<u64>()
+    let back = Vec.new<Option<u64>>()
+    for x in 0u64..s.len() {
+        let own = held(s[x])
+        let best = 0u64
+        let from: Option<u64> = .None
+        for y in 0u64..x {
+            if s[y][s[y].len() - 1u64].end <= s[x][0].first + std.num.min(150u64, own / 2u64) && s[y][0].first < s[x][0].first && sum[y] > best { best = sum[y]; from = .Some(y) }
+        }
+        sum.push(best + own)
+        back.push(from)
+    }
+    let out = Vec.new<Spot>()
+    if s.is_empty() { return out }
+    let x = 0u64
+    for i in 1u64..sum.len() { if sum[i] > sum[x] { x = i } }
+    let chain = Vec.new<u64>()
+    loop { chain.push(x); let .Some(y) = back[x] else { break }; x = y }
+    chain.reverse()
+    for c in chain {
+        // Two stretches may claim the same words: both let go of them.
+        let first = s[c][0].first
+        let end = if out.len() > 0u64 { out[out.len() - 1u64].end } else { 0u64 }
+        while out.len() > 0u64 && out[out.len() - 1u64].end > first + 4u64 { out.truncate(out.len() - 1u64) }
+        for q in s[c] { if q.first + 4u64 >= end { out.push(q) } }
+    }
+    out
+}
+
+/// Looks again where nothing was found, now that the words on both sides are known.
+fn again(l: Lengths, all: [Spot], move found: Vec<Spot>, end_ms: u64, many: u64) -> Vec<Spot> needs { std.tasks.Tasks } {
+    let n = l.stop.len()
+    for _ in 0u64..2u64 {
+        if found.is_empty() { return found }
+        let fresh = Vec.new<Spot>()
+        for i in 1u64..found.len() + 1u64 {
+            let p = found[i - 1u64]
+            let (to, next, last) = if i < found.len() { (found[i].from, found[i].first, found[i].first) } else { (end_ms, std.num.min(n, p.end + 6000u64), std.num.min(n, p.end + 6000u64)) }
+            if to < p.to + 45000u64 || next < p.end + 40u64 { continue }
+            let here = Vec.new<Run>()
+            for q in all { if p.to <= q.from && q.from < to { here.push(Run { from: q.from, to: q.to }) } }
+            if here.len() < 8u64 { continue }
+            let (best, _) = place_any(l, if p.end > 5u64 { p.end - 5u64 } else { 0u64 }, std.num.min(n, last + 5u64), here, [46.0f32, 50.0f32, 54.0f32, 58.0f32, 62.0f32], many)
+            if best.cost / here.len().to_f32() < GOOD { for q in spots(here, best) { fresh.push(q) } }
+        }
+        if fresh.is_empty() { return found }
+        let seen = Set.new<u64>()
+        for q in fresh { seen.insert(q.from) }
+        for q in found { if !seen.contains(q.from) { fresh.push(q) } }
+        fresh.sort_by { a, b => a.from.cmp(b.from) }
+        found = steady(fresh)
+    }
+    found
+}
+
+test "runs of speech" {
+    let loud = Vec.new<u16>()
+    // A word, a short break, a word, a pause, a click, a pause, a word.
+    for p in [(0u64, 20u64), (900u64, 30u64), (10u64, 8u64), (900u64, 20u64), (10u64, 20u64), (900u64, 2u64), (10u64, 20u64), (900u64, 30u64), (0u64, 20u64)] { for _ in 0u64..p.1 { loud.push(p.0.to_u16()) } }
+    let r = runs(loud)
+    assert r.len() == 2u64
+    assert r[0] == Run { from: 200u64, to: 780u64 }
+    assert r[1] == Run { from: 1200u64, to: 1500u64 }
+}

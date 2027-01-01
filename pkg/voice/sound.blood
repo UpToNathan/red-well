@@ -1,0 +1,324 @@
+/// The sound of a book as the numbers that tell letters apart: for every 10 ms the shape of its
+/// spectrum (13 mel cepstra; how they change is worked out when asked for) and how loud it is.
+namespace redwell.voice
+
+/// Samples in a second of the sound that is listened to.
+pub const RATE: u64 = 16000u64
+/// Milliseconds from one look at the sound to the next.
+pub const STEP_MS: u64 = 10u64
+
+priv const HOP: u64 = 160u64
+priv const WINDOW: u64 = 400u64
+priv const FFT: u64 = 512u64
+priv const HALF: u64 = 256u64
+priv const BANDS: u64 = 26u64
+priv const SHAPE: u64 = 13u64
+/// Numbers for each step: the shape, its change and the change of that, and one to make it a round 40.
+const WIDE: u64 = 40u64
+/// The shape is kept as whole numbers, this many times larger.
+priv const FINE: f32 = 100.0f32
+/// The voice and the room change over a book, so each ten minutes are measured by themselves.
+priv const PART: u64 = 60000u64
+
+/// A stretch of sound on its own, before it is put behind the others.
+pub struct Heard { priv shape: Vec<i16>, priv loud: Vec<u16> }
+
+pub struct Sound {
+    priv shape: Vec<i16>
+    /// The loudness of each step, from 0 to 65535.
+    pub loud: Vec<u16>
+    /// The middle and one over the spread of each number, for every part.
+    priv mean: Vec<f32>
+    priv tight: Vec<f32>
+}
+
+pub fn Sound.new() -> Sound { Sound { shape: Vec.new<i16>(), loud: Vec.new<u16>(), mean: Vec.new<f32>(), tight: Vec.new<f32>() } }
+
+/// How many steps long it is.
+pub fn Sound.len(s: Sound) -> u64 { s.loud.len() }
+
+pub fn Sound.add(mut s: Sound, h: Heard) {
+    for v in h.shape { s.shape.push(v) }
+    for v in h.loud { s.loud.push(v) }
+}
+
+/// What `Ear` works with for every window.
+pub struct Ear {
+    priv window: Vec<f32>
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    /// The first bin of each band, and its weights from there on.
+    priv first: Vec<u64>
+    priv weights: Vec<Vec<f32>>
+    /// How much of each band goes into each number of the shape, 16 for every band.
+    priv turn: Vec<f32>
+}
+
+priv fn mel(hz: f64) -> f64 { 1127.0 * std.f64.ln(1.0 + hz / 700.0) }
+
+/// Where band `m` begins, in Hz; the next one is its middle and the one after that its end.
+priv fn edge(m: u64) -> f64 { 700.0 * (std.f64.exp((mel(80.0) + (mel(7600.0) - mel(80.0)) * m.to_f64() / 27.0) / 1127.0) - 1.0) }
+
+pub fn Ear.new() -> Ear {
+    let pi = 3.141592653589793
+    let e = Ear { window: Vec.new<f32>(), cos: Vec.new<f32>(), sin: Vec.new<f32>(), first: Vec.new<u64>(), weights: Vec.new<Vec<f32>>(), turn: Vec.new<f32>() }
+    for i in 0u64..WINDOW { e.window.push((0.54 - 0.46 * std.f64.cos(2.0 * pi * i.to_f64() / 399.0)).to_f32()) }
+    for i in 0u64..HALF { let a = -2.0 * pi * i.to_f64() / 512.0; e.cos.push(std.f64.cos(a).to_f32()); e.sin.push(std.f64.sin(a).to_f32()) }
+    for m in 0u64..BANDS {
+        let (a, b, c) = (edge(m), edge(m + 1u64), edge(m + 2u64))
+        let w = Vec.new<f32>()
+        let first = 0u64
+        for k in 1u64..HALF + 1u64 {
+            let f = k.to_f64() * 31.25
+            let v = std.f64.min((f - a) / (b - a), (c - f) / (c - b))
+            if v > 0.0 { if w.is_empty() { first = k }; w.push(v.to_f32()) }
+        }
+        e.first.push(first)
+        e.weights.push(move w)
+        for c in 0u64..16u64 {
+            let x = c.to_f64()
+            e.turn.push(if c < SHAPE { (std.f64.sqrt(2.0 / 26.0) * std.f64.cos(pi * x * (m.to_f64() + 0.5) / 26.0) * (1.0 + 11.0 * std.f64.sin(pi * x / 22.0))).to_f32() } else { 0.0f32 })
+        }
+    }
+    e
+}
+
+/// Hears `steps` steps of `sound`, one channel at `RATE`. What is missing at its end is silent.
+pub fn Ear.hear(e: Ear, sound: [f32], steps: u64) -> Heard {
+    let out = Heard { shape: Vec.with_capacity<i16>(steps * SHAPE), loud: Vec.with_capacity<u16>(steps) }
+    let re = Vec.filled<f32>(FFT, 0.0f32)
+    let im = Vec.filled<f32>(FFT, 0.0f32)
+    let power = Vec.filled<f32>((HALF + 1u64) * 2u64, 0.0f32)
+    let t = 0u64
+    while t < steps {
+        // Two windows go through one transform, the second as the imaginary part.
+        for x in mut re { x = 0.0f32 }
+        for x in mut im { x = 0.0f32 }
+        let one = load(e, sound, t * HOP, mut re)
+        let two = load(e, sound, (t + 1u64) * HOP, mut im)
+        transform(e, mut re, mut im)
+        for k in 1u64..HALF + 1u64 {
+            let (a, b, c, d) = (re[k], im[k], re[FFT - k], im[FFT - k])
+            power[k] = ((a + c) * (a + c) + (b - d) * (b - d)) * 0.25f32
+            power[HALF + 1u64 + k] = ((b + d) * (b + d) + (c - a) * (c - a)) * 0.25f32
+        }
+        shape(e, power[0u64..HALF + 1u64], mut out.shape)
+        out.loud.push(one)
+        if t + 1u64 < steps { shape(e, power[HALF + 1u64..power.len()], mut out.shape); out.loud.push(two) }
+        t = t + 2u64
+    }
+    out
+}
+
+/// Puts one window of sound at `at` in `to`, its high notes raised, and says how loud it is.
+priv fn load(e: Ear, sound: [f32], at: u64, mut to: [f32]) -> u16 {
+    let n = if at < sound.len() { std.num.min(WINDOW, sound.len() - at) } else { 0u64 }
+    if n == 0u64 { return 0u16 }
+    let x = sound[at..at + n]
+    let sum = 0.0f32
+    for v in x { sum = sum + v }
+    let mid = sum / 400.0f32
+    let all = 0.0f32
+    let last = x[0] - mid
+    for i in 0u64..n {
+        let v = x[i] - mid
+        all = all + v * v
+        to[i] = (v - 0.97f32 * last) * e.window[i] * 32768.0f32
+        last = v
+    }
+    std.f32.min(std.f32.sqrt(all / 400.0f32) * 65536.0f32, 65535.0f32).to_u16()
+}
+
+priv fn transform(e: Ear, mut re: [f32], mut im: [f32]) {
+    let j = 0u64
+    for i in 1u64..FFT {
+        let bit = HALF
+        while j & bit != 0u64 { j = j ^ bit; bit = bit / 2u64 }
+        j = j ^ bit
+        if i < j { let a = re[i]; re[i] = re[j]; re[j] = a; let b = im[i]; im[i] = im[j]; im[j] = b }
+    }
+    let half = 1u64
+    while half < FFT {
+        let skip = HALF / half
+        let i = 0u64
+        while i < FFT {
+            if half >= 8u64 {
+                let k = 0u64
+                while k < half {
+                    let c = std.simd.f32x8.from_array([e.cos[k * skip], e.cos[(k + 1u64) * skip], e.cos[(k + 2u64) * skip], e.cos[(k + 3u64) * skip], e.cos[(k + 4u64) * skip], e.cos[(k + 5u64) * skip], e.cos[(k + 6u64) * skip], e.cos[(k + 7u64) * skip]])
+                    let s = std.simd.f32x8.from_array([e.sin[k * skip], e.sin[(k + 1u64) * skip], e.sin[(k + 2u64) * skip], e.sin[(k + 3u64) * skip], e.sin[(k + 4u64) * skip], e.sin[(k + 5u64) * skip], e.sin[(k + 6u64) * skip], e.sin[(k + 7u64) * skip]])
+                    let p = i + k
+                    let q = p + half
+                    let (rp, ip) = (std.simd.f32x8.load_slice(re, p), std.simd.f32x8.load_slice(im, p))
+                    let (rq, iq) = (std.simd.f32x8.load_slice(re, q), std.simd.f32x8.load_slice(im, q))
+                    let tr = rq * c - iq * s
+                    let ti = rq * s + iq * c
+                    std.simd.f32x8.store_slice(rp - tr, mut re, q)
+                    std.simd.f32x8.store_slice(ip - ti, mut im, q)
+                    std.simd.f32x8.store_slice(rp + tr, mut re, p)
+                    std.simd.f32x8.store_slice(ip + ti, mut im, p)
+                    k = k + 8u64
+                }
+            } else {
+                for k in 0u64..half {
+                    let (c, s) = (e.cos[k * skip], e.sin[k * skip])
+                    let p = i + k
+                    let q = p + half
+                    let tr = re[q] * c - im[q] * s
+                    let ti = re[q] * s + im[q] * c
+                    re[q] = re[p] - tr
+                    im[q] = im[p] - ti
+                    re[p] = re[p] + tr
+                    im[p] = im[p] + ti
+                }
+            }
+            i = i + half * 2u64
+        }
+        half = half * 2u64
+    }
+}
+
+priv fn shape(e: Ear, power: [f32], mut out: Vec<i16>) {
+    let low = std.simd.f32x8.splat(0.0f32)
+    let high = low
+    for m in 0u64..BANDS {
+        let sum = 1000.0f32
+        let k = e.first[m]
+        for w in e.weights[m] { sum = sum + w * power[k]; k = k + 1u64 }
+        let v = std.simd.f32x8.splat(std.f32.ln(sum))
+        low = std.simd.f32x8.fma(std.simd.f32x8.load_slice(e.turn, m * 16u64), v, low)
+        high = std.simd.f32x8.fma(std.simd.f32x8.load_slice(e.turn, m * 16u64 + 8u64), v, high)
+    }
+    let a = std.simd.f32x8.to_array(low)
+    let b = std.simd.f32x8.to_array(high)
+    for c in 0u64..SHAPE { out.push(std.f32.round(std.f32.clamp((if c < 8u64 { a[c] } else { b[c - 8u64] }) * FINE, -32000.0f32, 32000.0f32)).to_i16()) }
+}
+
+/// Measures each part, once all sound is there.
+pub fn Sound.settle(mut s: Sound) {
+    s.mean.clear()
+    s.tight.clear()
+    let at = 0u64
+    while at < s.len() {
+        let end = std.num.min(at + PART, s.len())
+        let last = s.mean.len()
+        // The end of the book may be too short to go by.
+        if end - at <= 3000u64 && last > 0u64 {
+            for i in 0u64..WIDE { s.mean.push(s.mean[last - WIDE + i]); s.tight.push(s.tight[last - WIDE + i]) }
+            break
+        }
+        let raw = s.plain(at, end)
+        let (sum, all) = (Vec.filled<f64>(WIDE, 0.0), Vec.filled<f64>(WIDE, 0.0))
+        for t in 0u64..end - at { for i in 0u64..WIDE { let v = raw[t * WIDE + i].to_f64(); sum[i] = sum[i] + v; all[i] = all[i] + v * v } }
+        let n = (end - at).to_f64()
+        for i in 0u64..WIDE {
+            let m = sum[i] / n
+            s.mean.push(m.to_f32())
+            s.tight.push((1.0 / (std.f64.sqrt(std.f64.max(all[i] / n - m * m, 0.0)) + 0.000001)).to_f32())
+        }
+        for i in WIDE - 1u64..WIDE { s.tight[s.tight.len() - WIDE + i] = 0.0f32 }
+        at = end
+    }
+}
+
+/// The steps `from..to` as they are, `WIDE` numbers each.
+priv fn Sound.plain(s: Sound, from: u64, to: u64) -> Vec<f32> {
+    let n = to - from
+    let out = Vec.filled<f32>(n * WIDE, 0.0f32)
+    let last = s.len() - 1u64
+    // The shape from four steps before to four after, and its change from two before to two after.
+    let own = Vec.with_capacity<f32>((n + 8u64) * SHAPE)
+    for t in 0u64..n + 8u64 {
+        let q = std.num.min(if from + t > 4u64 { from + t - 4u64 } else { 0u64 }, last)
+        for v in s.shape[q * SHAPE..(q + 1u64) * SHAPE] { own.push(v.to_f32() / FINE) }
+    }
+    let change = Vec.with_capacity<f32>((n + 4u64) * SHAPE)
+    for t in 0u64..n + 4u64 { for c in 0u64..SHAPE {
+        let p = (t + 2u64) * SHAPE + c
+        change.push((own[p + SHAPE] - own[p - SHAPE] + 2.0f32 * (own[p + 2u64 * SHAPE] - own[p - 2u64 * SHAPE])) / 10.0f32)
+    } }
+    for t in 0u64..n { for c in 0u64..SHAPE {
+        let p = (t + 2u64) * SHAPE + c
+        out[t * WIDE + c] = own[(t + 4u64) * SHAPE + c]
+        out[t * WIDE + SHAPE + c] = change[p]
+        out[t * WIDE + 2u64 * SHAPE + c] = (change[p + SHAPE] - change[p - SHAPE] + 2.0f32 * (change[p + 2u64 * SHAPE] - change[p - 2u64 * SHAPE])) / 10.0f32
+    } }
+    out
+}
+
+/// The steps `from..to`, each number measured by what is usual around there.
+fn Sound.steps(s: Sound, from: u64, to: u64) -> Vec<f32> {
+    let out = s.plain(from, to)
+    for t in 0u64..to - from {
+        let part = std.num.min((from + t) / PART * WIDE, s.mean.len() - WIDE)
+        let k = 0u64
+        while k < WIDE {
+            let v = (std.simd.f32x8.load_slice(out, t * WIDE + k) - std.simd.f32x8.load_slice(s.mean, part + k)) * std.simd.f32x8.load_slice(s.tight, part + k)
+            std.simd.f32x8.store_slice(v, mut out, t * WIDE + k)
+            k = k + 8u64
+        }
+    }
+    out
+}
+
+/// Makes sound of any rate into sound at `RATE`, without what is too high for it.
+pub struct Thinner { priv rate: u64, priv apart: u64, priv half: u64, priv taps: Vec<f32> }
+
+priv fn common(a: u64, b: u64) -> u64 { if b == 0u64 { a } else { common(b, a % b) } }
+
+pub fn Thinner.new(rate: u64) -> Thinner {
+    let pi = 3.141592653589793
+    let both = common(rate, RATE)
+    let t = Thinner { rate, apart: both, half: 0u64, taps: Vec.new<f32>() }
+    let cut = 0.475 * std.num.min(rate, RATE).to_f64() / rate.to_f64()
+    t.half = (5.0 / cut).to_u64() + 1u64
+    // One row of taps for every place a sample can fall between two others.
+    for p in 0u64..RATE / both {
+        let off = (p * both).to_f64() / RATE.to_f64()
+        for i in 0u64..t.half * 2u64 {
+            let x = i.to_f64() - (t.half - 1u64).to_f64() - off
+            let y = 2.0 * pi * cut * x
+            let w = 0.5 + 0.5 * std.f64.cos(pi * std.f64.clamp(x / t.half.to_f64(), -1.0, 1.0))
+            t.taps.push((2.0 * cut * w * (if std.f64.abs(y) < 0.000000001 { 1.0 } else { std.f64.sin(y) / y })).to_f32())
+        }
+    }
+    t
+}
+
+/// How much sound it wants before and after what it is asked for, in milliseconds.
+pub fn Thinner.edge_ms(t: Thinner) -> u64 { t.half * 1000u64 / t.rate + 1u64 }
+
+/// `steps` steps of sound from `from_ms` on, out of `sound`, which begins at `at_ms`.
+pub fn Thinner.thin(t: Thinner, sound: [f32], at_ms: u64, from_ms: u64, steps: u64) -> Vec<f32> {
+    let n = steps * HOP + WINDOW
+    let out = Vec.with_capacity<f32>(n)
+    let begin = at_ms * t.rate / 1000u64
+    let first = from_ms * (RATE / 1000u64)
+    let wide = t.half * 2u64
+    for j in first..first + n {
+        let at = j * t.rate
+        let row = at % RATE / t.apart * wide
+        let left = (at / RATE + 1u64).to_i64() - t.half.to_i64() - begin.to_i64()
+        let sum = 0.0f32
+        for i in 0u64..wide {
+            let k = left + i.to_i64()
+            if k >= 0i64 && k.to_u64() < sound.len() { sum = sum + sound[k.to_u64()] * t.taps[row + i] }
+        }
+        out.push(sum)
+    }
+    out
+}
+
+test "sound keeps its pitch and place at another rate" {
+    // 1000 Hz from the first half second on, at 44100.
+    let wave = Vec.new<f32>()
+    for i in 0u64..44100u64 { wave.push(if i < 22050u64 { 0.0f32 } else { std.f64.sin(i.to_f64() * 6.283185307 * 1000.0 / 44100.0).to_f32() * 0.5f32 }) }
+    let t = Thinner.new(44100u64)
+    let out = t.thin(wave, 0u64, 100u64, 80u64)
+    assert out.len() == 80u64 * 160u64 + 400u64
+    for v in out[0u64..6300u64] { assert std.f32.abs(v) < 0.01f32 }
+    for i in 6500u64..12000u64 { assert std.f32.abs(out[i] - std.f64.sin((i + 1600u64).to_f64() * 6.283185307 / 16.0).to_f32() * 0.5f32) < 0.01f32 }
+    let h = Ear.new().hear(out, 80u64)
+    assert h.loud[10] < 100u16
+    assert h.loud[60] > 20000u16
+}

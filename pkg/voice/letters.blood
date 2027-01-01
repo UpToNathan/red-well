@@ -1,0 +1,192 @@
+/// How each letter sounds when this reader says it: three parts to a letter and three to silence, each
+/// a mix of up to eight normal distributions. It is learnt from the book itself.
+namespace redwell.voice
+
+/// Parts of letters, and of silence.
+const PARTS: u64 = 81u64
+const SILENCE: u64 = 78u64
+priv const MIX: u64 = 8u64
+/// Steps it takes to learn one distribution.
+priv const ENOUGH: u64 = 30u64
+priv const NARROW: f32 = 0.02f32
+priv const UNUSED: f32 = -1.0e30f32
+priv const LN_TAU: f32 = 1.837877f32
+/// How many of the numbers of a step say something.
+priv const USED: f32 = 39.0f32
+
+/// One part: for each distribution its middle, one over its variance, and how much of the part it is.
+struct Part { mid: Vec<f32>, tight: Vec<f32>, share: Vec<f32> }
+struct Letters { parts: Vec<Part> }
+
+fn Letters.new() -> Letters {
+    let l = Letters { parts: Vec.new<Part>() }
+    for _ in 0u64..PARTS { l.parts.push(Part { mid: Vec.new<f32>(), tight: Vec.new<f32>(), share: Vec.new<f32>() }) }
+    l
+}
+
+/// How far `x` is from distribution `m`.
+@inline(always)
+priv fn apart(p: Part, m: u64, x: [f32], at: u64) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let k = 0u64
+    while k < WIDE {
+        let d = std.simd.f32x8.load_slice(x, at + k) - std.simd.f32x8.load_slice(p.mid, m * WIDE + k)
+        sum = std.simd.f32x8.fma(d * d, std.simd.f32x8.load_slice(p.tight, m * WIDE + k), sum)
+        k = k + 8u64
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// How well each step in `x` fits each part, as logarithms: `PARTS` numbers and one free place for each.
+fn Letters.fit_of(l: Letters, x: [f32]) -> Vec<f32> {
+    let n = x.len() / WIDE
+    let out = Vec.filled<f32>(n * (PARTS + 1u64), 0.0f32)
+    for t in 0u64..n { for s in 0u64..PARTS { out[t * (PARTS + 1u64) + s] = like(l.parts[s], x, t * WIDE) } }
+    out
+}
+
+@inline
+priv fn like(p: Part, x: [f32], at: u64) -> f32 {
+    let each = [UNUSED; 8]
+    let best = UNUSED
+    let n = p.share.len()
+    for m in 0u64..n {
+        let v = p.share[m] - 0.5f32 * apart(p, m, x, at)
+        each[m] = v
+        if v > best { best = v }
+    }
+    let sum = 0.0f32
+    for m in 0u64..n { if each[m] > best - 12.0f32 { sum = sum + std.f32.exp(each[m] - best) } }
+    best + std.f32.ln(sum)
+}
+
+priv fn Part.weigh(mut p: Part, m: u64, share: f32) {
+    let v = std.f32.ln(share) - 0.5f32 * USED * LN_TAU
+    for d in 0u64..WIDE - 1u64 { v = v + 0.5f32 * std.f32.ln(p.tight[m * WIDE + d]) }
+    p.share[m] = v
+}
+
+/// The middle and variance of many steps, as one distribution.
+priv fn Part.one(x: [f32], narrow: f32) -> Part {
+    let p = Part { mid: Vec.filled<f32>(WIDE, 0.0f32), tight: Vec.filled<f32>(WIDE, 0.0f32), share: [0.0f32].to_vec() }
+    let n = (x.len() / WIDE).to_f64()
+    for d in 0u64..WIDE - 1u64 {
+        let (sum, all) = (0.0f64, 0.0f64)
+        let i = d
+        while i < x.len() { let v = x[i].to_f64(); sum = sum + v; all = all + v * v; i = i + WIDE }
+        let mid = sum / n
+        p.mid[d] = mid.to_f32()
+        p.tight[d] = 1.0f32 / std.f32.max((all / n - mid * mid).to_f32(), narrow)
+    }
+    p.weigh(0u64, 1.0f32)
+    p
+}
+
+/// Moves the distributions to where their steps are, `times` over.
+priv fn Part.better(mut p: Part, x: [f32], times: u64) {
+    let m = p.share.len()
+    let n = x.len() / WIDE
+    for _ in 0u64..times {
+        let share = Vec.filled<f32>(m, 0.0f32)
+        let sum = Vec.filled<f32>(m * WIDE, 0.0f32)
+        let all = Vec.filled<f32>(m * WIDE, 0.0f32)
+        for t in 0u64..n {
+            let each = [0.0f32; 8]
+            let best = UNUSED
+            for k in 0u64..m { each[k] = p.share[k] - 0.5f32 * apart(p, k, x, t * WIDE); if each[k] > best { best = each[k] } }
+            let whole = 0.0f32
+            for k in 0u64..m { each[k] = if each[k] > best - 12.0f32 { std.f32.exp(each[k] - best) } else { 0.0f32 }; whole = whole + each[k] }
+            for k in 0u64..m {
+                if each[k] == 0.0f32 { continue }
+                let own = each[k] / whole
+                share[k] = share[k] + own
+                let w = std.simd.f32x8.splat(own)
+                let d = 0u64
+                while d < WIDE {
+                    let v = std.simd.f32x8.load_slice(x, t * WIDE + d)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(w, v, std.simd.f32x8.load_slice(sum, k * WIDE + d)), mut sum, k * WIDE + d)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(w * v, v, std.simd.f32x8.load_slice(all, k * WIDE + d)), mut all, k * WIDE + d)
+                    d = d + 8u64
+                }
+            }
+        }
+        for k in 0u64..m {
+            if share[k] < 3.0f32 { continue }
+            for d in 0u64..WIDE - 1u64 {
+                let mid = sum[k * WIDE + d] / share[k]
+                p.mid[k * WIDE + d] = mid
+                p.tight[k * WIDE + d] = 1.0f32 / std.f32.max(all[k * WIDE + d] / share[k] - mid * mid, NARROW)
+            }
+            p.weigh(k, share[k] / n.to_f32())
+        }
+    }
+}
+
+/// Splits the largest distributions in two, up to `want`.
+priv fn Part.split(mut p: Part, x: [f32], want: u64) {
+    while p.share.len() < want {
+        let have = p.share.len()
+        let order = Vec.new<(f32, u64)>()
+        for m in 0u64..have {
+            let v = p.share[m]
+            for d in 0u64..WIDE - 1u64 { v = v - 0.5f32 * std.f32.ln(p.tight[m * WIDE + d]) }
+            order.push((v, m))
+        }
+        order.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+        for i in 0u64..std.num.min(have, want - have) {
+            let m = order[i].1
+            for d in 0u64..WIDE {
+                let tight = p.tight[m * WIDE + d]
+                let off = if tight > 0.0f32 { 0.2f32 / std.f32.sqrt(tight) } else { 0.0f32 }
+                let mid = p.mid[m * WIDE + d]
+                p.mid.push(mid + off)
+                p.mid[m * WIDE + d] = mid - off
+                p.tight.push(tight)
+            }
+            p.share[m] = p.share[m] - 0.6931472f32
+            p.share.push(p.share[m])
+        }
+        p.better(x, 4u64)
+    }
+}
+
+/// Learns from the steps in `x`, where `label` says which part each one is (`PARTS` for none), with up
+/// to `mix` distributions to a part. What was known is the start, unless it is the `first` time.
+fn Letters.learn(mut l: Letters, x: [f32], label: [u8], mix: u64, first: bool, many: u64) needs { std.tasks.Tasks } {
+    let old = l.parts.clone()
+    let fresh = std.tasks.for_n_bounded(PARTS, many, { s =>
+        let own = Vec.new<f32>()
+        for t in 0u64..label.len() { if label[t].to_u64() == s { for v in x[t * WIDE..(t + 1u64) * WIDE] { own.push(v) } } }
+        let n = own.len() / WIDE
+        // A letter that hardly comes up: whatever sounds like nothing else.
+        if n < 5u64 {
+            if old[s].share.len() > 0u64 { old[s].clone() }
+            else { let p = Part.one(x, 0.001f32); p.share[0] = p.share[0] - 5.0f32; p }
+        } else {
+            let p = if first || old[s].share.is_empty() { Part.one(own, 0.05f32) } else { old[s].clone() }
+            p.better(own, 2u64)
+            p.split(own, std.num.min(mix, std.num.min(MIX, std.num.max(1u64, n / ENOUGH))))
+            p
+        }
+    })
+    l.parts = move fresh
+}
+
+test "two letters are told apart" {
+    provide { std.tasks.PoolTasks } {
+        let x = Vec.new<f32>()
+        let label = Vec.new<u8>()
+        for t in 0u64..400u64 {
+            let s = t % 2u64
+            label.push(s.to_u8())
+            for d in 0u64..WIDE { x.push(if d == WIDE - 1u64 { 0.0f32 } else { s.to_f32() * 2.0f32 + ((t * 7u64 + d * 13u64) % 11u64).to_f32() * 0.1f32 }) }
+        }
+        let l = Letters.new()
+        l.learn(x, label, 1u64, true, 2u64)
+        l.learn(x, label, 4u64, false, 2u64)
+        let fit = l.fit_of(x)
+        for t in 0u64..400u64 { assert (fit[t * 82u64] > fit[t * 82u64 + 1u64]) == (t % 2u64 == 0u64) }
+        assert l.parts[0].share.len() == 4u64
+        assert l.parts[5].share.len() == 1u64
+    }
+}

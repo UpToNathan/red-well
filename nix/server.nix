@@ -66,17 +66,6 @@ in
       default = 7390;
       description = "The port it listens on. Pairing uses the next one up.";
     };
-    hex = mkOption {
-      type = types.nullOr types.package;
-      default = null;
-      description = "Hex, which listens to the audiobooks so that their voice can be linked to the text. Without it this computer links none, and takes the links other servers make.";
-    };
-    hexModels = mkOption {
-      type = types.str;
-      default = "${account.home}/.local/share/hex/models";
-      defaultText = "the user's ~/.local/share/hex/models";
-      description = "Where Hex keeps its speech models. The server may read them.";
-    };
     tailscaleOnly = mkOption {
       type = types.bool;
       default = false;
@@ -110,7 +99,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ] ++ lib.optional tailscale "tailscaled.service";
       environment.HOME = account.home;
-      path = [ pkgs.bash ] ++ lib.optional (cfg.hex != null) cfg.hex;
+      path = [ pkgs.bash ];
       serviceConfig = confined // {
         ExecStart = lib.escapeShellArgs ([
           "${cfg.package}/bin/redwell" "serve"
@@ -120,10 +109,10 @@ in
         IPAddressDeny = "any";
         IPAddressAllow = [ "localhost" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "100.64.0.0/10" ];
         RestartSec = 3;
-        # The books and Hex's models may be read, its state and cache written, and nothing else of the
-        # home folder is there.
-        BindReadOnlyPaths = cfg.books ++ lib.optional (cfg.hex != null) "-${cfg.hexModels}";
-        MemoryMax = if cfg.hex != null then "6G" else "2G";
+        # The books may be read, its state and cache written, and nothing else of the home folder is there.
+        BindReadOnlyPaths = cfg.books;
+        # Linking a book of fifty hours takes one and a half.
+        MemoryMax = "4G";
         TasksMax = 512;
       };
     };

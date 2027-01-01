@@ -5,7 +5,7 @@
 namespace redwell
 
 /// The same number as in package.blood, which is the one that counts; `npm/pack.ts` compares them.
-const VERSION: str = "0.1.8"
+const VERSION: str = "0.1.9"
 
 const HELP: str = """
     Reads EPUBs, plays M4B audiobooks, and highlights each word as it is read aloud.

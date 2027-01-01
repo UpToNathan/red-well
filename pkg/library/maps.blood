@@ -61,7 +61,7 @@ pub fn same_text(a: str, b: str) -> bool { a.is_empty() || b.is_empty() || a == 
 pub struct Linking {
     /// The book it is at; empty for none.
     pub key: str
-    /// Why it does nothing: `off`, `paused`, `battery` or `hex`; empty when it may work.
+    /// Why it does nothing: `off`, `paused` or `battery`; empty when it may work.
     pub why: str
 }
 

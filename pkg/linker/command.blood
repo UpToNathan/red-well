@@ -4,8 +4,6 @@ namespace redwell.linker
 priv const HELP: str = "usage: redwell map [status | pause | resume | next TITLE]"
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
-priv fn percent(l: redwell.wire.Linked) -> u64 { if l.total_ms == 0u64 { 0u64 } else { l.upto_ms * 100u64 / l.total_ms } }
-
 pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let what = if args.len() == 0u64 { "status" } else { args[0].clone() }
     if what == "next" && args.len() > 1u64 { return next(args.slice(1u64, args.len())) }
@@ -39,23 +37,20 @@ priv fn status() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.C
     for i in items {
         if i.audio.is_empty() || i.text.is_empty() { continue }
         both = both + 1u64
-        if redwell.library.whole(redwell.library.linked_here(i.key)) { done = done + 1u64 }
+        if finished(redwell.library.linked_here(i.key)) { done = done + 1u64 }
     }
     say("${done} of ${both} books with voice and text are linked.")
     let now = redwell.library.linking()
-    say("This computer: ${if !now.key.is_empty() { "${title_of(items, now.key)}, ${percent(redwell.library.linked_here(now.key))}%" } else {
+    say("This computer: ${if !now.key.is_empty() { title_of(items, now.key) } else {
         match now.why {
             "" => "nothing to do"
             "paused" => "paused; `redwell map resume` goes on"
             "battery" => "waits until it is plugged in"
-            "hex" => "Hex is missing or does not work, and it is what listens"
             _ => "does not link books; `redwell serve` does"
         }
     }}")
     for h in redwell.library.heard(std.sys.Clock.wall().ns) {
-        let upto = 0u64
-        for m in h.news.maps { if m.key == h.news.working { upto = percent(m) } }
-        say("${h.server}: ${if !h.news.links { "links no books now" } else if h.news.working.is_empty() { "nothing to do" } else { "${title_of(items, h.news.working)}, ${upto}%" }}")
+        say("${h.server}: ${if !h.news.links { "links no books now" } else if h.news.working.is_empty() { "nothing to do" } else { title_of(items, h.news.working) }}")
     }
     let asked = redwell.library.asked()
     if asked.len() > 0u64 { say("Asked for:") }
@@ -78,7 +73,7 @@ priv fn next(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         for h in hits { std.sys.Stdio.eprintln("  ${h.title}") }
         return 1u8
     }
-    if redwell.library.whole(redwell.library.linked_here(hits[0].key)) { say("${hits[0].title} is linked already."); return 0u8 }
+    if finished(redwell.library.linked_here(hits[0].key)) { say("${hits[0].title} is linked already."); return 0u8 }
     let _ = redwell.library.ask_link(hits[0].key, std.sys.Clock.wall().ns)
     say("${hits[0].title} comes next.")
     if redwell.syncjob.paused() { say("This computer is paused, though: `redwell map resume` goes on.") }

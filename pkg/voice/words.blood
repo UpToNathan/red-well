@@ -1,0 +1,185 @@
+/// The words of a book as a reader says them: numbers and abbreviations spelled out, accents taken
+/// off, and after each one how likely the reader pauses there.
+namespace redwell.voice
+
+pub struct Word {
+    /// Its letters, `a` to `z` only. Never empty.
+    pub say: str
+    /// The pause after it: 3 ends a sentence, 2 is a semicolon or a dash, 1 a comma, 0 nothing.
+    pub stop: u8
+    /// What a pause after it costs, as a logarithm.
+    pub rest: f32
+    /// Its bytes in the text.
+    pub from: u32
+    pub to: u32
+}
+
+/// What `À` to `ſ` are without their accents. `*` and `/` are no letters; `_` is two (see `pair`).
+priv const PLAIN: str = "AAAAAA_CEEEEIIIIDNOOOOO*_UUUUYT_aaaaaa_ceeeeiiiidnooooo/_uuuuytyAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOo__RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"
+
+priv fn pair(c: u32) -> str {
+    if c == 198u32 || c == 230u32 { "ae" } else if c == 338u32 || c == 339u32 { "oe" } else if c == 223u32 { "ss" } else { "o" }
+}
+
+@derive(Copy)
+priv struct Sign { c: u32, plain: u8, at: u32 }
+
+priv fn is_letter(c: u8) -> bool { c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 }
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// The text as single signs. `plain` is the letter or digit, `_` for two letters, `'` for an
+/// apostrophe and 0 for all else.
+priv fn signs(text: str) -> Vec<Sign> {
+    let out = Vec.new<Sign>()
+    let at = 0u64
+    for ch in text.chars() {
+        let c: u32 = ch
+        let plain = if c < 128u32 { let b = c.to_u8(); if is_letter(b) || is_digit(b) || b == 39u8 { b } else { 0u8 } }
+            else if c == 0x2019u32 || c == 0x2018u32 { 39u8 }
+            else if c >= 192u32 && c < 384u32 { let b = PLAIN.byte((c - 192u32).to_u64()); if is_letter(b) || b == 95u8 { b } else { 0u8 } }
+            else { 0u8 }
+        out.push(Sign { c, plain, at: at.to_u32() })
+        at = at + (if c < 128u32 { 1u64 } else if c < 2048u32 { 2u64 } else if c < 65536u32 { 3u64 } else { 4u64 })
+    }
+    out
+}
+
+/// Splits a paragraph into its words. A new line in it ends a sentence, as the end of it does.
+pub fn words(text: str) -> Vec<Word> {
+    let s = signs(text)
+    let out = Vec.new<Word>()
+    let i = 0u64
+    while i < s.len() {
+        if s[i].plain == 0u8 || s[i].plain == 39u8 { i = i + 1u64; continue }
+        let from = i
+        while i < s.len() && s[i].plain != 0u8 && (s[i].plain != 39u8 || i + 1u64 < s.len() && is_letter(s[i + 1u64].plain)) { i = i + 1u64 }
+        let next = i
+        while next < s.len() && (s[next].plain == 0u8 || s[next].plain == 39u8) { next = next + 1u64 }
+        let after = what_follows(s[i..next], next == s.len())
+        let raw = std.bytes.Bytes.new()
+        for g in s[from..i] { if g.plain == 95u8 { raw.push_str(pair(g.c)) } else if g.plain != 39u8 { raw.push_byte(g.plain) } }
+        let short = if after.len() > 0u64 && after[0] == 46u32 && !is_digit(raw.view_of()[0]) && raw.view_of()[0] <= 90u8 { abbreviation(raw.view_of()) } else { "" }
+        // The full stop belongs to the abbreviation.
+        let rest = if short.is_empty() { after[0u64..after.len()] } else { after[1u64..after.len()] }
+        out.push(Word {
+            say: if short.is_empty() { said(raw.view_of()) } else { short }, stop: stop_of(rest), rest: rest_of(rest),
+            from: s[from].at, to: if i < s.len() { s[i].at } else { text.len().to_u32() }
+        })
+        i = next
+    }
+    out
+}
+
+/// The signs between a word and the next, with a full stop in front where the line ends without one.
+priv fn what_follows(s: [Sign], last: bool) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let ends = last
+    let marked = false
+    for g in s {
+        if g.c == 10u32 { ends = true }
+        if g.c == 46u32 || g.c == 33u32 || g.c == 63u32 || g.c == 0x2026u32 { marked = true }
+    }
+    if ends && !marked { out.push(46u32) }
+    for g in s {
+        if out.len() == 5u64 { break }
+        out.push(if g.c == 0x2026u32 { 46u32 } else if g.c == 0x2013u32 { 0x2014u32 } else if g.plain == 39u8 { 39u32 } else { g.c })
+    }
+    out
+}
+
+priv fn one_of(s: [u32], most: u64, signs: [u32]) -> bool {
+    for i in 0u64..std.num.min(most, s.len()) { for c in signs { if s[i] == c { return true } } }
+    false
+}
+
+priv fn stop_of(s: [u32]) -> u8 {
+    if one_of(s, 4u64, [46u32, 33u32, 63u32]) { return 3u8 }
+    if one_of(s, 3u64, [59u32, 58u32, 0x2014u32]) { return 2u8 }
+    for i in 1u64..std.num.max(1u64, std.num.min(3u64, s.len())) { if s[i] == 45u32 && s[i - 1u64] == 45u32 { return 2u8 } }
+    if one_of(s, 3u64, [44u32, 34u32, 0x201cu32, 0x201du32, 40u32, 41u32]) { return 1u8 }
+    0u8
+}
+
+priv fn rest_of(s: [u32]) -> f32 {
+    if one_of(s, 3u64, [46u32, 33u32, 63u32, 59u32, 58u32, 0x2014u32]) { return -0.5f32 }
+    if one_of(s, 2u64, [44u32, 34u32, 0x201cu32, 0x201du32, 40u32, 41u32, 45u32, 39u32]) { return -1.5f32 }
+    // Nobody pauses in the middle of a phrase, or hardly ever.
+    -10.0f32
+}
+
+priv fn text_of(b: [u8]) -> str { try { std.text.from_utf8_slice(b)? } catch { _ => "" } }
+
+/// What a word with a full stop after it is short for, or nothing.
+priv fn abbreviation(w: [u8]) -> str {
+    match text_of(w).lower() {
+        "mr" => "mister", "mrs" => "missus", "dr" => "doctor", "st" => "saint", "no" => "number"
+        "m" => "monsieur", "mme" => "madame", "mlle" => "mademoiselle", _ => ""
+    }
+}
+
+/// The letters of a word as it is said: `1st`, `42` and `XIV` are numbers.
+priv fn said(w: [u8]) -> str {
+    let digits = 0u64
+    while digits < w.len() && is_digit(w[digits]) { digits = digits + 1u64 }
+    let out = std.bytes.Bytes.new()
+    if digits > 0u64 { spell(w[0u64..digits], mut out) }
+    else if w.len() >= 2u64 && roman(w) is .Some(n) { number(n, mut out) }
+    if out.is_empty() || digits > 0u64 { for c in w[digits..w.len()] { if is_letter(c) { out.push_byte(lower(c)) } else { digit(c, mut out) } } }
+    if out.is_empty() { out.push_byte(101u8) }
+    text_of(out.view_of())
+}
+
+priv fn digit(c: u8, mut out: std.bytes.Bytes) { number((c - 48u8).to_u64(), mut out) }
+
+priv fn spell(d: [u8], mut out: std.bytes.Bytes) {
+    if d.len() > 7u64 { for c in d { digit(c, mut out) }; return }
+    let n = 0u64
+    for c in d { n = n * 10u64 + (c - 48u8).to_u64() }
+    number(n, mut out)
+}
+
+/// A number in capital letters, as chapters have; `.None` for other words. A lone `I` is a word.
+priv fn roman(w: [u8]) -> Option<u64> {
+    let total = 0u64
+    let last = 0u64
+    let i = w.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let v = match w[i] { 73u8 => 1u64, 86u8 => 5u64, 88u8 => 10u64, 76u8 => 50u64, 67u8 => 100u64, _ => 0u64 }
+        if v == 0u64 { return .None }
+        if v < last { if total < v { return .None }; total = total - v } else { total = total + v; last = v }
+    }
+    .Some(total)
+}
+
+priv const SMALL: [str; 20] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+priv const TENS: [str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+priv fn number(n: u64, mut out: std.bytes.Bytes) {
+    if n < 20u64 { out.push_str(SMALL[n]); return }
+    if n < 100u64 {
+        out.push_str(TENS[n / 10u64])
+        if n % 10u64 > 0u64 { out.push_str(SMALL[n % 10u64]) }
+        return
+    }
+    // Years.
+    if n >= 1100u64 && n < 2000u64 && n % 100u64 > 0u64 { number(n / 100u64, mut out); number(n % 100u64, mut out); return }
+    let (step, name) = if n < 1000u64 { (100u64, "hundred") } else if n < 1000000u64 { (1000u64, "thousand") } else { (1000000u64, "million") }
+    number(n / step, mut out)
+    out.push_str(name)
+    if n % step > 0u64 { number(n % step, mut out) }
+}
+
+test "words as they are said" {
+    let w = words("Mr. Séguin’s café—No. 42, Chapter XIV\nIn 1815 I “cried”…")
+    let said = ["mister", "seguins", "cafe", "number", "fortytwo", "chapter", "fourteen", "in", "eighteenfifteen", "i", "cried"]
+    let stop = [0u8, 0u8, 2u8, 0u8, 1u8, 0u8, 3u8, 0u8, 0u8, 1u8, 3u8]
+    assert w.len() == said.len()
+    for i in 0u64..w.len() { assert w[i].say == said[i]; assert w[i].stop == stop[i] }
+    assert w[1].from == 4u32
+    assert w[1].to == 15u32
+    assert PLAIN.len() == 192u64
+    assert words("1st Ørsted æon ’tis rock’n’roll")[0].say == "onest"
+    assert words("… ’ —").len() == 0u64
+}

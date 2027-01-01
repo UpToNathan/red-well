@@ -1,0 +1,8 @@
+/// Red Well voice: finds when each word of a book is spoken, from its text and the sound of its
+/// reading alone. Pure Blood, no I/O.
+Package {
+    name: "redwell.voice"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+}

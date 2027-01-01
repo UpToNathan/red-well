@@ -68,8 +68,8 @@ On macOS and Windows, install Blood and Bun, run `bun npm/wgpu.ts macos-arm64` (
 the same two builds. How the packages and releases are made: [docs/NPM.md](docs/NPM.md).
 
 ## Linking voice to text
-`redwell serve` does this by itself, one book after the other, with
-[Hex](https://github.com/anomalyco/hex), which has to be installed (`hex` on the PATH); servers that know each other share the work.
+`redwell serve` does this by itself, one book after the other, from the text and the sound alone: no speech
+recognition and nothing to download. Ten hours of sound take a few minutes at most. Servers that know each other share the work.
 `redwell map` shows how far it is. On a single computer `redwell serve --local` is enough.
 
 ## License

@@ -15,16 +15,14 @@ priv fn has(books: redwell.wire.Listing, key: str) -> bool {
     false
 }
 
+/// Whether a book is linked, and as well as it can be by now.
+fn finished(l: redwell.wire.Linked) -> bool { redwell.library.whole(l) && l.way >= redwell.sync.WAY }
+
 /// Whether a book is another server's to do. `at_it` is true when this one is at it already.
-fn leave_to(h: redwell.library.Heard, it: redwell.library.Item, ours: redwell.wire.Linked, own_id: str, at_it: bool) -> bool {
-    let lost = yields(own_id, !it.away, h.id, has(h.books, it.key))
-    for m in h.news.maps {
-        if m.key != it.key || !redwell.library.same_text(m.text, it.text_print) { continue }
-        // It only has to be brought here.
-        if redwell.library.whole(m) { return true }
-        if h.news.links && m.own && !at_it && (!ours.own || lost) { return true }
-    }
-    h.news.links && h.news.working == it.key && (!at_it || lost)
+fn leave_to(h: redwell.library.Heard, it: redwell.library.Item, own_id: str, at_it: bool) -> bool {
+    // One that is done only has to be brought here.
+    for m in h.news.maps { if m.key == it.key && redwell.library.same_text(m.text, it.text_print) && finished(m) { return true } }
+    h.news.links && h.news.working == it.key && (!at_it || yields(own_id, !it.away, h.id, has(h.books, it.key)))
 }
 
 /// Place of a book in the order: the first line that is its author, or that its title starts with.
@@ -66,16 +64,8 @@ fn on_battery() -> bool needs { std.sys.Fs } {
     off
 }
 
-/// Whether Hex is installed: it does the listening.
-pub fn hex_here() -> bool needs { std.sys.Fs, std.sys.Env } {
-    // It is spoken to over a Unix socket, which Blood does not have there.
-    if std.os.target() is .Windows { return false }
-    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if !d.is_empty() && (std.sys.Fs.exists("${d}/hex") ?? false) { return true } }
-    false
-}
-
 priv fn held_back() -> str needs { std.sys.Fs, std.sys.Env } {
-    if redwell.syncjob.paused() { "paused" } else if !hex_here() { "hex" } else if on_battery() { "battery" } else { "" }
+    if redwell.syncjob.paused() { "paused" } else if on_battery() { "battery" } else { "" }
 }
 
 /// This computer's order, or else the first one another server has.
@@ -95,23 +85,17 @@ priv fn so_far(it: redwell.library.Item) -> redwell.wire.Linked needs { std.sys.
 
 /// Whether this computer should be at `it`, as things are now.
 priv fn ours_to_do(it: redwell.library.Item, others: Vec<redwell.library.Heard>, own_id: str, at_it: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let ours = so_far(it)
-    if redwell.library.whole(ours) { return false }
-    for h in others { if leave_to(h, it, ours, own_id, at_it) { return false } }
+    if finished(so_far(it)) { return false }
+    for h in others { if leave_to(h, it, own_id, at_it) { return false } }
     true
 }
 
 /// `redwell-sync --serve`. Ends soon after the server does.
-pub fn run() -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let dir = redwell.library.maps_dir()
     let free = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("${dir}/linker.lock")? } catch { _ => return 1u8 }
     let .Some(lock) = move free else { return 0u8 }
     let own_id = redwell.library.own_id()
-    // Links from before linking got better. Nothing has to be listened to again for these.
-    for it in redwell.library.scan(redwell.library.shared_folders()) {
-        if !redwell.library.serving() { break }
-        if !it.text.is_empty() { let _ = redwell.syncjob.remake(it.key, it.text) }
-    }
     // Books whose files cannot be read, until the server starts again.
     let bad = Set.new<str>()
     while redwell.library.serving() {
@@ -120,16 +104,18 @@ pub fn run() -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Pro
         if !why.is_empty() { std.sys.Clock.sleep(std.time.seconds(5)); continue }
         let items = redwell.library.with_away(redwell.library.scan(redwell.library.shared_folders()))
         let others = redwell.library.heard(std.sys.Clock.wall().ns)
-        for a in redwell.library.asked() { if redwell.library.whole(redwell.library.linked_here(a.key)) { redwell.library.unask_link(a.key) } }
-        let pick = choose(items, redwell.library.asked(), order_now(others), { it => !bad.contains(it.key) && ours_to_do(it, others, own_id, false) })
+        for a in redwell.library.asked() { if finished(redwell.library.linked_here(a.key)) { redwell.library.unask_link(a.key) } }
+        let order = order_now(others)
+        // Those that are linked in an older way can wait.
+        let pick = choose(items, redwell.library.asked(), order, { it => !bad.contains(it.key) && !redwell.library.whole(so_far(it)) && ours_to_do(it, others, own_id, false) })
+        if pick is .None { pick = choose(items, redwell.library.asked(), order, { it => !bad.contains(it.key) && ours_to_do(it, others, own_id, false) }) }
         let .Some(i) = pick else { rest(); continue }
         let it = items[i].clone()
         redwell.library.say_linking(it.key, "")
         if it.away && !fetched(it, own_id) { bad.insert(it.key.clone()); redwell.library.give_back(it.key); continue }
-        let code = provide { Mine(it.clone(), own_id.clone()) } { redwell.syncjob.run(it.key, it.audio, it.text, 0u64) }
+        let code = provide { Mine(it.clone(), own_id.clone()) } { redwell.syncjob.run(it.key, it.audio, it.text) }
         if it.away { redwell.library.give_back(it.key) }
-        if code == redwell.syncjob.HEX_FAILED { redwell.library.say_linking("", "hex"); std.sys.Clock.sleep(std.time.seconds(60)) }
-        else if code != 0u8 { bad.insert(it.key.clone()) }
+        if code != 0u8 { bad.insert(it.key.clone()) }
     }
     redwell.library.say_linking("", "")
     std.sys.Fs.Lock.release(move lock)
@@ -137,7 +123,7 @@ pub fn run() -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Pro
 }
 
 /// For as long as `it` is this computer's to do.
-priv layer Mine(it: redwell.library.Item, own_id: str): redwell.syncjob.Turn needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv layer Mine(it: redwell.library.Item, own_id: str): redwell.voice.Patience needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     fn goes_on() -> bool { going_on(it, own_id) }
 }
 
@@ -195,33 +181,31 @@ priv fn other(move id: str, move working: str, move maps: Vec<redwell.wire.Linke
     for k in books { l.books.push(redwell.wire.Book { key: k.clone(), title: "", author: "", series: "", part: 0u32, added_ns: 0i64, playing_ms: 0u64, audio_len: 1u64, audio_stamp: 0i64, text_len: 1u64, text_stamp: 0i64, text_print: "p", place: redwell.wire.Place {} }) }
     redwell.library.Heard { id, server: "s", books: l, news: redwell.wire.News { routes: Vec.new<str>(), working, links: true, order: Vec.new<str>(), maps, placed_ns: 0i64 } }
 }
-priv fn part(move key: str, upto: u64, own: bool) -> redwell.wire.Linked { redwell.wire.Linked { key, upto_ms: upto, total_ms: 100u64, text: "p", own } }
+priv fn done(move key: str, way: u64) -> redwell.wire.Linked { redwell.wire.Linked { key, upto_ms: 100u64, total_ms: 100u64, text: "p", own: true, way } }
 
 test "two servers never do the same book" {
     let k = book("k", "Lamp", false)
-    let none = part("k", 0u64, false)
     // Nobody is at it.
-    assert !leave_to(other("b", "", Vec.new<redwell.wire.Linked>(), ["k"]), k, none, "a", false)
-    // The other one is at it, or has begun it, or is done.
-    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, none, "a", false)
-    assert leave_to(other("b", "", [part("k", 10u64, true)], ["k"]), k, none, "a", false)
-    assert leave_to(other("b", "", [part("k", 100u64, false)], ["k"]), k, none, "a", true)
-    // It only holds a copy of a beginning.
-    assert !leave_to(other("b", "", [part("k", 10u64, false)], ["k"]), k, none, "a", false)
+    assert !leave_to(other("b", "", Vec.new<redwell.wire.Linked>(), ["k"]), k, "a", false)
+    // The other one is at it, or is done.
+    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, "a", false)
+    assert leave_to(other("b", "", [done("k", redwell.sync.WAY)], ["k"]), k, "a", true)
+    // It was done before linking got better.
+    assert !leave_to(other("b", "", [done("k", redwell.sync.WAY - 1u64)], ["k"]), k, "a", false)
     // Both began at once: exactly one of them stops.
-    assert !leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, part("k", 5u64, true), "a", true)
-    assert leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, part("k", 5u64, true), "b", true)
+    assert !leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, "a", true)
+    assert leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), ["k"]), k, "b", true)
     // The one that has the files goes on, whatever the IDs are.
-    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), book("k", "Lamp", true), part("k", 5u64, true), "a", true)
-    assert !leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), []), k, part("k", 5u64, true), "b", true)
+    assert leave_to(other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"]), book("k", "Lamp", true), "a", true)
+    assert !leave_to(other("a", "k", Vec.new<redwell.wire.Linked>(), []), k, "b", true)
     // A map for another text is none.
-    let odd = part("k", 100u64, true)
+    let odd = done("k", redwell.sync.WAY)
     odd.text = "q"
-    assert !leave_to(other("b", "", [odd], ["k"]), k, none, "a", false)
+    assert !leave_to(other("b", "", [odd], ["k"]), k, "a", false)
     // One that does no linking now holds nothing up.
-    let off = other("b", "", [part("k", 10u64, true)], ["k"])
+    let off = other("b", "k", Vec.new<redwell.wire.Linked>(), ["k"])
     off.news.links = false
-    assert !leave_to(off, k, none, "a", false)
+    assert !leave_to(off, k, "a", false)
 }
 
 test "what comes next" {

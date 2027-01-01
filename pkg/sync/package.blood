@@ -1,5 +1,4 @@
-/// Red Well sync: align noisy speech-recognition words to the book's text.
-/// Pure Blood, no I/O.
+/// Red Well sync: the map from the book's words to when they are spoken. Pure Blood, no I/O.
 Package {
     name: "redwell.sync"
     src: "."

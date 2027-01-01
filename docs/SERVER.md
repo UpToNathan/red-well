@@ -54,13 +54,12 @@ The flake has a module, off until you turn it on:
       enable = true;
       user = "ann";
       books = [ "/home/ann/Books" ];
-      # hex = HEX_PACKAGE;        # Hex, to link voices to texts on this computer
       # tailscaleOnly = true;   # not on the home network
       # meetingPoint = "wss://p2p.anoma.ly/ws";   # from anywhere
     };
 
 This computer's firewall is opened for it, and only private addresses and Tailscale's are answered. The
-service may write Red Well's state and cache folders, read the books and Hex's speech models, and sees
+service may write Red Well's state and cache folders, read the books, and sees
 nothing else in the home folder. With a meeting point there is a second service, `red-well-far`: it alone uses
 the internet, and it sees no books.
 
@@ -74,9 +73,9 @@ both did, the one that moved last.
 
 ## Linking voice to text
 This is the servers' work, and happens by itself, one book after the other and at low priority. Opening
-a book never starts it. [Hex](https://github.com/anomalyco/hex) does the listening and has to be
-installed; a server without it takes the links others make. Paired servers share the work: each says which
-book it is at, none takes a book another one is at or has begun, and all end up with all the links.
+a book never starts it. Ten hours of sound take a few minutes at most, and nothing else has to be
+installed. Paired servers share the work: each says which
+book it is at, none takes a book another one is at, and all end up with all the links.
 A server also does books that are only on another one: it fetches the book, links it and drops it again.
 A laptop waits while it runs on its battery.
 

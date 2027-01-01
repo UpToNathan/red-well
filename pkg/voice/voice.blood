@@ -1,0 +1,446 @@
+/// Finds when each word of a book is spoken, from its text and the sound of its reading alone. Nothing
+/// is recognised and nothing is known of the language or the reader beforehand:
+///   1. the pauses, held against the punctuation, say roughly where in the book the reader is (`place.blood`);
+///   2. from the ten minutes where that fits best it learns how this reader says each letter (`letters.blood`);
+///   3. with that it finds the best way through the letters of the whole book, step by step (`path.blood`);
+///   4. it learns once more, now from all over the book, and does the same again, twice. That finds the
+///      places the first time went wrong in, as where another reader takes over.
+namespace redwell.voice
+
+/// A word of the book and when it is spoken, in milliseconds.
+@derive(Copy)
+pub struct Said { pub word: u64, pub from: u64, pub to: u64, priv off: f32 }
+
+pub fn Said.new(word: u64, from: u64, to: u64) -> Said { Said { word, from, to, off: 0.0f32 } }
+
+/// What came of it. `other` are the stretches where something else is said than what is written.
+pub struct Found { pub said: Vec<Said>, pub other: Vec<Run>, pub speech_ms: u64 }
+
+/// Whether to go on, asked every few seconds.
+pub service Patience { fn goes_on() -> bool }
+
+/// The sound is gone through in pieces of this long, each with a little of what is around it.
+priv const PIECE: u64 = 30000u64
+priv const AROUND: u64 = 1500u64
+/// A step is heard in the middle of its window.
+priv const MIDDLE_MS: u64 = 8u64
+/// What something unwritten is worth against the best letter, and how little a letter is worth in a pause.
+priv const UNLIKE: f32 = 5.5f32
+priv const QUIET: f32 = 3.0f32
+/// Nobody reads more words in a second.
+priv const FASTEST: u64 = 5u64
+
+/// Finds the words in the sound, `many` things at a time. `.None` when `Patience` ran out. Nothing is
+/// found when the sound is not a reading of this text.
+pub fn listen(words: [Word], sound: Sound, many: u64) -> Option<Found> needs { std.tasks.Tasks, Patience } {
+    let l = lengths(words)
+    let spoken = runs(sound.loud)
+    let found = Found { said: Vec.new<Said>(), other: Vec.new<Run>(), speech_ms: 0u64 }
+    for r in spoken { found.speech_ms = found.speech_ms + (r.to - r.from) }
+    if words.is_empty() { return .Some(found) }
+    let first = rough(l, spoken, many)
+    if !Patience.goes_on() { return .None }
+    let spots = again(l, first, steady(first), sound.len() * STEP_MS, many)
+    let quiet = pauses(spoken, sound.len())
+    let letters = Letters.new()
+    learn_first(mut letters, words, sound, spots, many)
+    for pass in 0u64..3u64 {
+        if spots.is_empty() || !Patience.goes_on() { break }
+        if pass == 1u64 { learn_all(mut letters, words, sound, spots, many) }
+        let .Some(f) = follow(words, letters, sound, quiet, spots, if pass == 0u64 { 80u64 } else { 40u64 }, many) else { return .None }
+        found.said = f.said.clone()
+        found.other = f.other.clone()
+        spots = trusted(f.said)
+    }
+    if !Patience.goes_on() { return .None }
+    found.said = without_scraps(found.said)
+    fill(words, letters, sound, quiet, mut found.said, many)
+    .Some(found)
+}
+
+/// Before the reading begins and after it ends something else is said, by the publisher mostly, and a
+/// few words of the title page or the notes will fit that by chance. Only a real line of them stays.
+priv fn without_scraps(said: [Said]) -> Vec<Said> {
+    let out = Vec.new<Said>()
+    if said.is_empty() { return out }
+    let bar = usual_off(said) + 1.0f32
+    // The runs of words that follow on from each other.
+    let parts = Vec.new<(u64, u64)>()
+    let from = 0u64
+    for i in 1u64..said.len() + 1u64 {
+        if i < said.len() && said[i].word == said[i - 1u64].word + 1u64 && said[i].from < said[i - 1u64].to + 4000u64 { continue }
+        parts.push((from, i))
+        from = i
+    }
+    let first = std.slice.find_index(parts, { p => p.1 - p.0 >= 12u64 }) ?? parts.len()
+    let last = first
+    for i in first..parts.len() { if parts[i].1 - parts[i].0 >= 12u64 { last = i } }
+    for i in 0u64..parts.len() {
+        let (a, b) = parts[i]
+        let sum = 0.0f32
+        for s in said[a..b] { sum = sum + s.off }
+        if i >= first && i <= last || b - a >= 5u64 && sum / (b - a).to_f32() < bar { for s in said[a..b] { out.push(s) } }
+    }
+    out
+}
+
+/// How badly a word usually fits.
+priv fn usual_off(said: [Said]) -> f32 {
+    let order = Vec.with_capacity<f32>(said.len())
+    for s in said { order.push(s.off) }
+    order.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    order[order.len() / 2u64]
+}
+
+/// A longer stretch than this without a word is not one that was merely missed.
+priv const MISSED: u64 = 30u64
+
+/// Words between two others that were passed over though as much is said there as they take: a short
+/// line that sounds unlike the rest, a shout. They get the sound that is there.
+priv fn fill(words: [Word], letters: Letters, sound: Sound, quiet: [bool], mut said: Vec<Said>, many: u64) needs { std.tasks.Tasks } {
+    let holes = Vec.new<u64>()
+    for i in 1u64..said.len() {
+        let n = said[i].word - said[i - 1u64].word - 1u64
+        if n == 0u64 || n > MISSED { continue }
+        let speech = 0u64
+        for t in said[i - 1u64].to / STEP_MS..std.num.max(said[i - 1u64].to, said[i].from) / STEP_MS { if !quiet[t] { speech = speech + STEP_MS } }
+        if speech >= n * 120u64 && speech <= n * 500u64 + 500u64 { holes.push(i) }
+    }
+    let known = said.clone()
+    let more = std.tasks.for_n_bounded(holes.len(), many, { k => fill_hole(words, letters, sound, known[holes[k] - 1u64], known[holes[k]]) })
+    for m in more { for s in m { said.push(s) } }
+    said.sort_by { a, b => a.word.cmp(b.word) }
+}
+
+priv fn fill_hole(words: [Word], letters: Letters, sound: Sound, before: Said, after: Said) -> Vec<Said> {
+    let from = before.to / STEP_MS
+    let lane = short_lane(words[before.word + 1u64..after.word])
+    let path = lane.best(letters.fit_of(sound.steps(from, after.from / STEP_MS)), 3000.0f32, [], [])
+    let out = Vec.new<Said>()
+    for t in 0u64..path.len() {
+        let w = lane.word[path[t].to_u64()]
+        if w == PAUSED { continue }
+        let word = before.word + 1u64 + w.to_u64()
+        let to = (from + t + 1u64) * STEP_MS + MIDDLE_MS
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].word == word { out[n - 1u64].to = to } else { out.push(Said { word, from: to - STEP_MS, to, off: 0.0f32 }) }
+    }
+    // The next word begins where it did.
+    for s in mut out { s.to = std.num.min(s.to, after.from); s.from = std.num.min(s.from, s.to) }
+    out
+}
+
+/// Which steps lie in a pause.
+priv fn pauses(runs: [Run], steps: u64) -> Vec<bool> {
+    let out = Vec.filled<bool>(steps, true)
+    for r in runs { for t in (if r.from / STEP_MS > 2u64 { r.from / STEP_MS - 2u64 } else { 0u64 })..std.num.min(r.to / STEP_MS + 1u64, steps) { out[t] = false } }
+    out
+}
+
+/// A few words in a row and the sound they are in, to learn from.
+priv struct Lesson { spots: Vec<Spot>, cost: f32 }
+
+priv fn lessons(all: [Spot]) -> Vec<Lesson> {
+    let out = Vec.new<Lesson>()
+    let cur = Vec.new<Spot>()
+    for q in all {
+        if cur.len() > 0u64 {
+            let last = cur[cur.len() - 1u64]
+            if q.first != last.end || q.end == q.first || q.to - cur[0].from > 12000u64 || q.from > last.to + 1500u64 { keep_lesson(cur, mut out); cur.clear() }
+        }
+        if q.end > q.first { cur.push(q) }
+    }
+    keep_lesson(cur, mut out)
+    out
+}
+
+priv fn keep_lesson(s: Vec<Spot>, mut out: Vec<Lesson>) {
+    if s.is_empty() || s[s.len() - 1u64].to - s[0].from <= 1500u64 { return }
+    let sum = 0.0f32
+    for q in s { sum = sum + q.cost }
+    out.push(Lesson { spots: s.clone(), cost: sum / s.len().to_f32() })
+}
+
+priv fn Lesson.long(l: Lesson) -> u64 { l.spots[l.spots.len() - 1u64].to - l.spots[0].from }
+priv fn by_cost(a: Lesson, b: Lesson) -> Ordering { if a.cost < b.cost { .Less } else if a.cost > b.cost { .Greater } else { a.spots[0].from.cmp(b.spots[0].from) } }
+
+/// The sound of the lessons, where each begins in it, and the way through each.
+priv struct School { sound: Vec<f32>, at: Vec<u64>, lanes: Vec<Lane> }
+
+priv fn school(words: [Word], sound: Sound, lessons: [Lesson]) -> School {
+    let s = School { sound: Vec.new<f32>(), at: Vec.new<u64>(), lanes: Vec.new<Lane>() }
+    for l in lessons {
+        let (a, b) = reach(l, sound)
+        s.at.push(s.sound.len() / WIDE)
+        for v in sound.steps(a, b) { s.sound.push(v) }
+        s.lanes.push(short_lane(words[l.spots[0].first..l.spots[l.spots.len() - 1u64].end]))
+    }
+    s.at.push(s.sound.len() / WIDE)
+    s
+}
+
+/// The steps of a lesson, with a little before and after.
+priv fn reach(l: Lesson, sound: Sound) -> (u64, u64) {
+    let from = l.spots[0].from
+    ((if from > 100u64 { from - 100u64 } else { 0u64 }) / STEP_MS, std.num.min((l.spots[l.spots.len() - 1u64].to + 100u64) / STEP_MS, sound.len()))
+}
+
+/// Finds where the letters of each lesson are with what is known, and learns from that.
+priv fn School.go_over(s: School, mut letters: Letters, mix: u64, many: u64) needs { std.tasks.Tasks } {
+    let known = letters.clone()
+    let each = std.tasks.for_n_bounded(s.lanes.len(), many, { i =>
+        let fit = known.fit_of(s.sound[s.at[i] * WIDE..s.at[i + 1u64] * WIDE])
+        let out = Vec.new<u8>()
+        let path = s.lanes[i].best(fit, 300.0f32, [], [])
+        if path.is_empty() { Vec.filled<u8>(s.at[i + 1u64] - s.at[i], PARTS.to_u8()) } else { for p in path { out.push(s.lanes[i].part[p.to_u64()]) }; out }
+    })
+    let label = Vec.new<u8>()
+    for e in each { for p in e { label.push(p) } }
+    letters.learn(s.sound, label, mix, false, many)
+}
+
+/// From nothing: the letters of each run are first spread over it evenly.
+priv fn learn_first(mut letters: Letters, words: [Word], sound: Sound, spots: [Spot], many: u64) needs { std.tasks.Tasks } {
+    let all = lessons(spots)
+    all.sort_by { a, b => by_cost(a, b) }
+    let most = 0u64
+    let n = 0u64
+    while n < all.len() && most <= 600000u64 { most = most + all[n].long(); n = n + 1u64 }
+    if n == 0u64 { return }
+    let s = school(words, sound, all[0u64..n])
+    let label = Vec.filled<u8>(s.at[n], (SILENCE + 1u64).to_u8())
+    for i in 0u64..n {
+        let (a, b) = reach(all[i], sound)
+        for q in all[i].spots {
+            let said = Vec.new<u8>()
+            for w in words[q.first..q.end] { for c in 0u64..w.say.len() { said.push(w.say.byte(c) - 97u8) } }
+            let from = q.from / STEP_MS - a
+            let to = std.num.min(q.to / STEP_MS - a, b - a)
+            for t in from..to {
+                let at = (t - from) * said.len() * 3u64 / (to - from)
+                label[s.at[i] + t] = said[at / 3u64] * 3u8 + (at % 3u64).to_u8()
+            }
+        }
+    }
+    letters.learn(s.sound, label, 1u64, true, many)
+    for mix in [1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 2u64, 2u64, 4u64, 4u64, 8u64, 8u64, 8u64] { s.go_over(mut letters, mix, many) }
+}
+
+/// Goes on learning with the best half minute of each part of the book.
+priv fn learn_all(mut letters: Letters, words: [Word], sound: Sound, spots: [Spot], many: u64) needs { std.tasks.Tasks } {
+    let all = lessons(spots)
+    let parts = 40u64
+    let take = Vec.new<Lesson>()
+    for p in 0u64..parts {
+        let own = Vec.new<Lesson>()
+        for l in all { if l.spots.len() >= 8u64 && l.spots[0].from * parts / (sound.len() * STEP_MS) == p { own.push(l.clone()) } }
+        own.sort_by { a, b => by_cost(a, b) }
+        let most = 0u64
+        for l in own { if most <= 30000u64 { most = most + l.long(); take.push(l.clone()) } }
+    }
+    if take.is_empty() { return }
+    let s = school(words, sound, take)
+    for _ in 0u64..3u64 { s.go_over(mut letters, 8u64, many) }
+}
+
+/// What was found in one piece of the sound.
+priv struct Piece { said: Vec<Said>, other: Vec<Run> }
+
+/// Goes through the whole book, staying within `band` words of the `spots`. `.None` when `Patience` ran out.
+priv fn follow(words: [Word], letters: Letters, sound: Sound, quiet: [bool], spots: [Spot], band: u64, many: u64) -> Option<Found> needs { std.tasks.Tasks, Patience } {
+    let out = Found { said: Vec.new<Said>(), other: Vec.new<Run>(), speech_ms: 0u64 }
+    let pieces = (sound.len() + PIECE - 1u64) / PIECE
+    // The least word after each spot, and the last before it.
+    let low = Vec.filled<u64>(spots.len(), words.len())
+    let high = Vec.new<u64>()
+    for i in 0u64..spots.len() { high.push(std.num.max(spots[i].end, if i > 0u64 { high[i - 1u64] } else { 0u64 })) }
+    let i = spots.len()
+    let least = words.len()
+    while i > 0u64 { i = i - 1u64; least = std.num.min(least, spots[i].first); low[i] = least }
+    let at = 0u64
+    while at < pieces {
+        if !Patience.goes_on() { return .None }
+        let n = std.num.min(many, pieces - at)
+        let base = at
+        let done = std.tasks.for_n_bounded(n, many, { k => follow_piece(words, letters, sound, quiet, spots, low, high, band, base + k) })
+        for p in done {
+            for s in p.said { out.said.push(s) }
+            for r in p.other { out.other.push(r) }
+        }
+        at = at + n
+    }
+    out.said.sort_by { a, b => if a.word == b.word { a.from.cmp(b.from) } else { a.word.cmp(b.word) } }
+    let once = Vec.new<Said>()
+    for s in out.said {
+        let n = once.len()
+        if n == 0u64 || once[n - 1u64].word != s.word { once.push(s) }
+        // A word at the edge of a piece may be found from both sides.
+        else if s.to > once[n - 1u64].to && s.to < once[n - 1u64].to + 1500u64 { once[n - 1u64].to = s.to }
+    }
+    out.said = in_order(once)
+    .Some(out)
+}
+
+/// The most of the words of which none comes before the one in front of it. What was placed wrongly
+/// somewhere else drops out.
+priv fn in_order(said: [Said]) -> Vec<Said> {
+    // The last word of the best row of each length so far, and the one before each word in its row.
+    let ends = Vec.new<u64>()
+    let back = Vec.new<Option<u64>>()
+    for i in 0u64..said.len() {
+        let k = std.slice.partition_point(ends, { e => said[e].from <= said[i].from })
+        back.push(if k > 0u64 { .Some(ends[k - 1u64]) } else { .None })
+        if k == ends.len() { ends.push(i) } else { ends[k] = i }
+    }
+    let out = Vec.new<Said>()
+    if ends.is_empty() { return out }
+    let at = ends[ends.len() - 1u64]
+    loop { out.push(said[at]); let .Some(b) = back[at] else { break }; at = b }
+    out.reverse()
+    out
+}
+
+priv fn follow_piece(words: [Word], letters: Letters, sound: Sound, quiet: [bool], spots: [Spot], low: [u64], high: [u64], band: u64, piece: u64) -> Piece {
+    let out = Piece { said: Vec.new<Said>(), other: Vec.new<Run>() }
+    let begin = piece * PIECE
+    let from = if begin > AROUND { begin - AROUND } else { 0u64 }
+    let to = std.num.min(begin + PIECE + AROUND, sound.len())
+    // The spots before and after it, and the words it can hold.
+    let a = spots.partition_point { s => s.from < from * STEP_MS }
+    let b = spots.partition_point { s => s.from <= to * STEP_MS }
+    let (first, last) = (words.len(), 0u64)
+    for s in spots[a..b] { first = std.num.min(first, s.first); last = std.num.max(last, s.end) }
+    // Before the first and after the last spot there is only the time to go by.
+    if a > 0u64 { first = std.num.min(first, spots[a - 1u64].end); last = std.num.max(last, spots[a - 1u64].end) }
+    else { let s = spots[0]; first = std.num.min(first, s.first); first = first - std.num.min(first, s.from * FASTEST / 1000u64) }
+    if b < spots.len() { first = std.num.min(first, spots[b].first); last = std.num.max(last, spots[b].first) }
+    else { let s = spots[spots.len() - 1u64]; last = std.num.max(last, s.end + (to * STEP_MS - std.num.min(s.from, to * STEP_MS)) * FASTEST / 1000u64) }
+    first = first - std.num.min(first, 60u64)
+    last = std.num.min(words.len(), last + 60u64)
+    if first >= last { return out }
+    let places = Vec.new<u64>()
+    let lane = long_lane(words, first, last, if a > 0u64 { 120u64 } else { words.len() }, mut places)
+    let fit = letters.fit_of(sound.steps(from, to))
+    let row = PARTS + 1u64
+    let steps = to - from
+    let top = Vec.with_capacity<f32>(steps)
+    for t in 0u64..steps {
+        let base = t * row
+        let (voice, still) = (NEVER_START, NEVER_START)
+        for s in 0u64..SILENCE { voice = std.f32.max(voice, fit[base + s]) }
+        for s in SILENCE..PARTS { still = std.f32.max(still, fit[base + s]) }
+        top.push(std.f32.max(voice, still))
+        fit[base + PARTS] = std.f32.max(voice - UNLIKE, still - 0.5f32)
+        if quiet[from + t] { for s in 0u64..SILENCE { fit[base + s] = fit[base + s] - QUIET } }
+    }
+    // Near the spots it stays beside them; between two far apart it may be anywhere.
+    let (least, most) = (Vec.with_capacity<u32>(steps), Vec.with_capacity<u32>(steps))
+    let p = a
+    let cells = 0u64
+    for t in 0u64..steps {
+        while p < spots.len() && spots[p].from <= (from + t) * STEP_MS { p = p + 1u64 }
+        let x = if p > 0u64 { low[p - 1u64] } else { first }
+        let y = if p < spots.len() { high[p] } else { last }
+        let u = if x > first + band { x - band - first } else { 0u64 }
+        let v = std.num.min(if y + band > first { y + band - first } else { 1u64 }, last - first)
+        least.push((if u > 0u64 { places[std.num.min(u, last - first)] } else { 0u64 }).to_u32())
+        most.push((places[std.num.max(v, 1u64)] - 1u64).to_u32())
+        cells = cells + most[t].to_u64() - std.num.min(least[t], most[t]).to_u64()
+    }
+    // Where a large part of the book is in question, only the likelier ways are kept.
+    let path = lane.best(fit, if cells > 400000000u64 { 400.0f32 } else { 3000.0f32 }, least, most)
+    let t = 0u64
+    while t < path.len() {
+        let start = t
+        let word = lane.word[path[t].to_u64()]
+        let off = 0.0f32
+        while t < path.len() && lane.word[path[t].to_u64()] == word { off = off + top[t] - fit[t * row + lane.part[path[t].to_u64()].to_u64()]; t = t + 1u64 }
+        // What lies more in the piece beside it is for that one.
+        let mid = from * 2u64 + start + t
+        if word == PAUSED || mid < begin * 2u64 || mid >= (begin + PIECE) * 2u64 { continue }
+        let (x, y) = ((from + start) * STEP_MS, (from + t) * STEP_MS)
+        if word == UNWRITTEN { out.other.push(Run { from: x, to: y }); continue }
+        out.said.push(Said { word: word.to_u64(), from: x + MIDDLE_MS, to: y + MIDDLE_MS, off: off / (t - start).to_f32() })
+    }
+    out
+}
+
+/// The words that can guide a second look: not where the sound fits badly, and not beside a hole.
+priv fn trusted(said: [Said]) -> Vec<Spot> {
+    let out = Vec.new<Spot>()
+    let n = said.len()
+    if n < 15u64 { return out }
+    let off = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let sum = 0.0f32
+        for k in 0u64..15u64 { sum = sum + said[std.num.min(if i + k > 7u64 { i + k - 7u64 } else { 0u64 }, n - 1u64)].off }
+        off.push(sum / 15.0f32)
+    }
+    let order = off.clone()
+    order.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let bar = order[n / 2u64] + 1.0f32
+    let good = Vec.new<bool>()
+    for v in off { good.push(v < bar) }
+    for i in 1u64..n {
+        if said[i].word <= said[i - 1u64].word + 12u64 && said[i].from <= said[i - 1u64].to + 6000u64 { continue }
+        for k in (if i > 20u64 { i - 20u64 } else { 0u64 })..std.num.min(i + 20u64, n) { good[k] = false }
+    }
+    for i in 0u64..n {
+        if !good[i] { continue }
+        out.push(Spot { from: said[i].from, to: said[i].to, first: said[i].word, end: said[i].word + 1u64, cost: off[i] })
+    }
+    out
+}
+
+layer Patience.Endless: Patience { fn goes_on() -> bool { true } }
+
+/// A made-up language read by a machine: every letter is a chord of its own.
+priv fn read_aloud(words: [Word], mut when: Vec<(u64, u64)>) -> Vec<f32> {
+    let chords = Vec.new<Vec<f32>>()
+    for c in 0u64..26u64 {
+        let wave = Vec.new<f32>()
+        let (a, b) = (200.0 + (c * 7u64 % 26u64).to_f64() * 60.0, 2000.0 + (c * 11u64 % 26u64).to_f64() * 170.0)
+        for i in 0u64..960u64 { let t = i.to_f64() * 6.283185307 / 16000.0; wave.push((0.2 * std.f64.sin(a * t) + 0.1 * std.f64.sin(b * t)).to_f32()) }
+        chords.push(move wave)
+    }
+    let out = Vec.filled<f32>(32000u64, 0.0f32)
+    for w in words {
+        let from = out.len() / 16u64
+        for i in 0u64..w.say.len() { for v in chords[(w.say.byte(i) - 97u8).to_u64()] { out.push(v) } }
+        when.push((from, out.len() / 16u64))
+        for _ in 0u64..[0u64, 5600u64, 8000u64, 12000u64][w.stop.to_u64()] { out.push(0.0f32) }
+    }
+    out
+}
+
+test "a whole reading is followed" {
+    provide { std.tasks.PoolTasks, Patience.Endless } {
+        // Words of one to three syllables, a comma or a full stop after some.
+        let text = ""
+        let seed = 7u64
+        for i in 0u64..500u64 {
+            for _ in 0u64..1u64 + seed / 64u64 % 3u64 {
+                seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+                text.push(["ba", "ko", "ri", "mu", "sel", "dan", "ty", "vop", "fe", "gix", "hul", "wac", "jo", "zeq"][seed / 1024u64 % 14u64])
+            }
+            text.push(if i % 11u64 == 10u64 { ". " } else if i % 5u64 == 4u64 { ", " } else { " " })
+        }
+        let all = words(text)
+        // The reader leaves out twenty words.
+        let spoken = all[0u64..220u64].to_vec()
+        for w in all[242u64..500u64] { spoken.push(w.clone()) }
+        let when = Vec.new<(u64, u64)>()
+        let wave = read_aloud(spoken, mut when)
+        let sound = Sound.new()
+        sound.add(Ear.new().hear(wave, wave.len() / 160u64 - 2u64))
+        sound.settle()
+        let .Some(f) = listen(all, sound, 4u64) else { assert false; return }
+        assert f.said.len() >= 470u64
+        let near = 0u64
+        for s in f.said {
+            let k = if s.word < 220u64 { s.word } else if s.word >= 242u64 { s.word - 22u64 } else { continue }
+            if s.from + 40u64 >= when[k].0 && s.from <= when[k].0 + 40u64 { near = near + 1u64 }
+        }
+        assert near >= 460u64
+    }
+}

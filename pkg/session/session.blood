@@ -512,6 +512,8 @@ pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs,
     if s.item.away { s.fetch() }
     if s.ticks % (if s.item.away { 33u64 } else { 160u64 }) == 0u64 { s.take_over() }
     if s.ticks % 160u64 == 0u64 { s.save() }
+    // A book that is linked already may be linked better meanwhile.
+    if s.ticks % 1000u64 == 0u64 && s.has_audio() && s.has_text() { s.reload_map() }
     if s.ticks % 100u64 == 0u64 && s.needs_sync() {
         s.reload_map()
         s.linking = if s.needs_sync() { linking_line(s.item.key) } else { "" }
