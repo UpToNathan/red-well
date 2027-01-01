@@ -254,8 +254,8 @@ priv fn Helper.next(mut h: Helper, now: u64) -> bool needs { http.Client, std.sy
     false
 }
 
-/// Brings the links between voice and text of one book that the server has further than this
-/// computer: of every book when a server runs here as well, so that both have all of them, and
+/// Brings the links between voice and text of one book that the server has further, or made in a
+/// better way, than this computer: of every book when a server runs here as well, so that both have all of them, and
 /// otherwise of those that are open or kept.
 priv fn Helper.bring_map(mut h: Helper) -> bool needs { http.Client, std.sys.Fs, std.sys.Env } fails { Trouble } {
     if h.news.maps.len() == 0u64 { return false }
@@ -267,7 +267,8 @@ priv fn Helper.bring_map(mut h: Helper) -> bool needs { http.Client, std.sys.Fs,
         // For another edition of the text it is of no use here.
         if !redwell.library.same_text(m.text, h.here.lookup(m.key) ?? "") { continue }
         let ours = redwell.library.linked_here(m.key)
-        if ours.upto_ms >= m.upto_ms && redwell.library.same_text(ours.text, m.text) { continue }
+        let better = m.upto_ms > ours.upto_ms || (m.upto_ms == ours.upto_ms && m.way > ours.way)
+        if !better && redwell.library.same_text(ours.text, m.text) { continue }
         let text = h.map_text(m.key)?
         let got = redwell.library.read_linked(m.key, text)
         // Made longer or replaced meanwhile: the next news tells.

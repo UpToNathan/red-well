@@ -14,10 +14,15 @@ pub struct SyncMap {
     pub total_ms: u64
     /// Which text it is for: what `redwell.epub.about` calls its print. Older maps do not say.
     pub text: str
+    /// Which way of linking made it: see `WAY`.
+    pub way: u64
 }
 
+/// Counts up when linking gets better. Maps made in an older way are made again.
+pub const WAY: u64 = 3u64
+
 pub fn SyncMap.new() -> SyncMap {
-    SyncMap { sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), t0: Vec.new<i64>(), t1: Vec.new<i64>(), upto_ms: 0u64, total_ms: 0u64, text: "" }
+    SyncMap { sec: Vec.new<u32>(), blk: Vec.new<u32>(), bs: Vec.new<u32>(), be: Vec.new<u32>(), t0: Vec.new<i64>(), t1: Vec.new<i64>(), upto_ms: 0u64, total_ms: 0u64, text: "", way: WAY }
 }
 
 pub fn SyncMap.len(m: SyncMap) -> u64 { m.t0.len() }
@@ -31,10 +36,12 @@ pub fn SyncMap.push(mut m: SyncMap, sec: u32, blk: u32, bs: u32, be: u32, t0: i6
     m.t1.push(t1)
 }
 
-/// File image: `{"v":1,"upto":ms,"total":ms,"words":[[section,block,byte_start,byte_end,t0_ms,t1_ms],...]}`.
+/// File image: `{"v":3,"upto":ms,"total":ms,"words":[[section,block,byte_start,byte_end,t0_ms,t1_ms],...]}`.
 pub fn SyncMap.to_json(m: SyncMap) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"v\":1,\"upto\":")
+    out.push_str("{\"v\":")
+    out.push_u64(m.way)
+    out.push_str(",\"upto\":")
     out.push_u64(m.upto_ms)
     out.push_str(",\"total\":")
     out.push_u64(m.total_ms)
@@ -109,6 +116,7 @@ pub fn MapReader.feed(mut r: MapReader, piece: [u8]) {
         let n = 0u64
         while n < piece.len && n < 4096u64 && piece[n] < 128u8 { n = n + 1u64 }
         let head = std.bytes.to_str(piece[0..n]) ?? ""
+        r.map.way = number_after(head, "\"v\":")
         r.map.upto_ms = number_after(head, "\"upto\":")
         r.map.total_ms = number_after(head, "\"total\":")
         if (try { head.find("\"text\":\"")? }) is .Ok(from) {
@@ -195,6 +203,7 @@ const STRAY_WORDS: u64 = 8u64
 pub fn SyncMap.without_strays(m: SyncMap, lens: Vec<Vec<u64>>) -> SyncMap {
     let out = SyncMap.new()
     out.upto_ms = m.upto_ms
+    out.way = m.way
     out.total_ms = m.total_ms
     out.text = m.text.clone()
     let from = 0u64
@@ -249,6 +258,7 @@ test "round trip and lookup" {
     let back = SyncMap.parse(std.text.from_utf8(m.to_json()) ?? "")
     assert back.len() == 2u64
     assert back.upto_ms == 777u64
+    assert back.way == WAY
     assert back.find(1u32, 0u32, 5u32) is .Some(1u64)
     assert back.find(1u32, 1u32, 0u32) is .None
     assert back.t1[1] == 900i64

@@ -50,6 +50,8 @@ pub struct Linked {
     pub text: str
     /// Whether this computer did some of it, and not only brought it from another one.
     pub own: bool
+    /// Which way of linking made it: `redwell.sync.WAY`. Servers before the second do not say.
+    pub way: u64 = 1u64
 }
 
 /// The way to a server from anywhere: the meeting point it waits at, and the key it is known by
@@ -117,6 +119,14 @@ pub fn good_route(text: str) -> bool {
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
     }
     true
+}
+
+test "links from before linking had a second way, and the other way round" {
+    let old = std.json.decode<Linked>("{\"key\":\"k\",\"upto_ms\":5,\"total_ms\":9,\"text\":\"p\",\"own\":true}")?
+    assert old.way == 1u64
+    // What those servers do with a name they do not know.
+    let new = std.json.decode<Linked>("{\"key\":\"k\",\"upto_ms\":5,\"total_ms\":9,\"text\":\"p\",\"own\":true,\"way\":2,\"later\":1}")?
+    assert new.way == 2u64
 }
 
 test "routes" {

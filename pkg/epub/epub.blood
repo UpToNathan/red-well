@@ -224,7 +224,7 @@ priv fn collapse(s: str) -> str {
 
 /// How the text inside an element looks.
 @derive(Copy)
-priv struct Look { style: u8, align: redwell.text.Align, link: u64 }
+priv struct Look { style: u8, align: redwell.text.Align, link: u64, aside: bool }
 
 /// The block being put together.
 priv struct Draft {
@@ -235,12 +235,13 @@ priv struct Draft {
     align: redwell.text.Align
     /// Space above, in lines.
     above: f32
+    aside: bool
     /// Pictures met in the middle of the text; they follow it.
     pictures: Vec<redwell.text.Block>
 }
 
 priv fn Draft.new() -> Draft {
-    Draft { text: std.bytes.Bytes.new(), space: false, spans: Vec.new<redwell.text.Span>(), align: .Natural, above: 0.0, pictures: Vec.new<redwell.text.Block>() }
+    Draft { text: std.bytes.Bytes.new(), space: false, spans: Vec.new<redwell.text.Span>(), align: .Natural, above: 0.0, aside: false, pictures: Vec.new<redwell.text.Block>() }
 }
 
 /// Adds text, with every run of whitespace as one space and none at the ends.
@@ -249,7 +250,7 @@ priv fn Draft.add(mut d: Draft, s: str, look: Look, href: str) {
     while i < s.len() {
         let c = s.byte(i)
         if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { d.space = true; i = i + 1u64; continue }
-        if d.text.is_empty() { d.align = look.align } else if d.space { d.text.push_byte(32u8) }
+        if d.text.is_empty() { d.align = look.align; d.aside = look.aside } else if d.space { d.text.push_byte(32u8) }
         d.space = false
         let from = d.text.len().to_u32()
         while i < s.len() {
@@ -301,6 +302,22 @@ priv fn rule_for(t: xml.Token, buf: [u8], all: Vec<Map<str, Rule>>, used: Vec<u6
     if own.is_empty() { r } else { r.over(read_rule(own)) }
 }
 
+/// Whether the publisher marks an element as something beside the running text.
+priv fn is_aside(t: xml.Token, buf: [u8]) -> bool {
+    if t.named(buf, "figcaption") || t.named(buf, "aside") { return true }
+    for name in ["epub:type", "role"] {
+        for word in attribute(t, buf, name).lower().split(" ") {
+            let w = if word.starts_with("doc-") { word[4u64..word.len()] } else { word[0u64..word.len()] }
+            for x in ["footnote", "footnotes", "endnote", "endnotes", "rearnote", "rearnotes", "copyright-page", "toc", "landmarks", "index", "bibliography", "colophon"] { if w == x { return true } }
+        }
+    }
+    for word in attribute(t, buf, "class").lower().split(" ") {
+        if word == "toc" { return true }
+        for x in ["caption", "footnote", "endnote", "pg-boilerplate", "pgheader"] { if word.starts_with(x) { return true } }
+    }
+    false
+}
+
 /// Where `href`, written in the document at `path`, leads: a web address as it is, or `path#id`.
 priv fn link_target(path: str, href: str) -> str {
     if href.is_empty() { return "" }
@@ -332,7 +349,7 @@ priv fn picture_block(file: zip.Archive, path: str, t: xml.Token, buf: [u8], loo
 priv fn finish(mut d: Draft, mut blocks: Vec<redwell.text.Block>, kind: redwell.text.BlockKind, mut above: f32) {
     if !d.text.is_empty() {
         let text = try { d.text.to_str()? } catch { _ => "" }
-        blocks.push(redwell.text.Block { kind, text, spans: d.spans.clone(), align: d.align, gap: d.above >= 0.9 && above < 0.9, picture: .None })
+        blocks.push(redwell.text.Block { kind, text, spans: d.spans.clone(), align: d.align, gap: d.above >= 0.9 && above < 0.9, aside: d.aside, picture: .None })
         above = d.above
     }
     for p in d.pictures { blocks.push(p.clone()) }
@@ -346,7 +363,7 @@ priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Ve
     let links = Vec.new<str>()
     links.push("")
     let open = Vec.new<Look>()
-    let look = Look { style: 0u8, align: .Natural, link: 0u64 }
+    let look = Look { style: 0u8, align: .Natural, link: 0u64, aside: false }
     let d = Draft.new()
     let kind = redwell.text.BlockKind.Paragraph
     let above = 0.0f32
@@ -389,6 +406,7 @@ priv fn read_document(mut rd: Reading, path: str, sec: u32, data: Vec<u8>) -> Ve
         let inner = look
         inner.style = (look.style & (255u8 ^ r.off)) | r.on
         if r.align is .Some(a) { inner.align = a }
+        if is_aside(t, buf) { inner.aside = true }
         if t.named(buf, "a") {
             let to = link_target(path, attribute(t, buf, "href"))
             if !to.is_empty() { inner.link = links.len(); inner.style = inner.style | redwell.text.LINK; links.push(to) }
