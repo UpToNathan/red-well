@@ -88,7 +88,7 @@ fn Remote.over(move bus: redwell.bus.Bus, desktop: bool, pid: u32) -> Remote {
 }
 
 /// Makes this program known to the desktop. `taken` is set when another desktop app of ours is.
-pub fn Remote.open(desktop: bool) -> Remote needs { redwell.system.Native, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+pub fn Remote.open(desktop: bool) -> Remote needs { std.os.Libc, redwell.system.Native, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
     if redwell.system.native() { let r = Remote.none(); r.desktop = desktop; r.begin_native(); return r }
     let r = Remote.over(redwell.bus.Bus.open(), desktop, std.sys.Process.pid())
     r.begin()
@@ -110,7 +110,7 @@ priv fn Remote.begin(mut r: Remote) {
 
 /// Brings up the window of the Red Well that has the name, and waits until it has heard: whatever
 /// passes messages on may drop them when this program leaves at once.
-pub fn Remote.show_other(mut r: Remote) needs { std.sys.Net, std.sys.Clock } {
+pub fn Remote.show_other(mut r: Remote) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     let asked = r.bus.call(NAME, PATH, APP, "Raise", redwell.bus.Body.new(""))
     let tries = 0u64
     while r.bus.is_open() && tries < 200u64 {
@@ -123,14 +123,14 @@ pub fn Remote.show_other(mut r: Remote) needs { std.sys.Net, std.sys.Clock } {
 /// To be woken when the desktop has something to say.
 pub fn Remote.socket(r: Remote) -> Option<i32> { r.bus.socket() }
 
-pub fn Remote.close(mut r: Remote) needs { redwell.system.Native, std.sys.Net } {
+pub fn Remote.close(mut r: Remote) needs { std.os.Libc, redwell.system.Native, std.sys.Net } {
     if r.native { redwell.system.end() }
     r.bus.close()
 }
 
 /// Tells the desktop what has changed and returns what it asks for. `book` has the open book, if
 /// any; `shown` is whether the window is there and `tray` whether the icon should be.
-pub fn Remote.poll(mut r: Remote, book: Vec<redwell.session.Session>, shown: bool, tray: bool) -> Vec<Ask> needs { redwell.system.Native, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
+pub fn Remote.poll(mut r: Remote, book: Vec<redwell.session.Session>, shown: bool, tray: bool) -> Vec<Ask> needs { std.os.Libc, redwell.system.Native, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, redwell.audio.AudioSink } {
     if !r.bus.is_open() && !r.native { return Vec.new<Ask>() }
     let now = Now { shown, tray }
     if book.len() > 0u64 && book[0].has_audio() {
@@ -152,7 +152,7 @@ pub fn Remote.poll(mut r: Remote, book: Vec<redwell.session.Session>, shown: boo
     if r.native { r.turn_native(now, std.sys.Clock.now()) } else { r.turn(now) }
 }
 
-priv fn Remote.turn(mut r: Remote, now: Now) -> Vec<Ask> needs { std.sys.Net, std.sys.Clock } {
+priv fn Remote.turn(mut r: Remote, now: Now) -> Vec<Ask> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     r.tell(now, std.sys.Clock.now())
     let asks = Vec.new<Ask>()
     for m in r.bus.poll() { r.hear(m, mut asks) }

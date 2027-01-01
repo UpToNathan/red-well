@@ -1220,7 +1220,7 @@ priv fn populate_server(
         let rc = Sys.server_add_identity(
             srv,
             encode_key_kind(id.key.kind()),
-            id.key.expose_secret(),
+            tls.internal.expose_server_key_secret(id.key),
             id.chain[0].view_of(),
             mut id_idx,
             mut id_err,
@@ -1407,7 +1407,8 @@ priv fn close_server_now(
 /// scope exit.
 ///
 /// `open_client` and `accept` ignore `seed` because AWS-LC uses its own OS-seeded DRBG and does
-/// not obey a mocked `std.sys.Random`. Only TLS 1.3 is negotiated; client certificate names are
+/// not obey a mocked `std.sys.Random`, and `groups` because the key exchange is X25519MLKEM768 whatever
+/// is asked for. Only TLS 1.3 is negotiated; client certificate names are
 /// checked against SAN entries only (no CN fallback, no SNI for IP literals), and `TrustStore`
 /// deny-set entries are checked against every certificate in the verified chain before emitting
 /// client `Finished`. Server contexts validate `ServerConfig` via `ServerConfig.validate`, own
@@ -1428,6 +1429,7 @@ pub layer Live(ca: str): tls.Tls needs { Sys } {
         roots: std.sync.Shared<tls.TrustStore>,
         alpn: [str],
         sig_schemes: [tls.SigScheme],
+        _groups: [tls.Group],
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
@@ -1503,6 +1505,7 @@ pub layer Web: tls.Tls needs { Sys } {
         roots: std.sync.Shared<tls.TrustStore>,
         alpn: [str],
         sig_schemes: [tls.SigScheme],
+        _groups: [tls.Group],
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {

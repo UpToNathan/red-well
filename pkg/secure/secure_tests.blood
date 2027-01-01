@@ -33,7 +33,7 @@ priv fn meets(trusted: Vec<u8>, n: u8) -> bool needs { Sys, Certs } fails { Cert
         defer tls.Tls.close_server(move server)
         let there = tls.Tls.accept(server, [0u8; 32])?
         defer tls.Tls.close(move there)
-        let here = tls.Tls.open_client(.Dns { name: HOST }, roots, [], [], [0u8; 32], std.time.Timestamp { ns: 1800000000i64 * 1000000000i64 })?
+        let here = tls.Tls.open_client(.Dns { name: HOST }, roots, [], [], [], [0u8; 32], std.time.Timestamp { ns: 1800000000i64 * 1000000000i64 })?
         defer tls.Tls.close(move here)
         let to_there: Vec<u8> = []
         let to_here: Vec<u8> = []
@@ -76,7 +76,7 @@ test "only the hybrid key exchange and ML-DSA are offered" {
     let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
     defer std.sync.Shared.release<tls.TrustStore>(move roots)
     provide { Sys, MlDsa } { provide { Live(std.bytes.to_str(tls.cert_pem(authority(1u8)?)) ?? "") } {
-        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [0u8; 32], std.time.Timestamp { ns: 0i64 })?
+        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [], [0u8; 32], std.time.Timestamp { ns: 0i64 })?
         defer tls.Tls.close(move conn)
         let rx: Vec<u8> = []
         let hello: Vec<u8> = []
@@ -101,7 +101,7 @@ test "a meeting point has to know the hybrid key exchange too, whatever its cert
     defer std.sync.Shared.release<tls.TrustStore>(move none)
     provide { Sys } { provide { Web } {
         let now = std.time.Timestamp { ns: 0i64 }
-        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [0u8; 32], now)?
+        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [], [0u8; 32], now)?
         defer tls.Tls.close(move conn)
         let rx: Vec<u8> = []
         let hello: Vec<u8> = []
@@ -112,7 +112,7 @@ test "a meeting point has to know the hybrid key exchange too, whatever its cert
         let signs: [u8; 8] = [0u8, 13u8, 0u8, 14u8, 0u8, 12u8, 0x04u8, 0x03u8]
         assert holds(hello.view_of(), signs)
         // Without authorities to trust there is nobody to talk to.
-        let alone: Option<()> = try { let c = tls.Tls.open_client(.Dns { name: "example.test" }, none, [], [], [0u8; 32], now)?; tls.Tls.close(move c) }
+        let alone: Option<()> = try { let c = tls.Tls.open_client(.Dns { name: "example.test" }, none, [], [], [], [0u8; 32], now)?; tls.Tls.close(move c) }
         assert alone is .None
     } }
 }

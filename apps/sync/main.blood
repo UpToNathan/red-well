@@ -2,7 +2,7 @@
 /// `redwell-sync <key> <book.m4b> <book.epub> [--minutes N]` does one.
 namespace redwell.syncworker
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.os.Libc } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 1u64 && args[0] == "--serve" { return redwell.linker.run() }

@@ -37,7 +37,7 @@ pub struct Bus {
 pub fn Bus.none() -> Bus { Bus { sock: -1i32, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), greeted: false, serial: 0u32 } }
 
 /// Signs in as whoever owns this process.
-pub fn Bus.open() -> Bus needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+pub fn Bus.open() -> Bus needs { std.os.Libc, std.sys.Env, std.sys.Unix, std.sys.Net } {
     let b = Bus.none()
     let .Some(path) = address() else { return b }
     b.sock = try { let fd = std.sys.Unix.connect(path)?; std.os.into_raw(move fd) } catch { _ => return b }
@@ -56,7 +56,7 @@ pub fn Bus.is_open(b: Bus) -> bool { b.sock >= 0i32 }
 /// To be woken when there is something to read.
 pub fn Bus.socket(b: Bus) -> Option<i32> { if b.sock >= 0i32 { .Some(b.sock) } else { .None } }
 
-pub fn Bus.close(mut b: Bus) needs { std.sys.Net } {
+pub fn Bus.close(mut b: Bus) needs { std.os.Libc, std.sys.Net } {
     if b.sock < 0i32 { return }
     let fd = std.os.from_raw(b.sock)
     b.sock = -1i32
@@ -145,7 +145,7 @@ priv fn Bus.put(mut b: Bus, kind: u8, move fields: std.bytes.Bytes, args: Body) 
 }
 
 /// Sends what is waiting to go and returns the messages that have come in.
-pub fn Bus.poll(mut b: Bus) -> Vec<Message> needs { std.sys.Net } {
+pub fn Bus.poll(mut b: Bus) -> Vec<Message> needs { std.os.Libc, std.sys.Net } {
     if b.sock < 0i32 { return Vec.new<Message>() }
     b.flush()
     let fd = std.os.from_raw(b.sock)
@@ -164,7 +164,7 @@ pub fn Bus.poll(mut b: Bus) -> Vec<Message> needs { std.sys.Net } {
 }
 
 /// Sends what is waiting to go, as far as the bus takes it now.
-pub fn Bus.flush(mut b: Bus) needs { std.sys.Net } {
+pub fn Bus.flush(mut b: Bus) needs { std.os.Libc, std.sys.Net } {
     if b.sock < 0i32 || b.unsent.is_empty() { return }
     let fd = std.os.from_raw(b.sock)
     let went = 0u64

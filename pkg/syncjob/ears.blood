@@ -39,7 +39,7 @@ struct Ear {
 fn ear_count(threads: u64) -> u64 { if threads >= 20u64 { 3u64 } else if threads >= 8u64 { 2u64 } else { 1u64 } }
 
 /// Opens Hex for the book `key`.
-fn open_ears(dir: str, key: str, n: u64) -> Vec<Ear> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+fn open_ears(dir: str, key: str, n: u64) -> Vec<Ear> needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let out = Vec.new<Ear>()
     let short = if key.len() > 12u64 { key[0u64..12u64].clone() } else { key.clone() }
     // The name of a socket may only be about a hundred letters long.
@@ -54,7 +54,7 @@ fn open_ears(dir: str, key: str, n: u64) -> Vec<Ear> needs { std.sys.Fs, std.sys
     out
 }
 
-priv fn Ear.start(mut e: Ear) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn Ear.start(mut e: Ear) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     // One left over from a run that was killed.
     e.quit()
     let cmd = std.sys.command("hex")
@@ -65,7 +65,7 @@ priv fn Ear.start(mut e: Ear) needs { std.sys.Fs, std.sys.Process, std.sys.Unix,
 }
 
 /// Ends it, after what it is listening to.
-fn Ear.quit(mut e: Ear) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+fn Ear.quit(mut e: Ear) needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     for a in e.asked { hang_up(a.sock) }
     e.asked.clear()
     if ask(e.socket, "quit") is .Some(s) { hang_up(s) }
@@ -73,7 +73,7 @@ fn Ear.quit(mut e: Ear) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
     std.sys.Fs.remove(e.socket) ?? ()
 }
 
-priv fn hang_up(sock: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(sock)) }
+priv fn hang_up(sock: i32) needs { std.os.Libc, std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(sock)) }
 
 /// Sends one line; the answer comes over the returned socket.
 priv fn ask(socket: str, line: str) -> Option<i32> needs { std.sys.Unix, std.sys.Net } {
@@ -98,7 +98,7 @@ fn read_reply(got: str, ended: bool) -> Reply {
     match unit { .Some(i) => Reply.Heard(rest[i + 2u64..rest.len()].trim().clone()), .None => Reply.Failed }
 }
 
-priv fn Asked.look(mut a: Asked) -> Reply needs { std.sys.Net } {
+priv fn Asked.look(mut a: Asked) -> Reply needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(a.sock)
     let ended = false
     let more = true
@@ -117,7 +117,7 @@ priv fn Asked.look(mut a: Asked) -> Reply needs { std.sys.Net } {
 enum Round { Idle, Moved, Broken }
 
 /// Takes the answers that have come and hands out the pieces from `from` on that nobody has yet.
-fn listen(mut ears: Vec<Ear>, mut pieces: Vec<Piece>, from: u64) -> Round needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+fn listen(mut ears: Vec<Ear>, mut pieces: Vec<Piece>, from: u64) -> Round needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let moved = false
     let k = 0u64
     while k < ears.len() {

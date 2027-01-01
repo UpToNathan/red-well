@@ -54,7 +54,7 @@ priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("${text}\n")?; 0u8 } catch { _ => 1u8 }
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.os.Libc } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() > 0u64 && (args[0] == "--help" || args[0] == "-h") { return say(HELP) }

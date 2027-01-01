@@ -367,7 +367,7 @@ priv fn draw_book(mut s: App, mut v: tui.View<Msg>, cols: u16, rows: u16) needs 
 }
 
 /// Does what media keys and the desktop's player controls ask.
-priv fn heed(mut s: App) needs { redwell.system.Native, std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
+priv fn heed(mut s: App) needs { std.os.Libc, redwell.system.Native, std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
     let asks = s.desk.poll(s.book, true, false)
     if s.book.len() == 0u64 { return }
     for a in asks {

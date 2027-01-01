@@ -276,7 +276,7 @@ pub const HEX_FAILED: u8 = 3u8
 
 /// Runs (or resumes) the job. `minutes` limits it to the start of the book; 0 means all of it.
 /// It stops early, to be resumed another time, as soon as `Turn` says no.
-pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } {
+pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } {
     let f = files(key)
     try {
         std.sys.Fs.make_dir_all(std.path.parent(f.lock) ?? ".")?
@@ -299,7 +299,7 @@ pub fn run(key: str, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.t
     }
 }
 
-priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } {
+priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } {
     try {
         sync_inner(f, m4b, epub_path, minutes)?
     } catch {
@@ -310,7 +310,7 @@ priv fn run_locked(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
     }
 }
 
-priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
+priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
     let book = redwell.core.Audiobook.open(m4b)?
     let epub = redwell.epub.Epub.open(epub_path)?
     let bw = book_words(epub)
@@ -357,7 +357,7 @@ priv fn sync_inner(f: Files, m4b: str, epub_path: str, minutes: u64) -> u8 needs
 
 /// Listens to the book from where `heard` ends up to `limit`, or until `Turn` says no. The next
 /// stretch is cut while Hex is at the one before. False when Hex does not work.
-priv fn hear(f: Files, mut book: redwell.core.Audiobook, bw: BookWords, total: u64, limit: u64, print: str, older: u64, all_of_it: bool, mut ears: Vec<Ear>, mut pieces: Vec<Piece>, mut heard: Pieces) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
+priv fn hear(f: Files, mut book: redwell.core.Audiobook, bw: BookWords, total: u64, limit: u64, print: str, older: u64, all_of_it: bool, mut ears: Vec<Ear>, mut pieces: Vec<Piece>, mut heard: Pieces) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, Turn } fails { media.core.Error, redwell.epub.EpubError, std.sys.IoError } {
     let windows = Vec.new<Window>()
     // How many of them are done with.
     let kept = 0u64

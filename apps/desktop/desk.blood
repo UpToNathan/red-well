@@ -47,7 +47,7 @@ priv fn forget_pictures(mut s: App) {
 }
 
 /// Does what the desktop asks, and tells it what is playing.
-fn heed(mut s: App, mut c: ui.Cmds<Msg>) needs { redwell.system.Native, std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn heed(mut s: App, mut c: ui.Cmds<Msg>) needs { std.os.Libc, redwell.system.Native, std.sys.Net, std.sys.Clock, redwell.audio.AudioSink, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let asks = s.desk.poll(s.book, !s.hidden, s.hidden || s.settings.stays())
     for a in asks {
         match a {
