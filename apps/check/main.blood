@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.len() == 1u64 && args[0] == "--library" {
         for it in redwell.library.start(Vec.new<str>()).items {
             let kind = if it.audio.is_empty() { "text" } else if it.text.is_empty() { "audio" } else { "both" }
-            std.sys.Stdio.eprintln("${kind}\t${it.author}\t${it.title}")
+            std.sys.Stdio.eprintln("${it.key}\t${kind}\t${it.author}\t${it.title}")
         }
         return 0u8
     }
