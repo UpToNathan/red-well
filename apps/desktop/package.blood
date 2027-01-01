@@ -1,7 +1,7 @@
 /// Red Well desktop app: a view over the shared session, drawn with Blood's GPU `ui`.
 Package {
     name: "redwell.desktop"
-    version: "0.1.6"
+    version: "0.1.7"
     src: "."
     ffi: Ffi {}
     deps: [
