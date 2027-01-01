@@ -28,7 +28,8 @@ export class Files {
       f.picture.close(); this.at.get(f.path).bytes = b
     }
     for (const f of fonts) add(f.path, { path: f.path, size: f.size, ms: 0, room: f.room })
-    for (const [path, v] of kept) add(path, { bytes: v.bytes, size: v.bytes.length, ms: v.ms, mine: true })
+    // What the site says about its books is newer than what this browser noted down about them.
+    for (const [path, v] of kept) if (!path.startsWith('/home/cache/') || !this.at.has(path)) add(path, { bytes: v.bytes, size: v.bytes.length, ms: v.ms, mine: true })
   }
 
   folder(path) {
