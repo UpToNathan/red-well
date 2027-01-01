@@ -158,7 +158,7 @@ int32_t redwell_audio_open(uint32_t rate, uint32_t channels, uint32_t latency_ms
     if (!G.s) return err > 0 ? -err : -3;
 
     G.rate = rate; G.ch = channels; G.frame_bytes = (size_t)channels * 4;
-    G.cap = (size_t)rate * G.frame_bytes;       // one second of audio
+    G.cap = (size_t)rate * G.frame_bytes * 6;   // six seconds of audio
     G.ring = malloc(G.cap);
     if (!G.ring) { pa_simple_free(G.s); return -4; }
     G.drained = true;

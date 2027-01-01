@@ -310,10 +310,14 @@ priv fn feed(mut b: Audiobook, pkt: media.core.Packet) needs { redwell.audio.Aud
     }
 }
 
-/// Decodes and queues audio until about `target_ms` of it is buffered. Never blocks on the
-/// device. Returns `false` once the whole book has been queued. Queues less when `missing`.
+/// The most sound one `pump` adds, so that filling a large store never holds up the page.
+priv const SPOONFUL_MS: u64 = 400
+
+/// Decodes and queues audio until about `target_ms` of it is buffered, a part of it in each call.
+/// Never blocks on the device. Returns `false` once the whole book has been queued. Queues less when `missing`.
 pub fn Audiobook.pump(mut b: Audiobook, target_ms: u32) -> bool needs { redwell.audio.AudioSink, std.sys.Fs } fails { media.core.Error } {
-    let want = b.rate.to_u64() * b.channels.to_u64() * 4u64 * target_ms.to_u64() / 1000u64
+    let second = b.rate.to_u64() * b.channels.to_u64() * 4u64
+    let want = std.num.min<u64>(second * target_ms.to_u64() / 1000u64, redwell.audio.AudioSink.queued_bytes() + second * SPOONFUL_MS / 1000u64)
     while !b.eof && redwell.audio.AudioSink.queued_bytes() < want {
         match next_packet(mut b)? {
             .Wait => { return true }

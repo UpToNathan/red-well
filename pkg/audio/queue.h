@@ -60,11 +60,11 @@ static struct {
 static _Atomic float want_gain = 1.0f;
 
 static bool queue_open(uint32_t rate, uint32_t ch) {
-    uint8_t *data = malloc((size_t)rate * ch * 4);   // one second of audio
+    uint8_t *data = malloc((size_t)rate * ch * 4 * 6);   // six seconds of audio
     if (!data) return false;
     lock(&Q.mu);
     free(Q.data);
-    Q.data = data; Q.cap = (size_t)rate * ch * 4;
+    Q.data = data; Q.cap = (size_t)rate * ch * 4 * 6;
     Q.rate = rate; Q.ch = ch; Q.frame_bytes = ch * 4;
     Q.rd = Q.count = 0;
     Q.given = Q.from = Q.due = Q.told = 0;

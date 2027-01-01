@@ -302,7 +302,8 @@ pub fn Session.pretend_at(mut s: Session, ms: u64) needs { redwell.audio.AudioSi
 pub fn Session.tick(mut s: Session) needs { redwell.audio.AudioSink, std.sys.Fs, std.sys.Env } {
     s.ticks = s.ticks + 1u64
     if s.playing {
-        let r = try { s.audio[0].pump(400u32)? }
+        // Enough to go on with when a busy computer leaves this app waiting for a while.
+        let r = try { s.audio[0].pump(4000u32)? }
         match r {
             .Ok(more) => { if !more && s.audio[0].finished() { s.set_playing(false) } }
             .Err(_) => {

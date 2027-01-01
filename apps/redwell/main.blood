@@ -99,7 +99,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             }
         }
         if for_terminal(args) is .Some(rest) {
-            return provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
+            return provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(150u32), std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { redwell.tui.run(rest) }
         }
         // The desktop app, and beside it a thread that reads what would hold the window up.
         let asked = std.sync.Channel.new<redwell.desktop.Wish>(8u64)
@@ -108,7 +108,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
         provide { std.tasks.PoolTasks } {
             scope {
                 let reader = fork { redwell.desktop.read_all(asked, made) }
-                provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(100u32), ui.WindowHost, redwell.touch.Screen, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
+                provide { redwell.system.Native, redwell.audio.AudioSys, redwell.audio.AudioSink.Native(150u32), ui.WindowHost, redwell.touch.Screen, redwell.scene.EaselSys, redwell.scene.Easel.Card, redwell.desktop.Reader.Behind(asked, made) } {
                     code = redwell.desktop.run(args)
                 }
                 std.sync.Channel.close(asked)
