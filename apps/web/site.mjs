@@ -83,9 +83,10 @@ for (const e of fs.readdirSync(books, { recursive: true, withFileTypes: true }))
   if (list.length) files.push({ path: `${at}.chapters`, text: JSON.stringify(list), ms })
 }
 if (state && fs.existsSync(path.join(state, 'sync'))) for (const f of fs.readdirSync(path.join(state, 'sync'))) if (f.endsWith('.map.json')) {
-  const from = path.join(state, 'sync', f)
+  // The real time: the app takes a file from time 0 for one it has read already.
+  const from = path.join(state, 'sync', f), { size, mtimeMs } = fs.statSync(from)
   copy(from, path.join(out, 'maps', f))
-  files.push({ path: `/home/state/redwell/sync/${f}`, url: `maps/${f}`, size: fs.statSync(from).size, ms: 0 })
+  files.push({ path: `/home/state/redwell/sync/${f}`, url: `maps/${f}`, size, ms: Math.round(mtimeMs) })
 }
 if (kept && fs.existsSync(kept)) {
   fs.rmSync(path.join(out, 'covers'), { recursive: true, force: true }); fs.mkdirSync(path.join(out, 'covers'))
