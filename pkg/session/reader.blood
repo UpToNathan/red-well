@@ -52,6 +52,10 @@ pub fn Reader.fit(mut r: Reader, s: Session, spec: redwell.layout.Spec, step: u6
     !first && (r.sec != was_sec || r.page != was_page)
 }
 
+/// Whether the pages are laid out for this page size already. When they are not, the next `fit` shows
+/// the same place on other pages, which is no turn of the page.
+pub fn Reader.fits(r: Reader, spec: redwell.layout.Spec, step: u64) -> bool { r.ready && r.spec == spec && r.step == step }
+
 /// Lays the section out again at the next `fit`: for changes `Spec` cannot show, like a new font.
 pub fn Reader.refit(mut r: Reader) { r.ready = false }
 

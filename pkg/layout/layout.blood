@@ -407,3 +407,30 @@ test "a word in two looks is never split, and a picture keeps its shape" {
     assert w[3].y == 2.0
     assert pages[1].words[0].picture || w[3].picture
 }
+
+test "a place stays on the page whatever size the page is" {
+    let blocks = Vec.new<redwell.text.Block>()
+    blocks.push(redwell.text.Block.plain(.Heading, "One"))
+    for n in 1u64..40u64 {
+        let t = ""
+        for k in 0u64..n * 7u64 % 90u64 + 1u64 { t = if k == 0u64 { "word${n}" } else { "${t} some-${k} x" } }
+        blocks.push(redwell.text.Block.plain(.Paragraph, t))
+    }
+    let sec = redwell.text.Section { path: "", title: "One", blocks }
+    for size in [(8.0f32, 2.0f32), (20.0f32, 5.0f32), (37.0f32, 60.0f32), (60.0f32, 9.0f32), (61.0f32, 33.0f32), (400.0f32, 400.0f32)] {
+        let spec = Spec { width: size.0, height: size.1, line_h: 1.0, indent: 2.0, para_gap: 0.0, heading_line_h: 2.0, heading_gap: 1.0, space: 1.0 }
+        let pages = paginate(sec, spec, cells)
+        for blk in 1u64..sec.blocks.len() {
+            let off = 0u64
+            while off < sec.blocks[blk].text.len() {
+                let on = pages[page_of(pages, blk.to_u32(), off.to_u32())]
+                let first = on.words[0]
+                let last = on.words[on.words.len() - 1u64]
+                let after_first = first.blk.to_u64() < blk || (first.blk.to_u64() == blk && first.bs.to_u64() <= off)
+                let before_last = last.blk.to_u64() > blk || (last.blk.to_u64() == blk && off <= last.be.to_u64())
+                assert after_first && before_last
+                off = off + 13u64
+            }
+        }
+    }
+}

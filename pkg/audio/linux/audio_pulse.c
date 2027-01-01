@@ -58,7 +58,9 @@ static void update_played(void) {
     if (err != 0) lat = 0;
     uint64_t lat_frames = (uint64_t)lat * G.rate / 1000000ull;
     pthread_mutex_lock(&G.mu);
-    G.played = G.written > lat_frames ? G.written - lat_frames : 0;
+    // Never back: the page follows this clock, and one wrong answer would take the reader with it.
+    uint64_t heard = G.written > lat_frames ? G.written - lat_frames : 0;
+    if (heard > G.played) G.played = heard;
     pthread_mutex_unlock(&G.mu);
 }
 

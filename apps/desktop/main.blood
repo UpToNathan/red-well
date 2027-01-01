@@ -219,7 +219,8 @@ priv fn flow(win: ui.Window, mut s: App) -> bool needs { ui.WindowHost } {
     let dragging = false
     let undone = s.drag_undone
     s.drag_undone = false
-    if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing && !undone {
+    let resized = !s.reader.fits(spec, g.step)
+    if s.reader.fit(s.book[0], spec, g.step, { t, h => word_width(win, pt, mut widths, t, h) }) && had && before.pages.len() > 0u64 && s.book[0].playing && !undone && !resized {
         s.drag_used = true
         dir = if s.reader.sec > before.sec || (s.reader.sec == before.sec && s.reader.page > before.first) { 1i64 } else { -1i64 }
     } else if s.want_turn != 0i64 {

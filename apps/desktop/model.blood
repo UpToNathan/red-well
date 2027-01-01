@@ -231,6 +231,12 @@ fn take_size(mut s: App, w: f32, h: f32, scale: f32) -> bool {
     s.w = w
     s.h = h
     s.case.dots = dots
+    // A page in the air was laid out for the old size: it lands at once, where it was going.
+    if s.turning.len() > 0u64 {
+        if s.turning[0].dragging { drop_page(mut s); s.drag_on = false; s.drag_used = true }
+        s.turning.clear()
+    }
+    s.wheel = 0.0
     true
 }
 
