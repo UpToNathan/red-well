@@ -315,14 +315,26 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> Made {
             continue
         }
         let fill = missed(bw, first, j, said, span)
-        let chars = 0u64
-        for q in fill { chars = chars + bw.norm[q].len() + 1u64 }
-        let acc = 0u64
-        for q in fill {
-            t0[q] = from + (span * acc / chars).to_i64()
-            acc = acc + bw.norm[q].len() + 1u64
-            t1[q] = from + (span * acc / chars).to_i64()
+        if fill.len() > 0u64 && said > 0u64 && span >= fill.len() * 90u64 {
+            let chars = 0u64
+            for q in fill { chars = chars + bw.norm[q].len() + 1u64 }
+            let acc = 0u64
+            for q in fill {
+                t0[q] = from + (span * acc / chars).to_i64()
+                acc = acc + bw.norm[q].len() + 1u64
+                t1[q] = from + (span * acc / chars).to_i64()
+            }
+            continue
         }
+        // A word or two at the edge of a pause is easily missed. Its sound was taken for a part of the
+        // word beside it: the one before at the end of a paragraph, the one after at the start.
+        let tail = first
+        while tail < j && bw.sec[tail] == bw.sec[first - 1u64] && bw.blk[tail] == bw.blk[first - 1u64] { tail = tail + 1u64 }
+        if tail - first <= MOST_CLIPPED { share_before(bw, first, tail, mut t0, mut t1) }
+        if tail == j { continue }
+        let head = j
+        while head > tail && bw.sec[head - 1u64] == bw.sec[j] && bw.blk[head - 1u64] == bw.blk[j] { head = head - 1u64 }
+        if j - head <= MOST_CLIPPED { share_after(bw, head, j, mut t0, mut t1) }
     }
     let m = redwell.sync.SyncMap.new()
     m.upto_ms = p.reached()
@@ -333,6 +345,44 @@ priv fn build_map(p: Pieces, bw: BookWords, total: u64, print: str) -> Made {
     too_fast(bw, t0, t1, mut doubts)
     unmatched(asr_norm, asr_s, asr_e, at, mut doubts)
     Made { map: m, doubts }
+}
+
+const MOST_CLIPPED: u64 = 3u64
+/// As much as a word should have, so that it is seen to light up.
+const WORD_MS: u64 = 120u64
+
+/// Gives the words `first..end` a part of the time of the word before, or of a few when it is short.
+priv fn share_before(bw: BookWords, first: u64, end: u64, mut t0: Vec<i64>, mut t1: Vec<i64>) {
+    if first == end { return }
+    let from = first - 1u64
+    while from > 0u64 && first - from < 6u64 && t1[first - 1u64] - t0[from] < ((end - from) * WORD_MS).to_i64()
+        && t0[from - 1u64] >= 0i64 && t0[from] - t1[from - 1u64] < 100i64 && bw.sec[from - 1u64] == bw.sec[first] && bw.blk[from - 1u64] == bw.blk[first] { from = from - 1u64 }
+    let a = t0[from]
+    let b = t1[first - 1u64]
+    spread(bw, from, end, a, b, mut t0, mut t1)
+}
+
+/// The same with the words after.
+priv fn share_after(bw: BookWords, first: u64, end: u64, mut t0: Vec<i64>, mut t1: Vec<i64>) {
+    if first == end { return }
+    let to = end + 1u64
+    while to < t0.len() && to - end < 6u64 && t1[to - 1u64] - t0[end] < ((to - first) * WORD_MS).to_i64()
+        && t0[to] >= 0i64 && t0[to] - t1[to - 1u64] < 100i64 && bw.sec[to] == bw.sec[end] && bw.blk[to] == bw.blk[end] { to = to + 1u64 }
+    let a = t0[end]
+    let b = t1[to - 1u64]
+    spread(bw, first, to, a, b, mut t0, mut t1)
+}
+
+/// Shares `a..b` ms out among the words `from..to`, longer words getting more.
+priv fn spread(bw: BookWords, from: u64, to: u64, a: i64, b: i64, mut t0: Vec<i64>, mut t1: Vec<i64>) {
+    let chars = 0i64
+    for q in from..to { chars = chars + bw.norm[q].len().to_i64() + 2i64 }
+    let acc = 0i64
+    for q in from..to {
+        t0[q] = a + (b - a) * acc / chars
+        acc = acc + bw.norm[q].len().to_i64() + 2i64
+        t1[q] = a + (b - a) * acc / chars
+    }
 }
 
 /// Finds the captions, notes and notices that were read aloud after all, in what was heard between
@@ -732,4 +782,17 @@ test "captions wait for their own words, and a cry is heard" {
     let read = build_map(p, bw, 5500u64, "").map
     assert read.len() == 19u64
     assert read.blk[7] == 1u32
+}
+
+test "a word clipped at the end of a paragraph shares the sound of the one before" {
+    let bw = blocks(["the keeper has an answer for", "how the northern lantern went out"])
+    let p = Pieces { to: Vec.new<u64>(), runs: Vec.new<Vec<redwell.sync.Speech>>(), text: Vec.new<str>() }
+    add_piece(mut p, 2000u64, "The keeper has an answer.")
+    add_piece(mut p, 5000u64, "How the northern lantern went out.")
+    let m = build_map(p, bw, 5000u64, "").map
+    assert m.len() == 12u64
+    // Lit for a while, and no longer than there is sound.
+    assert m.t1[5] - m.t0[5] >= 100i64
+    assert m.t1[5] == 1900i64
+    assert m.t0[6] == 2100i64
 }
