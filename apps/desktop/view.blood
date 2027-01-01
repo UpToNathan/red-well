@@ -572,7 +572,9 @@ priv fn draw_spread(s: App, mut v: ui.View<Msg>, alpha: f32) needs { redwell.aud
 }
 
 fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.AudioSink } {
-    bind_keys(s, mut v)
+    // A panel takes the whole window's keys, so while one is open they are bound in front of it.
+    let panel = s.tuning || s.help || reading(s) && (s.contents || s.playback)
+    if !panel { bind_keys(s, mut v) }
     let root = v.style(ui.Style { bg: .Some(rgb(if reading(s) { desk(s.theme) } else { s.theme.background })) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         // As large as everything in it was worked out for: just after the window changed its size that is
@@ -624,6 +626,12 @@ fn draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) needs { redwell.audio.Aud
             draw_picked(s, mut v)
             if s.tuning { draw_settings(s, mut v) }
             if s.help { draw_help(s, mut v) }
+            if panel {
+                v.col("keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                    bind_keys(s, mut v)
+                    v.space()
+                }
+            }
         }
     }
 }
