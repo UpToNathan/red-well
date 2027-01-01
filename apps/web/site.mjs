@@ -19,6 +19,9 @@ const copy = (from, to) => { fs.mkdirSync(path.dirname(to), { recursive: true })
 for (const f of fs.readdirSync(path.join(here, 'js'))) copy(path.join(here, 'js', f), path.join(out, 'js', f))
 copy(path.join(here, '../../pkg/scene/linux/scene.wgsl'), path.join(out, 'js/scene.wgsl'))
 copy(path.join(here, 'index.html'), path.join(out, 'index.html'))
+copy(path.join(here, '../../assets/red-well.svg'), path.join(out, 'red-well.svg'))
+// What the page needs its server to send, as Cloudflare and Netlify read it; serve.mjs does too.
+copy(path.join(here, '_headers'), path.join(out, '_headers'))
 if (path.resolve(wasm) !== path.resolve(out, 'redwell.wasm')) copy(wasm, path.join(out, 'redwell.wasm'))
 
 // --- Fonts. Those marked `first` are there before the first frame.
