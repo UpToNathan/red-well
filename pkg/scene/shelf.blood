@@ -111,6 +111,19 @@ priv fn part(mut out: Vec<f32>, room: Room, c: Colors, t: Tile, fine: f32, clean
     }
 }
 
+/// A picture of one book by itself as it is on the shelf: with the light of `room`, and shaded by the
+/// books `beside` it, which are not seen.
+pub fn taken(room: Room, c: Colors, t: Tile, fine: f32, clean: u32, b: Put, beside: [Put]) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let all = Vec.new<Put>()
+    all.push(b)
+    for x in beside { all.push(x) }
+    let from = t.left
+    let to = t.left + t.w.to_f32() / fine
+    part(mut out, room, c, t, fine, clean, true, all, from - 75.0, to + 75.0)
+    out
+}
+
 /// A picture of one book by itself, off the shelf. Its light goes from the shelf's to that of a lamp
 /// hung before it as it comes out.
 pub fn alone(room: Room, c: Colors, t: Tile, fine: f32, clean: u32, b: Put) -> Vec<f32> {

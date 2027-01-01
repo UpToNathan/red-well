@@ -1,0 +1,148 @@
+/// Where a book begins: not at its title page, its copyright notice or its maps, but where its story or its
+/// argument does.
+namespace redwell.epub
+
+/// Prose is counted in paragraphs of at least this many bytes: lists, credits and contents have shorter ones.
+const LINE: u64 = 90u64
+/// So much of it under a name that says nothing is part of the book itself.
+const TALE: u64 = 1500u64
+
+/// What comes before a book under these names is not its beginning.
+const BEFORE: [str; 30] = ["cover", "title", "title page", "titlepage", "half title", "contents", "note", "notes", "a note", "map", "maps", "chart", "charts", "characters", "cast", "epigraph", "recap", "series recap", "previously", "preface", "foreword", "introduction", "introductory", "dedication", "dedication page", "illustrations", "imprint", "translator", "editor", "pronunciation"]
+/// Nor under names that begin with these.
+const BEFORE_ALL: [str; 28] = ["copyright", "table of contents", "also by", "also in", "by the same", "books by", "other books", "praise for", "advance praise", "map of", "maps of", "map the", "dramatis person", "cast of", "list of", "acknowledg", "preface to", "foreword by", "introduction by", "introduction to", "author s note", "note on", "a note on", "about the author", "the story so far", "full page image", "project gutenberg", "the project gutenberg"]
+
+/// Small letters and digits with single spaces between the words.
+priv fn words_of(title: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let low = title.lower()
+    let from = 0u64
+    let i = 0u64
+    while i <= low.len() {
+        let c = if i < low.len() { low.byte(i) } else { 32u8 }
+        if !(c >= 97u8 && c <= 122u8 || c >= 48u8 && c <= 57u8 || c >= 128u8) {
+            if i > from { out.push(low[from..i].clone()) }
+            from = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn is_before(title: str) -> bool {
+    let w = words_of(title.replace("’", " ").replace("‘", " ").replace("“", " ").replace("”", " "))
+    let t = ""
+    for x in w { t = if t.is_empty() { x.clone() } else { "${t} ${x}" } }
+    for b in BEFORE { if t == b { return true } }
+    for b in BEFORE_ALL { if t.starts_with(b) { return true } }
+    false
+}
+
+/// A number in digits, in Roman letters or as a word.
+priv fn is_number(w: str) -> bool {
+    let digits = w.len() > 0u64
+    let roman = w.len() > 0u64
+    for i in 0u64..w.len() {
+        let c = w.byte(i)
+        if c < 48u8 || c > 57u8 { digits = false }
+        if !(c == 'i' || c == 'v' || c == 'x' || c == 'l' || c == 'c') { roman = false }
+    }
+    if digits || roman { return true }
+    for n in ["one", "two", "three", "four", "five", "the", "first"] { if w == n { return true } }
+    false
+}
+
+/// Whether a name says that the book begins with it: a prologue, or the first of its parts and chapters.
+priv fn is_first(title: str) -> bool {
+    let w = words_of(title.replace("—", " ").replace("–", " ").replace("’", " "))
+    if w.len() == 0u64 { return false }
+    if w[0].starts_with("prolog") { return true }
+    for n in ["chapter", "part", "book", "volume", "act", "canto"] {
+        // "Book One of a Series" is said of the whole book.
+        if w[0] == n { return w.len() > 1u64 && is_number(w[1]) && !(n == "book" && w.len() > 2u64 && (w[2] == "of" || w[2] == "in")) }
+    }
+    if w[0] == "1" { return true }
+    if w[0] == "one" || w[0] == "i" {
+        if w.len() == 1u64 { return true }
+        let c = title.trim().byte(w[0].len())
+        return c == '.' || c == ':'
+    }
+    false
+}
+
+/// A stretch of a book from one heading to the next.
+priv struct Stretch { sec: u64, blk: u64, opens: bool, name: str, prose: u64, legal: bool }
+
+priv fn stretches(sections: Vec<redwell.text.Section>) -> Vec<Stretch> {
+    let out = Vec.new<Stretch>()
+    for s in 0u64..sections.len() {
+        let sec = sections[s]
+        if !sec.has_words() { continue }
+        out.push(Stretch { sec: s, blk: 0u64, opens: true, name: sec.title.clone(), prose: 0u64, legal: false })
+        for b in 0u64..sec.blocks.len() {
+            let t = sec.blocks[b].text
+            if sec.blocks[b].kind is .Heading { if t != out[out.len() - 1u64].name || b > 0u64 { out.push(Stretch { sec: s, blk: b, opens: false, name: t.clone(), prose: 0u64, legal: false }) } }
+            else if t.len() >= LINE {
+                let n = out.len() - 1u64
+                out[n].prose = out[n].prose + t.len()
+                if t.contains("©") || t.contains("ll rights reserved") || t.contains("ISBN") || t.contains("Project Gutenberg") { out[n].legal = true }
+            }
+        }
+    }
+    out
+}
+
+/// The place where the book begins. `marked` is the document its publisher names for that, or empty. That is
+/// often a page before its maps or its contents, so what the book calls its parts comes first.
+fn begins(sections: Vec<redwell.text.Section>, marked: str) -> Target {
+    let all = stretches(sections)
+    let whole = 0u64
+    for a in all { whole = whole + a.prose }
+    let past = 0u64
+    // Where the document it is in begins, as long as nothing in that comes before the book.
+    let top = 0u64
+    let clean = false
+    // What is below the name of a preface or a list may still belong to that, so a first chapter is looked for.
+    let below = false
+    let maybe: Option<Target> = .None
+    for a in all {
+        // So far in it would only be a name that misleads.
+        if past > whole / 4u64 { break }
+        past = past + a.prose
+        if a.opens { top = a.sec; clean = true; below = is_before(a.name) }
+        if is_before(a.name) || a.legal { clean = false; continue }
+        if is_first(a.name) { return Target { sec: a.sec.to_u32(), blk: a.blk.to_u32(), off: 0u32 } }
+        if !a.name.is_empty() && a.prose >= TALE {
+            let at = Target { sec: top.to_u32(), blk: if clean { 0u32 } else { a.blk.to_u32() }, off: 0u32 }
+            if !below { return at }
+            if maybe is .None { maybe = .Some(at) }
+        }
+    }
+    if maybe is .Some(at) { return at }
+    for s in 0u64..sections.len() { if !marked.is_empty() && sections[s].path == marked { for t in s..sections.len() { if sections[t].has_words() { return Target { sec: t.to_u32(), blk: 0u32, off: 0u32 } } } } }
+    for s in 0u64..sections.len() { if sections[s].has_words() { return Target { sec: s.to_u32(), blk: 0u32, off: 0u32 } } }
+    Target { sec: 0u32, blk: 0u32, off: 0u32 }
+}
+
+/// For the test: a book of these documents, each with as much prose, and the one it begins with.
+priv fn begun(names: str, marked: str) -> u32 {
+    let prose = "The keeper folded the lamp and went down to the water. "
+    while prose.len() < TALE { prose = "${prose}${prose}" }
+    let book = Vec.new<redwell.text.Section>()
+    for n in names.split("|") {
+        let blocks = Vec.new<redwell.text.Block>()
+        blocks.push(redwell.text.Block.plain(.Paragraph, prose))
+        book.push(redwell.text.Section { path: "${n}.xhtml", title: n.clone(), blocks })
+    }
+    begins(book, marked).sec
+}
+
+test "a book begins with its story" {
+    let chapters = "Chapter 1|Chapter 2|Chapter 3|Chapter 4|Chapter 5|Chapter 6|Chapter 7|Chapter 8|Chapter 9|Chapter 10|Chapter 11|Chapter 12|Chapter 13|Chapter 14|Chapter 15|Chapter 16|Chapter 17|Chapter 18|Chapter 19|Chapter 20"
+    assert begun("Title Page|Copyright|Dedication|Maps|Prologue|${chapters}", "Maps.xhtml") == 4u32
+    assert begun("The Lake|The Hill|The Sea", "") == 0u32
+    assert begun("Preface|The Lake|The Hill|The Sea|The Town|The Road", "") == 1u32
+    assert is_first("1: The Lake") && is_first("I. The Lake") && is_first("ONE") && is_first("Part One") && is_first("Chapter One: The Lake") && is_first("BOOK ONE—The Lake")
+    assert !is_first("I Was a Lake") && !is_first("Book One of The Lakes") && !is_first("1984") && !is_first("Partings")
+    assert is_before("AUTHOR’S NOTE") && is_before("Table of Contents") && !is_before("The Lake") && !is_before("Notes from a Lake")
+}

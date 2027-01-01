@@ -350,6 +350,37 @@ pub fn sentence_at(text: str, off: u64) -> (u64, u64) {
     (from, text.len())
 }
 
+/// The part of a sentence around byte `off` that is taken in at once: a long one is taken apart where it
+/// draws breath, at its commas and semicolons.
+pub fn phrase_at(text: str, off: u64) -> (u64, u64) {
+    let all = sentence_at(text, off)
+    let from = all.0
+    let i = all.0
+    while i < all.1 {
+        if text.byte(i) == ' ' && i > from && all.1 - i > PHRASE / 2u64 && i - from >= PHRASE && breathes(text, from, i) {
+            if off < i { return (from, i) }
+            from = i + 1u64
+        }
+        i = i + 1u64
+    }
+    (from, all.1)
+}
+/// No phrase is shorter, in bytes, unless its sentence is.
+const PHRASE: u64 = 48u64
+
+/// Whether the word that ends before `at` is followed by a comma or the like, or by a quote after one.
+priv fn breathes(text: str, from: u64, at: u64) -> bool {
+    let i = at
+    while i > from && at - i < 5u64 {
+        i = i - 1u64
+        let c = text.byte(i)
+        if c == ',' || c == ';' || c == ':' { return true }
+        // Quotes and dashes are several bytes, none of them a letter.
+        if c < 128u8 && c != '\'' && c != '"' && c != ')' { return false }
+    }
+    false
+}
+
 priv fn cells(s: view str, _look: u8) -> f32 { s.len().to_f32() }
 
 priv fn sample() -> redwell.text.Section {
@@ -410,6 +441,18 @@ test "sentences" {
     let t = "He ran. \"Stop!\" she said. Mr. Fox left"
     assert sentence_at(t, 0u64) == (0u64, 7u64)
     assert sentence_at(t, 30u64).1 == t.len()
+}
+
+test "phrases" {
+    let t = "When the sun had gone down behind the hills of the far country, the riders came to the ford; and there, as the night was cold, they made a fire and waited. Then they slept."
+    let a = phrase_at(t, 3u64)
+    assert a == (0u64, 63u64)
+    let b = phrase_at(t, 64u64)
+    assert b.0 == 64u64 && b.1 > 64u64 + 47u64
+    // Side by side without a gap, to the end of the sentence.
+    let at = 0u64
+    while at < t.len() { let p = phrase_at(t, at); assert p.0 == at && p.1 > p.0; at = p.1 + 1u64 }
+    assert phrase_at(t, t.len() - 4u64) == sentence_at(t, t.len() - 4u64)
 }
 
 test "a word in two looks is never split, and a picture keeps its shape" {

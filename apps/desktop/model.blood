@@ -6,6 +6,8 @@ enum Msg {
     Tick
     Frame
     LoadCover
+    /// Time for the mark to go on with the voice.
+    Flow
     Open(u64)
     /// Take a book from the shelf, and put the one in hand back.
     TakeUp(u64)
@@ -237,6 +239,12 @@ struct App {
     touches: Option<i32>
     glided_ns: u64
     last_ns: u64
+    /// The words the voice's mark is on, when that was worked out, whether it may move next, and whether it
+    /// stood still.
+    marks: Vec<redwell.session.Lit>
+    marked_ns: u64
+    marks_move: bool
+    marks_rest: bool
     /// The clock while recording frame by frame; 0 for the real one.
     film_ns: u64
 }
@@ -621,6 +629,7 @@ fn update(mut s: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { std.os.Libc, red
             return
         }
         .LoadCover => { return }
+        .Flow => { return }
         .Touch => { return }
         _ => {}
     }

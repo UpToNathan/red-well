@@ -2,6 +2,7 @@
 /// `redwell-check --library`: lists the library the way the apps see it.
 /// `redwell-check --books FILE.epub...`: what each book holds, and links that lead nowhere.
 /// `redwell-check --words BOOK.epub BOOK.map.json`: prints every linked word with its times in ms.
+/// `redwell-check --begins FILE.epub...`: where each book opens the first time.
 namespace redwell.check
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -14,6 +15,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return 0u8
     }
     if args.len() > 1u64 && args[0] == "--books" { return books(args) }
+    if args.len() > 1u64 && args[0] == "--begins" {
+        for k in 1u64..args.len() {
+            let .Ok(b) = (try { redwell.epub.Epub.open(args[k])? }) else { continue }
+            let sec = b.sections[b.begins.sec.to_u64()]
+            let said = ""
+            for n in b.begins.blk.to_u64()..std.num.min(sec.blocks.len(), b.begins.blk.to_u64() + 3u64) { said = "${said} / ${sec.blocks[n].text}" }
+            std.sys.Stdio.eprintln("${b.title}\t${b.begins.sec}.${b.begins.blk} of ${b.sections.len()}\t${sec.title}\t${said}")
+        }
+        return 0u8
+    }
+    if args.len() == 2u64 && args[0] == "--text" {
+        let .Ok(b) = (try { redwell.epub.Epub.open(args[1])? }) else { return 1u8 }
+        for i in 0u64..b.sections.len() {
+            for k in 0u64..b.sections[i].blocks.len() {
+                std.sys.Stdio.eprintln("${i}\t${k}\t${b.sections[i].blocks[k].text.replace("\n", "\u{b}")}")
+            }
+        }
+        return 0u8
+    }
     if args.len() == 3u64 && args[0] == "--words" { return words(args[1], args[2]) }
     let bad = 0u64
     let n = 0u64

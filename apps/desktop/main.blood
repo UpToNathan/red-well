@@ -26,6 +26,7 @@ priv fn declare(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     sh.every("tick", std.time.millis(if reading(s) || s.low { 30i64 } else if s.book.len() > 0u64 { 100i64 } else { 500i64 }), .Tick)
     if s.turning.len() > 0u64 || moving(s) || gliding(s) || (!reading(s) && stirring(s)) || reads(s) { sh.every("frame", std.time.millis(if redwell.system.page() { 1i64 } else { 4i64 }), .Frame) }
+    if s.marks_move { sh.every("voice", std.time.millis(if s.marks_rest { 8i64 } else if redwell.system.page() { 1i64 } else { 16i64 }), .Flow) }
     if s.waiting && !reading(s) { sh.every("cover", std.time.millis(4i64), .LoadCover) }
     if s.touches is .Some(fd) { sh.fd(fd, .Touch) }
     if s.finger.glides() { sh.every("glide", std.time.millis(4i64), .Touch) }
@@ -161,7 +162,27 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) needs { redwe
             changed = load_pictures(mut win, mut s) || changed
         }
     }
+    changed = follow_voice(mut s) || changed
     if changed { r.invalidate(ui.app.MAIN) }
+}
+
+/// Moves the mark along with the voice. True when it is elsewhere now.
+priv fn follow_voice(mut s: App) -> bool needs { redwell.audio.AudioSink } {
+    let dt = s.now_ns - std.num.min(s.marked_ns, s.now_ns)
+    s.marked_ns = s.now_ns
+    let on = Vec.new<redwell.session.Lit>()
+    if s.book.len() > 0u64 && (reading(s) || s.low) {
+        // Without animations it stands on one word at a time.
+        if s.settings.turn() == redwell.settings.Turn.None { if s.book[0].spoken() is .Some(word) { on.push(redwell.session.Lit { word, front: 1.0, back: 1.0 }) } }
+        else { s.book[0].flow(dt); on = s.book[0].lit_words() }
+    }
+    let same = on.len() == s.marks.len()
+    if same { for i in 0u64..on.len() { if on[i] != s.marks[i] { same = false } } }
+    // It is looked after just as often while it rests, or it would set out late.
+    s.marks_move = !same || on.len() > 0u64 && s.book[0].playing && s.settings.turn() != redwell.settings.Turn.None
+    s.marks_rest = same
+    s.marks = on
+    !same
 }
 
 /// Whether the open book sinks or rises, or its ribbon moves.
@@ -540,7 +561,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, redwell.touch.Screen, redw
         settings: redwell.settings.Settings.parse(settings_text), settings_path, settings_text, tuning: false
         families: Vec.new<str>(), loaded_font: "", loaded_ui: "", loaded_scale: 0u32, theme: redwell.theme.light(), mode: redwell.theme.Mode.open(), theme_path, own_highlight: 0u32, font_pt: 14.0, tall: Vec.new<Tall>(), pics: Vec.new<Pic>(), pics_for: "", sharp: 1.0, checked_ns: 0u64
         w: 1180.0, h: 820.0
-        now_ns: 0u64, last_ns: 0u64, film_ns: 0u64, bell: .None
+        now_ns: 0u64, last_ns: 0u64, marks: Vec.new<redwell.session.Lit>(), marked_ns: 0u64, marks_move: false, marks_rest: true, film_ns: 0u64, bell: .None
         finger: redwell.touch.Finger.new(), touches: .None, glided_ns: 0u64
     }
     apply_settings(mut s)

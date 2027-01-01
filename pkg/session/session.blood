@@ -65,6 +65,8 @@ pub struct Session {
     priv resume_ms: u64
     /// The word that is lit, by its place in the map.
     priv lit: Option<u64> = .None
+    /// Where the gliding mark is in the sound, in microseconds.
+    priv flow_us: i64 = 0i64
     priv ticks: u64
     priv map_path: str
     priv map_stamp: i64
@@ -240,11 +242,10 @@ priv fn Session.no_text(mut s: Session) {
 priv fn Session.find_place(mut s: Session) {
     if !s.exists(s.place) { s.place = Place {} }
     if s.has_audio() { s.resume_ms = std.num.min(s.resume_ms, s.duration_ms()) }
-    // A book that was never read starts at its first page of text, not at a picture of the cover.
+    // A book that was never read opens where it begins. What comes before that is a few pages back.
     if s.text.len() > 0u64 && s.place == (Place {}) {
-        let n = 0u64
-        while n + 1u64 < s.text[0].sections.len() && !s.text[0].sections[n].has_words() { n = n + 1u64 }
-        s.place = Place { sec: n.to_u32() }
+        let at = s.text[0].begins
+        s.place = Place { sec: at.sec, blk: at.blk, off: at.off }
         s.fresh = true
     }
 }
@@ -365,7 +366,7 @@ priv fn Session.spoken_at(s: Session, at_ms: u64) -> Option<Spoken> {
 }
 
 /// Word `i` of the map, if it is the one of `ms`.
-priv fn Session.word(s: Session, i: u64, ms: i64) -> Option<Spoken> {
+fn Session.word(s: Session, i: u64, ms: i64) -> Option<Spoken> {
     if i >= s.map.len() || !s.has_text() { return .None }
     // Past the synced part, or in a long stretch with no matching text: show nothing.
     if ms > s.map.t1[i] + 4000i64 { return .None }

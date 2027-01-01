@@ -53,6 +53,22 @@ pub fn Pose.mix(a: Pose, b: Pose, move_by: f32, turn_by: f32, lean_by: f32, out_
     Pose { at: a.at.mix(b.at, move_by), turn: mix(a.turn, b.turn, turn_by), lean: mix(a.lean, b.lean, lean_by), eye: a.eye.mix(b.eye, move_by), out: mix(a.out, b.out, out_by) }
 }
 
+/// Where a book is that is `by` of the way from `a` to `b` and leans by `lean` meanwhile: it tips over the
+/// lower left edge of its spine, which stays on the board.
+pub fn Pose.tipped(a: Pose, b: Pose, by: f32, lean: f32, s: Size) -> V3 {
+    let p = corner(a.lean, s)
+    let q = corner(b.lean, s)
+    let r = corner(lean, s)
+    let at = a.at.mix(b.at, by)
+    v3(at.x + r.0 - mix(p.0, q.0, by), at.y + r.1 - mix(p.1, q.1, by), at.z)
+}
+/// From that edge to the middle of the one its spine and its cover share.
+priv fn corner(lean: f32, s: Size) -> (f32, f32) {
+    let c = std.f32.cos(lean)
+    let n = std.f32.sin(lean)
+    (s.thick * c - s.high * 0.5 * n, s.thick * n + s.high * 0.5 * c)
+}
+
 /// The part of the front plane a book covers, seen from its eye: left, right, bottom, top.
 pub fn Pose.outline(p: Pose, s: Size) -> (f32, f32, f32, f32) {
     let q = p.place(s)

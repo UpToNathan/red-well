@@ -39,7 +39,10 @@ priv fn draw_slot(mut v: ui.View<Msg>, id: u64, image: ui.ImageId, whole: ui.Rec
 
 /// Shows a side of a book on `f`. `dark` is how much light is missing, and `shade` a black picture for
 /// that. `leans` is how far the book leans here, which moves its top aside.
-fn draw_facet(mut v: ui.View<Msg>, id: u64, shot: Shot, f: Facet, leans: f32, dark: f32, shade: ui.ImageId, alpha: f32) {
+fn draw_facet(mut v: ui.View<Msg>, id: u64, shot: Shot, f: Facet, leans: f32, dark: f32, shade: ui.ImageId, alpha: f32) { draw_part(mut v, id, shot, f, leans, dark, shade, alpha, 9.0) }
+
+/// The same of only the first `most` of it from the left, as a share of its width: what is behind another book is not seen.
+fn draw_part(mut v: ui.View<Msg>, id: u64, shot: Shot, f: Facet, leans: f32, dark: f32, shade: ui.ImageId, alpha: f32, most: f32) {
     let image = shot.image
     let at = shot.at
     let face = shot.face
@@ -49,9 +52,11 @@ fn draw_facet(mut v: ui.View<Msg>, id: u64, shot: Shot, f: Facet, leans: f32, da
     let dim = v.style(ui.Style { opacity: std.num.min<f32>(dark, 1.0) * alpha })
     let shaded = dark > 0.004 && !shade.is_none()
     let left = if shot.cut { 0.0 } else { (at.x - face.x) / face.w }
-    let right = if shot.cut { 1.0 } else { (at.x + at.w - face.x) / face.w }
+    let right = if shot.cut { 1.0 } else { std.num.min<f32>((at.x + at.w - face.x) / face.w, most) }
+    if right <= left { return }
     // How much more it leans than in the picture, and how much what is cut out of that does.
-    let lean = leans - shot.lean
+    // A picture made narrower leans less.
+    let lean = leans - shot.lean * (f.x1 - f.x0) * face.h / (face.w * std.num.max<f32>((f.h0 + f.h1) * 0.5, 0.5))
     let own = if shot.cut { leans } else { lean }
     if std.f32.abs(lean) > 0.002 || std.f32.abs(own) > 0.002 {
         // In flat slices, each a little to the side of the one below.

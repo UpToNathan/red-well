@@ -165,13 +165,21 @@ fn prepare(mut s: App) needs { redwell.audio.AudioSink, redwell.scene.Easel, Rea
         if !has_large(s, i) { want_large(mut s, i); left = left + 1u64 }
         if waiting_ix(s, s.items[i].key) is .Some(n) { if !s.coming[n].warm { left = left + 1u64 } } else { left = left + 1u64 }
         if !is_ahead(s, i) { left = left + 1u64 }
-        if !s.case.broken && lift(mut s, i, 2u32) is .None && !lost_side(s, i, .Lift) { left = left + 1u64 }
+        if !s.case.broken && !has_sides(mut s, i) { left = left + 1u64 }
     }
     if left == 0u64 && !s.waiting && !s.case.busy || s.now_ns > s.case.since_ns + PATIENCE { s.prepared = true }
     let now = if s.prepared { "ready" } else { "${all - left} ${all}" }
     if now == s.told { return }
     s.told = now.clone()
     if path is .Some(p) { let _ = redwell.library.write_file(p, now) }
+}
+
+/// Whether the pictures are there that a book is moved with in the view that is shown; asks for them if not.
+priv fn has_sides(mut s: App, i: u64) -> bool needs { redwell.scene.Easel, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let sides: [Side; 3] = if !spines(s) { [Side.Lift, .Lift, .Lift] } else if tilted(home_of(s, i)) { [Side.Spine, .Cover, .Stood] } else { [Side.Spine, .Cover, .Cover] }
+    let all = true
+    for side in sides { if picture(mut s, i, side, 2u32) is .None && !lost_side(s, i, side) { all = false } }
+    all
 }
 
 /// Goes through the pages those books open at, one book a frame, so that each word on them has been drawn

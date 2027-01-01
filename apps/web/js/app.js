@@ -87,9 +87,8 @@ onmessage = async ({ data: start }) => {
   }
 
   // --- Sound
-  // What is lit now is seen later: it takes a while until it is next looked what is said, and until the
-  // screen has it. An eye also finds a word late that lights up just as it is said.
-  const SEEN_MS = 120
+  // What is lit now is seen later: it takes about two frames until the screen has it.
+  const SEEN_MS = 40
   let snd = null, heard = 0, base = 0, flush = 0, volume = 100
   const played = () => {
     if (!snd) return 0

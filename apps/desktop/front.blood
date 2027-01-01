@@ -352,7 +352,7 @@ priv fn draw_block(s: App, mut v: ui.View<Msg>, g: Geometry, at: ui.Rect, dim: f
     v.row("block", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y + lip } }) { mut v =>
         v.stack("paper", ui.Box { w: .Fixed { pt: at.w - lip }, h: .Fixed { pt: at.h - lip * 2.0 }, style: v.style(ui.Style { bg: .Some(rgb(s.theme.background)), clip_children: true }) }) { mut v =>
             let leaf = view_leaf(s)
-            sheet(s, mut v, "r", g, 0.0, at.w - lip, leaf, g.step - 1u64, 0.0, s.book[0].spoken())
+            sheet(s, mut v, "r", g, 0.0, at.w - lip, leaf, g.step - 1u64, 0.0)
             shade(mut v, "dim", g, 0.0, at.w - lip, dim, dim * 0.5)
         }
     }

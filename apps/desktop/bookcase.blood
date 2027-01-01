@@ -492,6 +492,7 @@ fn tend_case(mut win: ui.Window, mut s: App) -> bool needs { ui.WindowHost, redw
         for x in 0u64..2u64 {
             if x == 1u64 && !s.case.shift.on { for row in shown.first..to { if drawing < 3u64 && want_piece(mut win, mut s, row, BARE, false, none, 2u32) { drawing = drawing + 1u64 } } }
             for n in 0u64..std.num.min(near.len(), if x == 0u64 { most } else { most - std.num.min(near.len(), most) }) {
+                if x == 0u64 && drawing < 4u64 && spines(s) && tilted(home_of(s, near[n])) && picture(mut s, near[n], .Stood, 3u32) is .None && !lost_side(s, near[n], .Stood) { drawing = drawing + 1u64 }
                 if drawing < 4u64 && picture(mut s, near[n], sides[x], if x == 0u64 { 3u32 } else { 2u32 }) is .None && !lost_side(s, near[n], sides[x]) { drawing = drawing + 1u64 }
             }
         }

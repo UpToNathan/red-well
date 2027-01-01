@@ -191,7 +191,7 @@ priv fn draw_library(s: App, mut v: tui.View<Msg>, rows: u16) {
 /// How far the drawing of one page has come.
 priv struct Column { i: u64, pic: Option<redwell.layout.Word> }
 
-/// What is marked on the pages: the spoken word, the sentence around it, and the chosen link.
+/// What is marked on the pages: the spoken word, the phrase around it, and the chosen link.
 priv struct Marks { spoken: Option<redwell.session.Spoken>, sentence: (u64, u64), chosen: Option<redwell.session.Link> }
 
 /// The pages showing, line by line.
@@ -199,7 +199,7 @@ priv fn draw_page(s: App, mut v: tui.View<Msg>, fit: Fit) needs { redwell.audio.
     let spoken = s.book[0].spoken()
     let sentence = (0u64, 0u64)
     if spoken is .Some(p) && p.sec.to_u64() == s.reader.sec {
-        sentence = redwell.layout.sentence_at(s.book[0].text[0].sections[s.reader.sec].blocks[p.blk.to_u64()].text, p.bs.to_u64())
+        sentence = redwell.layout.phrase_at(s.book[0].text[0].sections[s.reader.sec].blocks[p.blk.to_u64()].text, p.bs.to_u64())
     }
     let marks = Marks { spoken, sentence, chosen: s.reader.chosen(s.book[0]) }
     let left = Column { i: 0u64, pic: .None }

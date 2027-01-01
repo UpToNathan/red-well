@@ -1,0 +1,87 @@
+/// The mark that goes along with the voice. It rests on each word, and stretches over to the next: its
+/// front reaches out first, and its back comes after.
+namespace redwell.session
+
+/// A word and how much of the mark is on it: of its front and of its back, each from 0 to 1. At rest both
+/// are wholly on one word. On the way the first of two is the one it leaves.
+@derive(Copy, Eq, Show)
+pub struct Lit { pub word: Spoken, pub front: f32, pub back: f32 }
+
+/// How long it takes from word to word, in microseconds; at most half of a word's own
+/// time, so that an eye always finds it at rest.
+const STRETCH: i64 = 200_000i64
+/// In a stretch with no words the last one is left after this long.
+const LEAVES: i64 = 4_000_000i64
+
+/// Brings the time the mark goes by on by `dt_ns`. The voice's own clock moves in small steps, so this one
+/// runs evenly and is drawn to it. While the voice rests the mark comes to rest too.
+pub fn Session.flow(mut s: Session, dt_ns: u64) needs { redwell.audio.AudioSink } {
+    if s.map.len() == 0u64 || !s.has_text() || !s.has_audio() { return }
+    let to = s.position_ms().to_i64() * 1000i64
+    if !s.playing { if s.map.word_at(to / 1000i64) is .Some(i) { to = s.map.t0[i] * 1000i64 + std.num.min<i64>(STRETCH, apart(s.map, i + 1u64) * 7i64 / 10i64) } }
+    let dt = (std.num.min<u64>(dt_ns, 100_000_000u64) / 1000u64).to_i64()
+    if s.playing { s.flow_us = s.flow_us + dt * s.speed.to_i64() / 100i64 }
+    let off = to - s.flow_us
+    if off > 700_000i64 || off < -700_000i64 { s.flow_us = to; return }
+    s.flow_us = s.flow_us + off * std.num.min<i64>(dt, 200_000i64) / 200_000i64
+}
+
+/// The word the mark is on now, or the two it is between.
+pub fn Session.lit_words(s: Session) -> Vec<Lit> {
+    let out = Vec.new<Lit>()
+    if s.map.len() == 0u64 || !s.has_text() || !s.has_audio() { return out }
+    for w in shares(s.map, s.flow_us) { if s.word(w.0, s.map.t0[w.0]) is .Some(word) { out.push(Lit { word, front: w.1, back: w.2 }) } }
+    out
+}
+
+/// From the start of the word before to that of word `i`. Long where there is none.
+priv fn apart(m: redwell.sync.SyncMap, i: u64) -> i64 { if i == 0u64 || i >= m.len() { 2_000_000i64 } else { std.num.max<i64>(m.t0[i] - m.t0[i - 1u64], 0i64) * 1000i64 } }
+
+/// How far the front and the back are on the way to word `i`.
+priv fn way(m: redwell.sync.SyncMap, i: u64, at: i64) -> (f32, f32) {
+    let time = std.num.max<i64>(std.num.min<i64>(STRETCH, std.num.min<i64>(apart(m, i), apart(m, i + 1u64)) / 2i64), 1i64)
+    // It sets out as the word begins, and never leaves one that is still being said.
+    let p = (at - m.t0[i] * 1000i64).to_f32() / time.to_f32()
+    if p <= 0.0 { return (0.0, 0.0) }
+    if p >= 1.0 { return (1.0, 1.0) }
+    let f = 1.0 - std.num.min<f32>(p / 0.6, 1.0)
+    let b = std.num.max<f32>((p - 0.25) / 0.75, 0.0)
+    (1.0 - f * f * f, b * b * (3.0 - 2.0 * b))
+}
+
+/// The words the mark is on at `at`, each with its share of the front and of the back.
+priv fn shares(m: redwell.sync.SyncMap, at: i64) -> Vec<(u64, f32, f32)> {
+    let out = Vec.new<(u64, f32, f32)>()
+    let now = m.word_at(at / 1000i64)
+    // The one it is on the way to may not have begun.
+    let to = match now { .Some(i) => if i + 1u64 < m.len() && way(m, i + 1u64, at).0 > 0.0 { i + 1u64 } else { i }, .None => return out }
+    let w = way(m, to, at)
+    if to > 0u64 && w.1 < 1.0 && at <= m.t1[to - 1u64] * 1000i64 + LEAVES { out.push((to - 1u64, 1.0 - w.0, 1.0 - w.1)) }
+    if at <= m.t1[to] * 1000i64 + LEAVES { out.push((to, w.0, w.1)) }
+    out
+}
+
+test "the mark rests on each word and stretches to the next" {
+    let m = redwell.sync.SyncMap.new()
+    m.push(0u32, 0u32, 0u32, 3u32, 1000i64, 1300i64)
+    m.push(0u32, 0u32, 4u32, 7u32, 1300i64, 1600i64)
+    m.push(0u32, 0u32, 8u32, 11u32, 9000i64, 9200i64)
+    assert shares(m, 500_000i64).len() == 0u64
+    // At rest for most of each word.
+    for ms in 1150i64..1230i64 { let a = shares(m, ms * 1000i64); assert a.len() == 1u64 && a[0] == (0u64, 1.0f32, 1.0f32) }
+    for ms in 1460i64..1600i64 { let a = shares(m, ms * 1000i64); assert a.len() == 1u64 && a[0] == (1u64, 1.0f32, 1.0f32) }
+    // It does not leave before the next begins.
+    assert shares(m, 1_299_000i64)[0] == (0u64, 1.0f32, 1.0f32)
+    // The front is ahead on the way, neither goes back, and both arrive.
+    let was = (0.0f32, 0.0f32)
+    for ms in 1200i64..1460i64 {
+        let front = 0.0f32
+        let back = 0.0f32
+        for w in shares(m, ms * 1000i64) { front = front + w.0.to_f32() * w.1; back = back + w.0.to_f32() * w.2 }
+        assert front >= back - 0.001 && front >= was.0 - 0.001 && back >= was.1 - 0.001
+        was = (front, back)
+    }
+    assert was.1 == 1.0
+    // Nothing is marked where nothing is said.
+    assert shares(m, 6_000_000i64).len() == 0u64
+}

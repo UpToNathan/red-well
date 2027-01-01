@@ -83,7 +83,8 @@ struct Hit { t: f32, book: i32, part: f32 }
 // The first book on the way, before `far`. Each is only looked at where the way crosses its box.
 fn march(o: vec3f, d: vec3f, far: f32) -> Hit {
     var hit = Hit(far, -1, 0.0);
-    let n = i32(S.wall.w);
+    // One by itself is only shaded by those beside it.
+    let n = select(i32(S.wall.w), 1, S.how.w == 1.0);
     for (var i = 0; i < n; i++) {
         let lo = inside(i, o);
         let ld = vec3f(dot(d, S.books[i].u.xyz), dot(d, S.books[i].v.xyz), dot(d, S.books[i].w.xyz));

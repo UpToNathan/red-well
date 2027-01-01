@@ -12,6 +12,8 @@ pub struct Epub {
     pub title: str
     pub author: str
     pub sections: Vec<redwell.text.Section>
+    /// Where the book itself begins, after its title page and the like.
+    pub begins: Target
     priv file: zip.Archive
     /// Named places, by `path#id`, and the start of each section by `path#`.
     priv marks: Map<str, Target>
@@ -103,6 +105,8 @@ priv struct Opf {
     /// Path of the cover image, and of the page made for it, or empty.
     cover: str
     cover_page: str
+    /// Path of the document its publisher names as the start of the text, or empty.
+    text: str
 }
 
 priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
@@ -110,7 +114,7 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
     let dir = std.path.parent(opf_path) ?? ""
     let manifest = Map.new<str, str>()
     let spine_ids = Vec.new<str>()
-    let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "" }
+    let opf = Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "", text: "" }
     let cover_id = ""
     let want = 0u8   // 1 = reading dc:title, 2 = reading dc:creator
     scan(data, { t, buf =>
@@ -136,6 +140,9 @@ priv fn read_opf(a: zip.Archive, opf_path: str) -> Opf fails { EpubError } {
         } else if is_start(t) && t.named(buf, "reference") {
             if t.attr(buf, "type") is .Some(k) && k.value(buf) == "cover" {
                 if t.attr(buf, "href") is .Some(hv) { opf.cover_page = resolve(dir, hv.value(buf)) }
+            }
+            if t.attr(buf, "type") is .Some(k) && k.value(buf) == "text" {
+                if t.attr(buf, "href") is .Some(hv) { opf.text = resolve(dir, hv.value(buf)) }
             }
         } else if is_start(t) && t.named(buf, "itemref") {
             let linear = if t.attr(buf, "linear") is .Some(lv) { lv.value(buf) } else { "yes" }
@@ -163,6 +170,8 @@ priv fn read_ncx(a: zip.Archive, path: str) -> Map<str, str> fails { EpubError }
     let label = ""
     let in_label = false
     scan(data, { t, buf =>
+        // The list of pages that may come after it has numbers for names.
+        if t.named(buf, "navMap") && t.kind is .EndTag { return true }
         if t.named(buf, "navLabel") {
             in_label = t.kind is .StartTag
             if in_label { label = "" }
@@ -429,7 +438,7 @@ pub fn EpubReader.open(path: str) -> EpubReader needs { std.sys.Fs } fails { Epu
     let size = try { std.sys.Fs.stat(path)?.len } catch { _ => fail .Io }
     EpubReader {
         path: path.clone(), raw: std.bytes.Bytes.with_capacity(size), size
-        opf: Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "" }
+        opf: Opf { title: "", author: "", spine: Vec.new<str>(), ncx: "", cover: "", cover_page: "", text: "" }
         names: Map.new<str, str>(), rd: Vec.new<Reading>(), sections: Vec.new<redwell.text.Section>(), next: 0u64
     }
 }
@@ -478,7 +487,8 @@ pub fn EpubReader.done(move r: EpubReader) -> Epub fails { EpubError } {
     let .Ok(only) = (try { rd.pop()? }) else { fail .BadZip }
     let Reading { file, marks, .. } = move only
     hide_cover(mut sections, opf.cover, opf.cover_page)
-    Epub { title: opf.title, author: opf.author, sections, file, marks }
+    let from = begins(sections, opf.text)
+    Epub { title: opf.title, author: opf.author, sections, begins: from, file, marks }
 }
 
 /// The book is shown with its cover on the outside, so the page that only repeats it is left empty. It
