@@ -74,7 +74,7 @@ both did, the one that moved last.
 ## Linking voice to text
 This is the servers' work, and happens by itself, one book after the other and at low priority. Opening
 a book never starts it. Ten hours of sound take a few minutes at most, and nothing else has to be
-installed. Paired servers share the work: each says which
+installed (Hex, which versions before 0.1.9 needed, is no longer used). Paired servers share the work: each says which
 book it is at, none takes a book another one is at, and all end up with all the links.
 A server also does books that are only on another one: it fetches the book, links it and drops it again.
 A laptop waits while it runs on its battery.

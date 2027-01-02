@@ -32,8 +32,7 @@ book goes both ways. Any number of computers can be servers and readers at once.
 
 ## Status
 Early. Reading, listening, the shelf, themes and both apps work. Linking voice to text works but is
-still being tuned. Linux is where it is used every day; macOS and Windows are new and little tried. Windows
-cannot link voices to texts yet, but shows the links a server with Linux or macOS made.
+still being tuned. Linux is where it is used every day; macOS and Windows are new and little tried.
 
 ## Installing
 ### npm
@@ -71,6 +70,8 @@ the same two builds. How the packages and releases are made: [docs/NPM.md](docs/
 `redwell serve` does this by itself, one book after the other, from the text and the sound alone: no speech
 recognition and nothing to download. Ten hours of sound take a few minutes at most. Servers that know each other share the work.
 `redwell map` shows how far it is. On a single computer `redwell serve --local` is enough.
+
+Before 0.1.9 this needed [Hex](https://github.com/anomalyco/hex). It no longer does, on any system.
 
 ## License
 [MIT](LICENSE)
