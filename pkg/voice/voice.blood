@@ -445,8 +445,10 @@ priv fn follow_piece(words: [Word], letters: Letters, sound: Sound, quiet: [bool
         most[t] = (places[most[t].to_u64()] - 1u64).to_u32()
         cells = cells + most[t].to_u64() - std.num.min(least[t], most[t]).to_u64()
     }
-    // Where a large part of the book is in question, only the likelier ways are kept.
-    let path = lane.best(fit, if cells > 400000000u64 { 400.0f32 } else { 3000.0f32 }, least, most)
+    // Where a large part of the book is in question, only the likelier ways are kept. Not so soon at the
+    // start: what the publisher says first fits somewhere further on by chance, and would win.
+    let large = if a == 0u64 { 1000000000u64 } else { 400000000u64 }
+    let path = lane.best(fit, if cells > large { 400.0f32 } else { 3000.0f32 }, least, most)
     let t = 0u64
     while t < path.len() {
         let start = t
