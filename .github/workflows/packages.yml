@@ -94,7 +94,9 @@ jobs:
         if: matrix.flags == ''
         run: |
           if [ "$RUNNER_OS" = Windows ]; then PATH="/c/Windows/System32:$PATH"; fi
-          blood test pkg/bus pkg/epub pkg/far pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/secure pkg/server pkg/settings pkg/sync pkg/theme pkg/touch pkg/voice pkg/wire apps/desktop
+          blood test pkg/bus pkg/epub pkg/far pkg/layout pkg/library pkg/link pkg/pairing pkg/remote pkg/secure pkg/server pkg/settings pkg/sync pkg/theme pkg/touch pkg/wire apps/desktop
+          # Listens to a whole reading, which takes a small Mac too long unless it is built to run fast.
+          blood test --release pkg/voice
 
       - name: Pack
         run: |
